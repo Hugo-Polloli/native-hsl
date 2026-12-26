@@ -1,0 +1,150 @@
+{
+  "shard": 7,
+  "count": 13,
+  "est_mb": 49.2,
+  "matrices": [
+    {
+      "id": "ML_Graph/mice_10NN",
+      "group": "ML_Graph",
+      "name": "mice_10NN",
+      "n": 1077,
+      "nnz": 13484,
+      "posdef": 0,
+      "kind": "undirected weighted graph,13484",
+      "est_mb": 0.16,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/ML_Graph/mice_10NN.tar.gz"
+    },
+    {
+      "id": "ML_Graph/Binaryalphadigs_10NN",
+      "group": "ML_Graph",
+      "name": "Binaryalphadigs_10NN",
+      "n": 1404,
+      "nnz": 19392,
+      "posdef": 0,
+      "kind": "undirected weighted graph,19392",
+      "est_mb": 0.23,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/ML_Graph/Binaryalphadigs_10NN.tar.gz"
+    },
+    {
+      "id": "Gset/G32",
+      "group": "Gset",
+      "name": "G32",
+      "n": 2000,
+      "nnz": 8000,
+      "posdef": 0,
+      "kind": "undirected weighted random graph,8000",
+      "est_mb": 0.1,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Gset/G32.tar.gz"
+    },
+    {
+      "id": "TSOPF/TSOPF_FS_b9_c1",
+      "group": "TSOPF",
+      "name": "TSOPF_FS_b9_c1",
+      "n": 2454,
+      "nnz": 25032,
+      "posdef": 0,
+      "kind": "power network problem,25032",
+      "est_mb": 0.3,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TSOPF/TSOPF_FS_b9_c1.tar.gz"
+    },
+    {
+      "id": "Oberwolfach/t2dal_e",
+      "group": "Oberwolfach",
+      "name": "t2dal_e",
+      "n": 4257,
+      "nnz": 4257,
+      "posdef": 1,
+      "kind": "duplicate model reduction problem,4257",
+      "est_mb": 0.05,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Oberwolfach/t2dal_e.tar.gz"
+    },
+    {
+      "id": "Grund/meg4",
+      "group": "Grund",
+      "name": "meg4",
+      "n": 5860,
+      "nnz": 25258,
+      "posdef": 0,
+      "kind": "circuit simulation problem,46842",
+      "est_mb": 0.3,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Grund/meg4.tar.gz"
+    },
+    {
+      "id": "Nemeth/nemeth03",
+      "group": "Nemeth",
+      "name": "nemeth03",
+      "n": 9506,
+      "nnz": 394808,
+      "posdef": 0,
+      "kind": "subsequent theoretical/quantum chemistry problem,394808",
+      "est_mb": 4.7,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nemeth/nemeth03.tar.gz"
+    },
+    {
+      "id": "Arenas/PGPgiantcompo",
+      "group": "Arenas",
+      "name": "PGPgiantcompo",
+      "n": 10680,
+      "nnz": 48632,
+      "posdef": 0,
+      "kind": "undirected multigraph,48632",
+      "est_mb": 0.58,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Arenas/PGPgiantcompo.tar.gz"
+    },
+    {
+      "id": "TKK/cyl6",
+      "group": "TKK",
+      "name": "cyl6",
+      "n": 13681,
+      "nnz": 714241,
+      "posdef": 0,
+      "kind": "structural problem,714241",
+      "est_mb": 8.5,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TKK/cyl6.tar.gz"
+    },
+    {
+      "id": "Pothen/bodyy5",
+      "group": "Pothen",
+      "name": "bodyy5",
+      "n": 18589,
+      "nnz": 128853,
+      "posdef": 1,
+      "kind": "structural problem,129281",
+      "est_mb": 1.53,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Pothen/bodyy5.tar.gz"
+    },
+    {
+      "id": "TSOPF/TSOPF_FS_b162_c3",
+      "group": "TSOPF",
+      "name": "TSOPF_FS_b162_c3",
+      "n": 30798,
+      "nnz": 1801300,
+      "posdef": 0,
+      "kind": "power network problem,1801300",
+      "est_mb": 21.44,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TSOPF/TSOPF_FS_b162_c3.tar.gz"
+    },
+    {
+      "id": "TAMU_SmartGridCenter/ACTIVSg70K",
+      "group": "TAMU_SmartGridCenter",
+      "name": "ACTIVSg70K",
+      "n": 69999,
+      "nnz": 238627,
+      "posdef": 0,
+      "kind": "power network problem,238627",
+      "est_mb": 2.84,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TAMU_SmartGridCenter/ACTIVSg70K.tar.gz"
+    },
+    {
+      "id": "Botonakis/thermomech_TK",
+      "group": "Botonakis",
+      "name": "thermomech_TK",
+      "n": 102158,
+      "nnz": 711558,
+      "posdef": 1,
+      "kind": "thermal problem,711558",
+      "est_mb": 8.47,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Botonakis/thermomech_TK.tar.gz"
+    }
+  ]
+}

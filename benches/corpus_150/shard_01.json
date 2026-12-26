@@ -1,0 +1,150 @@
+{
+  "shard": 1,
+  "count": 13,
+  "est_mb": 30.1,
+  "matrices": [
+    {
+      "id": "HB/saylr3",
+      "group": "HB",
+      "name": "saylr3",
+      "n": 1000,
+      "nnz": 3750,
+      "posdef": 0,
+      "kind": "computational fluid dynamics problem,3750",
+      "est_mb": 0.04,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/HB/saylr3.tar.gz"
+    },
+    {
+      "id": "VDOL/spaceStation_8",
+      "group": "VDOL",
+      "name": "spaceStation_8",
+      "n": 1157,
+      "nnz": 18945,
+      "posdef": 0,
+      "kind": "optimal control problem,18945",
+      "est_mb": 0.23,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/VDOL/spaceStation_8.tar.gz"
+    },
+    {
+      "id": "FIDAP/ex4",
+      "group": "FIDAP",
+      "name": "ex4",
+      "n": 1601,
+      "nnz": 31849,
+      "posdef": 0,
+      "kind": "computational fluid dynamics problem,32299",
+      "est_mb": 0.38,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FIDAP/ex4.tar.gz"
+    },
+    {
+      "id": "JGD_Trefethen/Trefethen_2000",
+      "group": "JGD_Trefethen",
+      "name": "Trefethen_2000",
+      "n": 2000,
+      "nnz": 41906,
+      "posdef": 1,
+      "kind": "combinatorial problem,41906",
+      "est_mb": 0.5,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/JGD_Trefethen/Trefethen_2000.tar.gz"
+    },
+    {
+      "id": "Schenk_IBMNA/c-21",
+      "group": "Schenk_IBMNA",
+      "name": "c-21",
+      "n": 3509,
+      "nnz": 32145,
+      "posdef": 0,
+      "kind": "optimization problem,32157",
+      "est_mb": 0.38,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Schenk_IBMNA/c-21.tar.gz"
+    },
+    {
+      "id": "PARSEC/SiH4",
+      "group": "PARSEC",
+      "name": "SiH4",
+      "n": 5041,
+      "nnz": 171903,
+      "posdef": 0,
+      "kind": "theoretical/quantum chemistry problem,171903",
+      "est_mb": 2.05,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/PARSEC/SiH4.tar.gz"
+    },
+    {
+      "id": "Boeing/bcsstm38",
+      "group": "Boeing",
+      "name": "bcsstm38",
+      "n": 8032,
+      "nnz": 10485,
+      "posdef": 0,
+      "kind": "structural problem,10485",
+      "est_mb": 0.12,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/bcsstm38.tar.gz"
+    },
+    {
+      "id": "IPSO/TSC_OPF_300",
+      "group": "IPSO",
+      "name": "TSC_OPF_300",
+      "n": 9774,
+      "nnz": 820783,
+      "posdef": 0,
+      "kind": "power network problem,820804",
+      "est_mb": 9.77,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/IPSO/TSC_OPF_300.tar.gz"
+    },
+    {
+      "id": "GHS_indef/linverse",
+      "group": "GHS_indef",
+      "name": "linverse",
+      "n": 11999,
+      "nnz": 95977,
+      "posdef": 0,
+      "kind": "statistical/mathematical problem,95977",
+      "est_mb": 1.14,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/GHS_indef/linverse.tar.gz"
+    },
+    {
+      "id": "UTEP/Dubcova1",
+      "group": "UTEP",
+      "name": "Dubcova1",
+      "n": 16129,
+      "nnz": 253009,
+      "posdef": 1,
+      "kind": "2D/3D problem,253009",
+      "est_mb": 3.01,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/UTEP/Dubcova1.tar.gz"
+    },
+    {
+      "id": "DIMACS10/hi2010",
+      "group": "DIMACS10",
+      "name": "hi2010",
+      "n": 25016,
+      "nnz": 124126,
+      "posdef": 0,
+      "kind": "undirected weighted graph,124126",
+      "est_mb": 1.48,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/DIMACS10/hi2010.tar.gz"
+    },
+    {
+      "id": "IPSO/OPF_10000",
+      "group": "IPSO",
+      "name": "OPF_10000",
+      "n": 43887,
+      "nnz": 426898,
+      "posdef": 0,
+      "kind": "power network problem,467711",
+      "est_mb": 5.08,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/IPSO/OPF_10000.tar.gz"
+    },
+    {
+      "id": "FlowIPM22/uni_chimera_i3",
+      "group": "FlowIPM22",
+      "name": "uni_chimera_i3",
+      "n": 100000,
+      "nnz": 499696,
+      "posdef": 0,
+      "kind": "undirected weighted graph,499696",
+      "est_mb": 5.95,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FlowIPM22/uni_chimera_i3.tar.gz"
+    }
+  ]
+}

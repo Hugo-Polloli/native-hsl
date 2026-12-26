@@ -1,0 +1,150 @@
+{
+  "shard": 4,
+  "count": 13,
+  "est_mb": 48.0,
+  "matrices": [
+    {
+      "id": "VDOL/spaceStation_5",
+      "group": "VDOL",
+      "name": "spaceStation_5",
+      "n": 1019,
+      "nnz": 15219,
+      "posdef": 0,
+      "kind": "optimal control problem,15219",
+      "est_mb": 0.18,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/VDOL/spaceStation_5.tar.gz"
+    },
+    {
+      "id": "HB/bcsstm27",
+      "group": "HB",
+      "name": "bcsstm27",
+      "n": 1224,
+      "nnz": 56126,
+      "posdef": 0,
+      "kind": "structural problem,56126",
+      "est_mb": 0.67,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/HB/bcsstm27.tar.gz"
+    },
+    {
+      "id": "FIDAP/ex3",
+      "group": "FIDAP",
+      "name": "ex3",
+      "n": 1821,
+      "nnz": 52685,
+      "posdef": 1,
+      "kind": "computational fluid dynamics problem,52685",
+      "est_mb": 0.63,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FIDAP/ex3.tar.gz"
+    },
+    {
+      "id": "Schenk_IBMNA/c-18",
+      "group": "Schenk_IBMNA",
+      "name": "c-18",
+      "n": 2169,
+      "nnz": 15145,
+      "posdef": 0,
+      "kind": "optimization problem,15145",
+      "est_mb": 0.18,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Schenk_IBMNA/c-18.tar.gz"
+    },
+    {
+      "id": "Schenk_IBMNA/c-25",
+      "group": "Schenk_IBMNA",
+      "name": "c-25",
+      "n": 3797,
+      "nnz": 49635,
+      "posdef": 0,
+      "kind": "optimization problem,49635",
+      "est_mb": 0.59,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Schenk_IBMNA/c-25.tar.gz"
+    },
+    {
+      "id": "TKK/t520",
+      "group": "TKK",
+      "name": "t520",
+      "n": 5563,
+      "nnz": 286341,
+      "posdef": 0,
+      "kind": "structural problem,286341",
+      "est_mb": 3.41,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TKK/t520.tar.gz"
+    },
+    {
+      "id": "PARSEC/benzene",
+      "group": "PARSEC",
+      "name": "benzene",
+      "n": 8219,
+      "nnz": 242669,
+      "posdef": 0,
+      "kind": "theoretical/quantum chemistry problem,242669",
+      "est_mb": 2.89,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/PARSEC/benzene.tar.gz"
+    },
+    {
+      "id": "Lourakis/bundle1",
+      "group": "Lourakis",
+      "name": "bundle1",
+      "n": 10581,
+      "nnz": 770811,
+      "posdef": 1,
+      "kind": "computer graphics/vision problem,770901",
+      "est_mb": 9.17,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Lourakis/bundle1.tar.gz"
+    },
+    {
+      "id": "GHS_indef/stokes64",
+      "group": "GHS_indef",
+      "name": "stokes64",
+      "n": 12546,
+      "nnz": 140034,
+      "posdef": 0,
+      "kind": "computational fluid dynamics problem,140034",
+      "est_mb": 1.67,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/GHS_indef/stokes64.tar.gz"
+    },
+    {
+      "id": "Newman/cond-mat",
+      "group": "Newman",
+      "name": "cond-mat",
+      "n": 16726,
+      "nnz": 95188,
+      "posdef": 0,
+      "kind": "undirected weighted graph,95188",
+      "est_mb": 1.13,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Newman/cond-mat.tar.gz"
+    },
+    {
+      "id": "TSOPF/TSOPF_FS_b39_c7",
+      "group": "TSOPF",
+      "name": "TSOPF_FS_b39_c7",
+      "n": 28216,
+      "nnz": 730080,
+      "posdef": 0,
+      "kind": "power network problem,730080",
+      "est_mb": 8.69,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TSOPF/TSOPF_FS_b39_c7.tar.gz"
+    },
+    {
+      "id": "Andrews/Andrews",
+      "group": "Andrews",
+      "name": "Andrews",
+      "n": 60000,
+      "nnz": 760154,
+      "posdef": 1,
+      "kind": "computer graphics/vision problem,760154",
+      "est_mb": 9.05,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Andrews/Andrews.tar.gz"
+    },
+    {
+      "id": "FlowIPM22/uni_chimera_i4",
+      "group": "FlowIPM22",
+      "name": "uni_chimera_i4",
+      "n": 100000,
+      "nnz": 814436,
+      "posdef": 0,
+      "kind": "undirected weighted graph,814436",
+      "est_mb": 9.69,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FlowIPM22/uni_chimera_i4.tar.gz"
+    }
+  ]
+}

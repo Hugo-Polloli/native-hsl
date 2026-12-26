@@ -1,0 +1,150 @@
+{
+  "shard": 11,
+  "count": 13,
+  "est_mb": 65.0,
+  "matrices": [
+    {
+      "id": "VDOL/spaceStation_6",
+      "group": "VDOL",
+      "name": "spaceStation_6",
+      "n": 1111,
+      "nnz": 17595,
+      "posdef": 0,
+      "kind": "optimal control problem,17595",
+      "est_mb": 0.21,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/VDOL/spaceStation_6.tar.gz"
+    },
+    {
+      "id": "Newman/netscience",
+      "group": "Newman",
+      "name": "netscience",
+      "n": 1589,
+      "nnz": 5484,
+      "posdef": 0,
+      "kind": "undirected weighted graph,5484",
+      "est_mb": 0.07,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Newman/netscience.tar.gz"
+    },
+    {
+      "id": "Gset/G39",
+      "group": "Gset",
+      "name": "G39",
+      "n": 2000,
+      "nnz": 23556,
+      "posdef": 0,
+      "kind": "undirected weighted random graph,23556",
+      "est_mb": 0.28,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Gset/G39.tar.gz"
+    },
+    {
+      "id": "Bai/mhd3200b",
+      "group": "Bai",
+      "name": "mhd3200b",
+      "n": 3200,
+      "nnz": 18316,
+      "posdef": 1,
+      "kind": "electromagnetics problem,18316",
+      "est_mb": 0.22,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Bai/mhd3200b.tar.gz"
+    },
+    {
+      "id": "Bai/mhd4800b",
+      "group": "Bai",
+      "name": "mhd4800b",
+      "n": 4800,
+      "nnz": 27520,
+      "posdef": 1,
+      "kind": "electromagnetics problem,27520",
+      "est_mb": 0.33,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Bai/mhd4800b.tar.gz"
+    },
+    {
+      "id": "Marini/eurqsa",
+      "group": "Marini",
+      "name": "eurqsa",
+      "n": 7245,
+      "nnz": 46142,
+      "posdef": 0,
+      "kind": "economic problem,46142",
+      "est_mb": 0.55,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Marini/eurqsa.tar.gz"
+    },
+    {
+      "id": "Nemeth/nemeth07",
+      "group": "Nemeth",
+      "name": "nemeth07",
+      "n": 9506,
+      "nnz": 394812,
+      "posdef": 0,
+      "kind": "subsequent theoretical/quantum chemistry problem,394812",
+      "est_mb": 4.7,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nemeth/nemeth07.tar.gz"
+    },
+    {
+      "id": "Cunningham/m3plates",
+      "group": "Cunningham",
+      "name": "m3plates",
+      "n": 11107,
+      "nnz": 6639,
+      "posdef": 0,
+      "kind": "acoustics problem,6639",
+      "est_mb": 0.08,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Cunningham/m3plates.tar.gz"
+    },
+    {
+      "id": "ACUSIM/Pres_Poisson",
+      "group": "ACUSIM",
+      "name": "Pres_Poisson",
+      "n": 14822,
+      "nnz": 715804,
+      "posdef": 1,
+      "kind": "computational fluid dynamics problem,715804",
+      "est_mb": 8.52,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/ACUSIM/Pres_Poisson.tar.gz"
+    },
+    {
+      "id": "DIMACS10/de2010",
+      "group": "DIMACS10",
+      "name": "de2010",
+      "n": 24115,
+      "nnz": 116056,
+      "posdef": 0,
+      "kind": "undirected weighted graph,116056",
+      "est_mb": 1.38,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/DIMACS10/de2010.tar.gz"
+    },
+    {
+      "id": "QY/case39",
+      "group": "QY",
+      "name": "case39",
+      "n": 40216,
+      "nnz": 1042160,
+      "posdef": 0,
+      "kind": "power network problem sequence,1042160",
+      "est_mb": 12.4,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/QY/case39.tar.gz"
+    },
+    {
+      "id": "Schmid/thermal1",
+      "group": "Schmid",
+      "name": "thermal1",
+      "n": 82654,
+      "nnz": 574458,
+      "posdef": 1,
+      "kind": "thermal problem,574458",
+      "est_mb": 6.84,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Schmid/thermal1.tar.gz"
+    },
+    {
+      "id": "Bodendiek/CurlCurl_1",
+      "group": "Bodendiek",
+      "name": "CurlCurl_1",
+      "n": 226451,
+      "nnz": 2472071,
+      "posdef": 0,
+      "kind": "model reduction problem,2472071",
+      "est_mb": 29.42,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Bodendiek/CurlCurl_1.tar.gz"
+    }
+  ]
+}

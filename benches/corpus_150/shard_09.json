@@ -1,0 +1,150 @@
+{
+  "shard": 9,
+  "count": 13,
+  "est_mb": 44.1,
+  "matrices": [
+    {
+      "id": "HB/bcsstk09",
+      "group": "HB",
+      "name": "bcsstk09",
+      "n": 1083,
+      "nnz": 18437,
+      "posdef": 1,
+      "kind": "structural problem,18437",
+      "est_mb": 0.22,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/HB/bcsstk09.tar.gz"
+    },
+    {
+      "id": "Boeing/msc01440",
+      "group": "Boeing",
+      "name": "msc01440",
+      "n": 1440,
+      "nnz": 44998,
+      "posdef": 1,
+      "kind": "structural problem,46270",
+      "est_mb": 0.54,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/msc01440.tar.gz"
+    },
+    {
+      "id": "Gset/G34",
+      "group": "Gset",
+      "name": "G34",
+      "n": 2000,
+      "nnz": 8000,
+      "posdef": 0,
+      "kind": "undirected weighted random graph,8000",
+      "est_mb": 0.1,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Gset/G34.tar.gz"
+    },
+    {
+      "id": "Schenk_IBMNA/c-20",
+      "group": "Schenk_IBMNA",
+      "name": "c-20",
+      "n": 2921,
+      "nnz": 20445,
+      "posdef": 0,
+      "kind": "optimization problem,22685",
+      "est_mb": 0.24,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Schenk_IBMNA/c-20.tar.gz"
+    },
+    {
+      "id": "Oberwolfach/t2dal_bci",
+      "group": "Oberwolfach",
+      "name": "t2dal_bci",
+      "n": 4257,
+      "nnz": 37465,
+      "posdef": 0,
+      "kind": "model reduction problem,37465",
+      "est_mb": 0.45,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Oberwolfach/t2dal_bci.tar.gz"
+    },
+    {
+      "id": "Alemdar/Alemdar",
+      "group": "Alemdar",
+      "name": "Alemdar",
+      "n": 6245,
+      "nnz": 42581,
+      "posdef": 0,
+      "kind": "2D/3D problem,42581",
+      "est_mb": 0.51,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Alemdar/Alemdar.tar.gz"
+    },
+    {
+      "id": "Nemeth/nemeth05",
+      "group": "Nemeth",
+      "name": "nemeth05",
+      "n": 9506,
+      "nnz": 394808,
+      "posdef": 0,
+      "kind": "subsequent theoretical/quantum chemistry problem,394808",
+      "est_mb": 4.7,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nemeth/nemeth05.tar.gz"
+    },
+    {
+      "id": "TSOPF/TSOPF_FS_b162_c1",
+      "group": "TSOPF",
+      "name": "TSOPF_FS_b162_c1",
+      "n": 10798,
+      "nnz": 608540,
+      "posdef": 0,
+      "kind": "power network problem,608540",
+      "est_mb": 7.24,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TSOPF/TSOPF_FS_b162_c1.tar.gz"
+    },
+    {
+      "id": "QY/case9",
+      "group": "QY",
+      "name": "case9",
+      "n": 14454,
+      "nnz": 147972,
+      "posdef": 0,
+      "kind": "power network problem sequence,147972",
+      "est_mb": 1.76,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/QY/case9.tar.gz"
+    },
+    {
+      "id": "TKK/tube2",
+      "group": "TKK",
+      "name": "tube2",
+      "n": 21498,
+      "nnz": 897056,
+      "posdef": 0,
+      "kind": "structural problem,897056",
+      "est_mb": 10.68,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TKK/tube2.tar.gz"
+    },
+    {
+      "id": "DIMACS10/vt2010",
+      "group": "DIMACS10",
+      "name": "vt2010",
+      "n": 32580,
+      "nnz": 155598,
+      "posdef": 0,
+      "kind": "undirected weighted graph,155598",
+      "est_mb": 1.85,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/DIMACS10/vt2010.tar.gz"
+    },
+    {
+      "id": "Mulvey/finan512",
+      "group": "Mulvey",
+      "name": "finan512",
+      "n": 74752,
+      "nnz": 596992,
+      "posdef": 1,
+      "kind": "economic problem,596992",
+      "est_mb": 7.11,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Mulvey/finan512.tar.gz"
+    },
+    {
+      "id": "AMD/G2_circuit",
+      "group": "AMD",
+      "name": "G2_circuit",
+      "n": 150102,
+      "nnz": 726674,
+      "posdef": 1,
+      "kind": "circuit simulation problem,726674",
+      "est_mb": 8.65,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/AMD/G2_circuit.tar.gz"
+    }
+  ]
+}

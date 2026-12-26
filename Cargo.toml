@@ -1,0 +1,30 @@
+# native-hsl is an independent project and is not affiliated with, endorsed by,
+# or derived from STFC or the Harwell Subroutine Library (HSL).
+[package]
+name = "native-hsl"
+version = "1.0.0"
+edition = "2024"
+description = "Pure-Rust AVX-512 + multi-threaded multifrontal symmetric indefinite LDL^T sparse direct linear solver. Independent project, not affiliated with, endorsed by, or derived from STFC or the Harwell Subroutine Library (HSL)."
+license = "PolyForm-Noncommercial-1.0.0"
+
+[lib]
+name = "native_hsl"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "native-hsl-bench"
+path = "src/bin/bench_cli.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = false
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

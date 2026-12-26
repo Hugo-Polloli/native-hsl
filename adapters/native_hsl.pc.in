@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: native-hsl
+Description: Pure-Rust AVX-512 + multi-threaded multifrontal symmetric indefinite LDL^T sparse direct solver (C99 + C++20/Eigen3 headers)
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lnative_hsl
+Libs.private: @NATIVE_HSL_PKG_LIBS_PRIVATE@
+Cflags: -I${includedir}

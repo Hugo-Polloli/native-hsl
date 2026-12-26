@@ -1,0 +1,15 @@
+//! C FFI layer for `native-hsl`.
+//!
+//! Exposes a panic-safe, null-checked, C99-compatible ABI in [`c_api`].
+
+pub mod c_api;
+
+pub use c_api::{
+    NATIVE_HSL_ERR_INVALID_ARGS, NATIVE_HSL_ERR_NUMERIC, NATIVE_HSL_ERR_PANIC,
+    NATIVE_HSL_ERR_SINGULAR, NATIVE_HSL_OK, NATIVE_HSL_ORDERING_AMD, NATIVE_HSL_ORDERING_AUTO,
+    NATIVE_HSL_ORDERING_NATURAL, NATIVE_HSL_ORDERING_ND, NATIVE_HSL_PIVOT_APTP,
+    NATIVE_HSL_PIVOT_BK, NATIVE_HSL_PIVOT_ROOK, NativeHslHandle, NativeHslOptions, NativeHslStats,
+    native_hsl_analyze_csc, native_hsl_analyze_triplets, native_hsl_create,
+    native_hsl_default_options, native_hsl_destroy, native_hsl_factor_csc,
+    native_hsl_factor_triplets, native_hsl_get_stats, native_hsl_solve,
+};

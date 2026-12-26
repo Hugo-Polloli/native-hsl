@@ -1,0 +1,150 @@
+{
+  "shard": 8,
+  "count": 13,
+  "est_mb": 109.8,
+  "matrices": [
+    {
+      "id": "ML_Graph/cnae9_10NN",
+      "group": "ML_Graph",
+      "name": "cnae9_10NN",
+      "n": 1080,
+      "nnz": 18278,
+      "posdef": 0,
+      "kind": "undirected weighted graph,18278",
+      "est_mb": 0.22,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/ML_Graph/cnae9_10NN.tar.gz"
+    },
+    {
+      "id": "Oberwolfach/spiral",
+      "group": "Oberwolfach",
+      "name": "spiral",
+      "n": 1434,
+      "nnz": 18228,
+      "posdef": 0,
+      "kind": "model reduction problem,18228",
+      "est_mb": 0.22,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Oberwolfach/spiral.tar.gz"
+    },
+    {
+      "id": "Gset/G33",
+      "group": "Gset",
+      "name": "G33",
+      "n": 2000,
+      "nnz": 8000,
+      "posdef": 0,
+      "kind": "undirected weighted random graph,8000",
+      "est_mb": 0.1,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Gset/G33.tar.gz"
+    },
+    {
+      "id": "Bates/Chem97ZtZ",
+      "group": "Bates",
+      "name": "Chem97ZtZ",
+      "n": 2541,
+      "nnz": 7361,
+      "posdef": 1,
+      "kind": "statistical/mathematical problem,7361",
+      "est_mb": 0.09,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Bates/Chem97ZtZ.tar.gz"
+    },
+    {
+      "id": "Oberwolfach/t2dal_a",
+      "group": "Oberwolfach",
+      "name": "t2dal_a",
+      "n": 4257,
+      "nnz": 37465,
+      "posdef": 0,
+      "kind": "duplicate model reduction problem,37465",
+      "est_mb": 0.45,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Oberwolfach/t2dal_a.tar.gz"
+    },
+    {
+      "id": "GHS_indef/exdata_1",
+      "group": "GHS_indef",
+      "name": "exdata_1",
+      "n": 6001,
+      "nnz": 2269500,
+      "posdef": 0,
+      "kind": "optimization problem,2269501",
+      "est_mb": 27.01,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/GHS_indef/exdata_1.tar.gz"
+    },
+    {
+      "id": "Nemeth/nemeth04",
+      "group": "Nemeth",
+      "name": "nemeth04",
+      "n": 9506,
+      "nnz": 394808,
+      "posdef": 0,
+      "kind": "subsequent theoretical/quantum chemistry problem,394808",
+      "est_mb": 4.7,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nemeth/nemeth04.tar.gz"
+    },
+    {
+      "id": "Gaertner/nopoly",
+      "group": "Gaertner",
+      "name": "nopoly",
+      "n": 10774,
+      "nnz": 70842,
+      "posdef": 0,
+      "kind": "undirected weighted graph,70842",
+      "est_mb": 0.84,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Gaertner/nopoly.tar.gz"
+    },
+    {
+      "id": "Boeing/crystk02",
+      "group": "Boeing",
+      "name": "crystk02",
+      "n": 13965,
+      "nnz": 968583,
+      "posdef": 0,
+      "kind": "materials problem,968583",
+      "est_mb": 11.53,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/crystk02.tar.gz"
+    },
+    {
+      "id": "PARSEC/Si5H12",
+      "group": "PARSEC",
+      "name": "Si5H12",
+      "n": 19896,
+      "nnz": 738598,
+      "posdef": 0,
+      "kind": "theoretical/quantum chemistry problem,738598",
+      "est_mb": 8.79,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/PARSEC/Si5H12.tar.gz"
+    },
+    {
+      "id": "Newman/cond-mat-2003",
+      "group": "Newman",
+      "name": "cond-mat-2003",
+      "n": 31163,
+      "nnz": 240058,
+      "posdef": 0,
+      "kind": "undirected weighted graph,240058",
+      "est_mb": 2.86,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Newman/cond-mat-2003.tar.gz"
+    },
+    {
+      "id": "Rothberg/cfd1",
+      "group": "Rothberg",
+      "name": "cfd1",
+      "n": 70656,
+      "nnz": 1825580,
+      "posdef": 1,
+      "kind": "computational fluid dynamics problem,1828364",
+      "est_mb": 21.73,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Rothberg/cfd1.tar.gz"
+    },
+    {
+      "id": "Williams/cop20k_A",
+      "group": "Williams",
+      "name": "cop20k_A",
+      "n": 121192,
+      "nnz": 2624331,
+      "posdef": 0,
+      "kind": "2D/3D problem,2624331",
+      "est_mb": 31.23,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Williams/cop20k_A.tar.gz"
+    }
+  ]
+}

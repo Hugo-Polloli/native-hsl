@@ -1,0 +1,150 @@
+{
+  "shard": 10,
+  "count": 13,
+  "est_mb": 35.2,
+  "matrices": [
+    {
+      "id": "HB/bcsstm10",
+      "group": "HB",
+      "name": "bcsstm10",
+      "n": 1086,
+      "nnz": 22092,
+      "posdef": 0,
+      "kind": "structural problem,22092",
+      "est_mb": 0.26,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/HB/bcsstm10.tar.gz"
+    },
+    {
+      "id": "ML_Graph/yeast_30NN",
+      "group": "ML_Graph",
+      "name": "yeast_30NN",
+      "n": 1484,
+      "nnz": 62350,
+      "posdef": 0,
+      "kind": "undirected weighted graph,62350",
+      "est_mb": 0.74,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/ML_Graph/yeast_30NN.tar.gz"
+    },
+    {
+      "id": "Gset/G40",
+      "group": "Gset",
+      "name": "G40",
+      "n": 2000,
+      "nnz": 23532,
+      "posdef": 0,
+      "kind": "undirected weighted random graph,23532",
+      "est_mb": 0.28,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Gset/G40.tar.gz"
+    },
+    {
+      "id": "GHS_indef/laser",
+      "group": "GHS_indef",
+      "name": "laser",
+      "n": 3002,
+      "nnz": 9000,
+      "posdef": 0,
+      "kind": "materials problem,9000",
+      "est_mb": 0.11,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/GHS_indef/laser.tar.gz"
+    },
+    {
+      "id": "Oberwolfach/t2dal",
+      "group": "Oberwolfach",
+      "name": "t2dal",
+      "n": 4257,
+      "nnz": 37465,
+      "posdef": 0,
+      "kind": "model reduction problem,37465",
+      "est_mb": 0.45,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Oberwolfach/t2dal.tar.gz"
+    },
+    {
+      "id": "MathWorks/Muu",
+      "group": "MathWorks",
+      "name": "Muu",
+      "n": 7102,
+      "nnz": 170134,
+      "posdef": 1,
+      "kind": "structural problem,170134",
+      "est_mb": 2.02,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/MathWorks/Muu.tar.gz"
+    },
+    {
+      "id": "Nemeth/nemeth06",
+      "group": "Nemeth",
+      "name": "nemeth06",
+      "n": 9506,
+      "nnz": 394808,
+      "posdef": 0,
+      "kind": "subsequent theoretical/quantum chemistry problem,394808",
+      "est_mb": 4.7,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nemeth/nemeth06.tar.gz"
+    },
+    {
+      "id": "Bodendiek/CurlCurl_0",
+      "group": "Bodendiek",
+      "name": "CurlCurl_0",
+      "n": 11083,
+      "nnz": 113343,
+      "posdef": 0,
+      "kind": "model reduction problem,113343",
+      "est_mb": 1.35,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Bodendiek/CurlCurl_0.tar.gz"
+    },
+    {
+      "id": "TSOPF/TSOPF_FS_b9_c6",
+      "group": "TSOPF",
+      "name": "TSOPF_FS_b9_c6",
+      "n": 14454,
+      "nnz": 147972,
+      "posdef": 0,
+      "kind": "power network problem,147972",
+      "est_mb": 1.76,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TSOPF/TSOPF_FS_b9_c6.tar.gz"
+    },
+    {
+      "id": "Boeing/bcsstm36",
+      "group": "Boeing",
+      "name": "bcsstm36",
+      "n": 23052,
+      "nnz": 320606,
+      "posdef": 0,
+      "kind": "structural problem,320606",
+      "est_mb": 3.82,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/bcsstm36.tar.gz"
+    },
+    {
+      "id": "GHS_psdef/wathen120",
+      "group": "GHS_psdef",
+      "name": "wathen120",
+      "n": 36441,
+      "nnz": 565761,
+      "posdef": 1,
+      "kind": "random 2D/3D problem,565761",
+      "est_mb": 6.73,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/GHS_psdef/wathen120.tar.gz"
+    },
+    {
+      "id": "MaxPlanck/shallow_water1",
+      "group": "MaxPlanck",
+      "name": "shallow_water1",
+      "n": 81920,
+      "nnz": 327680,
+      "posdef": 1,
+      "kind": "computational fluid dynamics problem,327680",
+      "est_mb": 3.9,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/MaxPlanck/shallow_water1.tar.gz"
+    },
+    {
+      "id": "IPSO/HTC_336_9129",
+      "group": "IPSO",
+      "name": "HTC_336_9129",
+      "n": 226340,
+      "nnz": 762969,
+      "posdef": 0,
+      "kind": "power network problem,883422",
+      "est_mb": 9.08,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/IPSO/HTC_336_9129.tar.gz"
+    }
+  ]
+}

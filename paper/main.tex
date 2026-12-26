@@ -1,0 +1,691 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage[section]{placeins}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\newtheorem{theorem}{Theorem}
+
+\newcommand{\nh}{\texttt{native-hsl}}
+\newcommand{\nhver}{\texttt{native-hsl 1.0.0}}
+\newcommand{\code}[1]{\texttt{#1}}
+\emergencystretch=2em
+
+\title{\textbf{\nhver: A Zero-Dependency Pure-Rust AVX-512 Multifrontal Symmetric Indefinite $LDL^T$ Sparse Direct Solver}}
+
+\author{
+  Hugo Polloli\thanks{Corresponding author. Independent project, Lyon, France. Development methodology, AI authorship, and non-affiliation disclosures appear in Section~\ref{sec:provenance}.}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Sparse symmetric indefinite linear systems $Ax = b$, including zero-diagonal Karush-Kuhn-Tucker (KKT) saddle points in interior-point optimization, require a direct solver that preserves exact matrix inertia under Sylvester's law while sustaining high multicore BLAS-3 throughput.
+Existing solvers carry practical deployment trade-offs: CoinHSL MA27/MA57/MA97 require manual registration and non-redistributable tarballs, open-source MUMPS and SPRAL SSIDS depend on multi-language Fortran/BLAS/METIS toolchains, and pure-Rust \code{faer} omits inter-supernode delayed pivoting.
+We present \nhver, a zero-dependency pure-Rust multifrontal $LDL^T$ solver (58,193 core lines plus a 3,551-line Fortran-77 ABI compatibility crate) independently implemented from published numerical linear algebra literature, with zero source code, headers, lookup tables, or binary artifacts copied or translated.
+Distributed as source-available, noncommercial software under PolyForm Noncommercial 1.0.0 (not OSI open-source; commercial use requires a separate license), \nhver{} enables public source distribution for noncommercial, academic, and CI workflows with zero external dependencies and drop-in C and \code{MA27}/\code{MA57} interfaces.
+No code was written by hand: autonomous AI agents authored the solver, tests, scripts, and manuscript drafts under human direction, with no external reproduction yet.
+Core components include parallel two-tier Ruiz/auction equilibration, AMD/AMF and parallel Multilevel Nested Dissection with Halo-MD leaves, density-adaptive amalgamation, Zen~5 \code{24x8} AVX-512 (1,080~GFLOP/s FP64) and \code{8x6} AVX2 microkernels, $O(1)$ KKT doomed-delay pruning, a lock-free Chase-Lev DAG pool with nested parallelism, \code{DD-GMRES(10)-IR}, and opt-in FP32+FGMRES.
+On 24 SuiteSparse flagship matrices (AMD Ryzen~7 9800X3D, 8T), \nhver{} verifies 24/24 ($\eta \le 1.04\times 10^{-13}$, median $2.16\times 10^{-16}$, exact inertia).
+Against Intel MKL PARDISO 8T default (\code{iparm[1]=3}) it is $1.62\times$ faster in total time over 18 common matrices and $1.57\times$ over 125 common matrices of a 156-matrix corpus, but its numeric factorization is slower overall ($0.93\times$ and $0.76\times$); the total-time advantage comes from symbolic analysis and triangular solve.
+All runs used an AMD CPU, where MKL appears to take an AVX2 path, and no Intel CPU has been tested.
+On the flagship suite the total-time ratios against other baselines are $2.40\times$ (MKL KKT-scaled, $1.22\times$ factor), $5.33\times$ (cuDSS on an RTX~3070), and, 8T vs.\ 1T, $3.32\times$ (MA27), $3.20\times$ (MUMPS) and $11.71\times$ (SuperLU).
+On the 156-matrix corpus it solves 155/156 with no timeouts and is $3.36\times$ faster than MA27 (8T vs.\ 1T).
+A synthetic 50-iteration repeated-refactorization loop gives $1.43\times$ to $1.52\times$ against MKL, and a live \code{MadNLP.jl} AC-OPF run gives $1.30\times$ against single-threaded MA27.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Direct factorization of large, sparse, real symmetric indefinite linear systems $Ax = b$ sits on the critical path of interior-point nonlinear programming (IPOPT~\cite{wachter2006ipopt}, MadNLP~\cite{shin2021madnlp}), saddle-point computational fluid dynamics, geomechanics, and structural buckling analysis.
+Unlike positive-definite systems handled by sparse Cholesky, indefinite saddle-point matrices of the form
+\begin{equation}
+  A = \begin{pmatrix} H & B^T \\ B & -C \end{pmatrix}, \qquad C \succeq 0,
+\end{equation}
+frequently contain zero diagonal blocks ($C = 0$) and entries spanning 10 to 20 orders of magnitude across primal Hessian and dual constraint rows.
+Interior-point optimizers additionally require the exact eigenvalue inertia $(n_+, n_-, n_0)$ of $A$ at every iteration to verify second-order optimality and trigger primal-dual regularization when the inertia is incorrect.
+Computing a congruence factorization
+\begin{equation}
+  P (D_s A D_s) P^T = L D L^T,
+  \label{eq:congruence}
+\end{equation}
+with strictly positive diagonal scaling $D_s = \operatorname{diag}(s_1, \dots, s_n)$ ($s_i > 0$), permutation $P = P_{\text{num}} P_{\text{sym}}$, unit lower-triangular $L$, and block-diagonal $D$ composed of $1\times 1$ and $2\times 2$ pivot blocks, preserves exact inertia in exact arithmetic by Sylvester's law of inertia whenever no artificial diagonal shift is introduced (\code{static\_reg = 0}); in floating-point arithmetic, backward stability guarantees exact inertia of a nearby matrix $A + \Delta A$, which can still flip near-zero eigenvalues on nearly singular problems (Sections~\ref{sec:bench156} and~\ref{sec:limits}).
+
+Despite four decades of algorithmic progress, practitioners building symmetric indefinite optimization and scientific workflows face three practical deployment obstacles:
+\begin{itemize}
+  \item \textbf{Distribution and build-chain friction in HSL:} The Harwell Subroutine Library codes MA27~\cite{duff1983multifrontal}, MA57~\cite{duff2004ma57}, and MA97 remain the historical accuracy and inertia reference for IPOPT, but CoinHSL tarballs require manual registration and cannot be publicly redistributed in source repositories or automated CI workflows.
+  \item \textbf{Multi-language dependency complexity:} Open-source Fortran/C++ multifrontal solvers such as MUMPS~\cite{amestoy2001mumps} and SPRAL SSIDS~\cite{hogg2016aptp,duff2020aptp} require external Fortran compilers, vendor BLAS/LAPACK, METIS/Scotch, and OpenMP/MPI runtimes; moreover, default single-threaded MUMPS configurations (as shipped with IPOPT and MadNLP) default to AMD ordering (\code{ICNTL(7) = 0}) and suffer severe fill on 3D or expander graphs.
+  \item \textbf{Pivoting limitations in pure-Rust and unsymmetric solvers:} The pure-Rust \code{faer} library (\code{0.24.4}) provides supernodal intranodal $LBL^T$ factorization, but cannot delay pivots across supernode boundaries and therefore fails with non-finite entries on zero-diagonal KKT saddle points. Unsymmetric sparse LU solvers such as SuperLU~\cite{li2005superlu} double factor storage and flops and cannot compute symmetric inertia.
+\end{itemize}
+
+This paper presents \nhver, a zero-dependency pure-Rust symmetric indefinite multifrontal solver independently implemented from published numerical linear algebra literature, with zero source code, headers, lookup tables, or binary artifacts copied or translated.
+\nhver{} is distributed as \textbf{source-available, noncommercial software} under the PolyForm Noncommercial License 1.0.0 (not OSI open-source; commercial use requires a separate license).
+Its practical deployment gain over gated CoinHSL tarballs is public source distribution for noncommercial, academic, research, and CI workflows combined with a single-language, zero-dependency build chain: the core crate declares an empty \code{[dependencies]} table in \code{Cargo.toml}, implementing graph compression, AMD, AMF, parallel Multilevel Nested Dissection, auction/Ruiz equilibration, AVX-512/AVX2 microkernels, lock-free task-DAG scheduling, and \code{DD-GMRES-IR} directly over Rust's standard library and \code{core::arch} intrinsics.
+To enable adoption in existing optimization pipelines without recompilation, \nhver{} ships alongside a pure-Rust \code{native-hsl-coinhsl} crate exporting Fortran-77 ABI symbols for both \code{MA27} and \code{MA57}, plus a stable C ABI (\code{include/native\_hsl.h}) and thin adapters for IPOPT, MadNLP, CasADi, PETSc, Eigen/C++, Julia, and Python/SciPy.
+
+\paragraph{Trademark and Non-Affiliation Notice.}
+HSL (Harwell Subroutine Library) is a product of the Science and Technology Facilities Council (STFC). \nh{} is an independent project and is not affiliated with, endorsed by, or derived from STFC, HSL, or CoinHSL.
+
+\subsection{Independent Implementation, Licensing, and AI-Assisted Engineering Disclosure}
+\label{sec:provenance}
+
+\nhver{} was independently implemented from published numerical linear algebra literature~\cite{amestoy1996amd,amestoy2004amd,arioli1989backward,ashcraft1998rook,bunch1977symmetric,carson2018gmresir,chase2005deque,duff1983multifrontal,duff2001mc64,duff2004ma57,duff2005mc64sym,duff2020aptp,fiduccia1982fm,george1973nd,gilbert1994colcounts,goto2008gemm,higham2002accuracy,hogg2016aptp,karypis1998metis,knight2014ruiz,liu1990etree,rothberg1998amf,ruiz2001scaling,vanzee2015blis}, with zero source code, headers, lookup tables, or binary artifacts copied or translated from HSL, SPRAL, SuiteSparse, METIS, MUMPS, PARDISO, BLIS, OpenBLAS, Eigen, \code{faer}, or IPOPT.
+The codebase comprises 58,193 lines in \code{src/}, 3,551 lines in \code{crates/native-hsl-coinhsl/src/}, and 1,976 lines in \code{tests/adversarial\_tests.rs}, licensed as source-available, noncommercial software under the PolyForm Noncommercial License 1.0.0 (not OSI open-source).
+
+\paragraph{AI-Assisted Engineering Disclosure.}
+No code in \nhver{} was written by hand.
+The project was developed using a human-directed, multi-agent AI engineering workflow: the human author owned project scope, architectural decisions, acceptance criteria, benchmark design, and review, while autonomous AI coding agents implemented all Rust modules, the automated unit/adversarial/FFI test suites, the benchmark and verification scripts, and the manuscript drafts.
+Because frontier language models are trained on public software corpora (which include open-source sparse direct solvers and BLAS libraries), no external solver source code was provided in prompts or workspace context, yet this workflow does not constitute a formal two-team legal isolation protocol.
+Furthermore, no independent external human code audit or third-party benchmark reproduction has occurred yet.
+To mitigate shared-assumption risk between agent-written code and agent-written tests, every numerical and performance claim in this manuscript is backed by deterministic verification scripts and raw CSV logs comparing \nhver{} against independent external solver binaries on real SuiteSparse matrices~\cite{davis2011suitesparse} and live IPOPT/MadNLP problems.
+
+\section{Solver Architecture}
+\label{sec:arch}
+
+Figure~\ref{fig:pipeline} illustrates the end-to-end execution pipeline of \nhver, and Table~\ref{tab:arch_compare} contrasts its structural design choices against six reference sparse direct solvers.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.40cm and 0.42cm,
+  box/.style={rectangle, draw=black!75, rounded corners=2pt, fill=blue!4, text width=3.15cm, align=center, font=\footnotesize, inner sep=4pt, minimum height=1.35cm},
+  kbox/.style={rectangle, draw=black!75, rounded corners=2pt, fill=green!6, text width=3.15cm, align=center, font=\footnotesize, inner sep=4pt, minimum height=1.35cm},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, draw=black!80}
+]
+  \node[box] (in) {Lower CSC\\ \code{SymCscMatrix}\\(0-based, validated)};
+  \node[box, right=of in] (scale) {2-Tier Scaling\\Par.\ Ruiz / Auction\\Fused \code{perm\_vals}};
+  \node[box, right=of scale] (ord) {Compression +\\Ordering (\code{Auto})\\AMD / \code{HybAMF} / ND};
+  \node[box, right=of ord] (sym) {Symbolic Analysis\\Etree, Col Counts\\Density Amalg.};
+  \node[box, right=of sym] (dag) {\code{NestedDagPool}\\Chase-Lev + \code{AtomicU64}\\\code{DisjointSlots<T>}};
+
+  \node[kbox, below=0.80cm of dag] (asm) {Frontal Assembly\\Parallel RLE Ext-Add\\\code{DirectDense} Reuse};
+  \node[kbox, left=of asm] (piv) {Dense Frontal $LDL^T$\\Stack Small + 2-Level\\\code{NB=192..384} + KKT};
+  \node[kbox, left=of piv] (gemm) {Schur Update\\Zen~5 \code{24x8} AVX-512\\\code{8x6} AVX2 / Scalar};
+  \node[kbox, left=of gemm] (cb) {Contribution Block\\Delayed Pivots +\\CB / Factor Recycle};
+  \node[box, left=of cb] (sol) {Solve + Refinement\\AVX-512 / BLAS-3\\IR + \code{DD-GMRES(10)}};
+
+  \draw[arr] (in) to (scale);
+  \draw[arr] (scale) to (ord);
+  \draw[arr] (ord) to (sym);
+  \draw[arr] (sym) to (dag);
+  \draw[arr] (dag) to (asm);
+  \draw[arr] (asm) to (piv);
+  \draw[arr] (piv) to (gemm);
+  \draw[arr] (gemm) to (cb);
+  \draw[arr] (cb) to (sol);
+  \draw[arr, dashed] (cb.south) -- ++(0,-0.45) -| node[pos=0.25, below, font=\scriptsize] {parent front} (asm.south);
+\end{tikzpicture}%
+}
+\caption{Execution pipeline of \nhver. Symbolic analysis outputs reusable permuted CSC maps, supernode row patterns, and \code{cp\_weight} priorities; numeric factorization traverses the assembly tree bottom-up on \code{NestedDagPool} with \code{FactorBufferRecycle} and \code{refactor\_values} reuse across interior-point iterations.}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Architectural comparison of \nhver{} against reference symmetric indefinite sparse direct solvers.}
+\label{tab:arch_compare}
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lllllll@{}}
+\toprule
+Property & \nhver & HSL MA27 & HSL MA57 & MA97 / SSIDS & PARDISO & \code{faer 0.24.4} \\
+\midrule
+Factorization & Multifrontal & Multifrontal & Multifrontal & Multifrontal & Left-looking & Left-looking \\
+Ordering & AMD/AMF/ND & MD & AMD/METIS & AMD/METIS & METIS ND & AMD only \\
+Amalgamation & Density-adapt. & None & \code{NEMIN} & \code{NEMIN} & Supernode & Zero-frac \\
+Pivoting & BK/Rook/APTP & Duff-Reid & Duff-Reid & Tiled APTP & Intranodal+pert. & Intranodal BK \\
+Delayed pivots & Inter-front & Inter-front & Inter-front & Inter-front & No (perturbs) & No (fails KKT) \\
+Dense kernel & \code{24x8} AVX-512 & BLAS-1/2 & Ext.\ BLAS-3 & Ext.\ BLAS-3 & Vendor BLAS-3 & Rust SIMD \\
+Parallelism & Chase-Lev+Nested & 1T & 1T (or BLAS) & Task DAG & OpenMP & Intra-node only \\
+Scaling & Par.\ Ruiz/Auction & Ext.\ MC19 & MC64/MC77 & MC64/Ruiz & Opt.\ MC64 & None \\
+Refinement & IR + DD-GMRES & External & Classical IR & Classical IR & CGS / IR & External \\
+Runtime deps & Zero (Rust std) & F77 & F90 + BLAS & F90/C++/METIS & Prop.\ MKL & Rust crates \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Parallel Two-Tier Inertia-Preserving Equilibration}
+\label{sec:scaling}
+
+Optimization KKT systems and multi-physics finite-element matrices routinely mix rows differing by $10^8$ to $10^{18}$ in magnitude, distorting the threshold pivot test $|a_{kk}| \ge u \max_i |a_{ik}|$.
+\nhver{} performs an $O(n)$ diagonal sign scan in \code{src/matrix.rs} and dispatches to a parallel two-tier symmetric congruence scaler $B = D_s A D_s$ ($D_s > 0$, preserving exact Sylvester inertia in exact arithmetic) via \code{equilibrate\_scale\_only\_par} and \code{ruiz\_equilibrate\_values\_par}, fusing scaling multiplication directly into parallel permuted value scatter (\code{perm\_vals}) so no intermediate scaled CSC copy is allocated:
+
+\begin{enumerate}
+  \item \textbf{Pass-0 well-scaled bypass and Tier 1 (Definite-diagonal systems: zero zero-diagonals and all diagonals same sign):} A single pass inspects column norms and exits immediately if the input is already well equilibrated. Otherwise, parallel single-pass branchless symmetric $\ell_\infty$ Ruiz equilibration~\cite{ruiz2001scaling,knight2014ruiz} (up to 10 sweeps, \code{tol = 1e-2}) computes row/column norms without matrix copies and rounds every scaling factor $s_i$ to its nearest power of two via \code{round\_pow2\_scale}.
+  Because multiplication by $2^{e_i + e_j}$ modifies only the IEEE-754 exponent bits, $\operatorname{fl}(D_s A D_s) = D_s A D_s$ incurs zero mantissa rounding error barring exponent overflow or subnormal underflow.
+  This preserves exact algebraic cancellations in near-singular Neumann boundary modes while bringing row norms within a factor of two of unity.
+
+  \item \textbf{Tier 2 (Indefinite, KKT, or zero-diagonal systems):} Dispatches via precomputed single-pass structural statistics (\code{counts}, \code{col\_max}, diagonal signs, and maximum degree).
+  Well-behaved indefinite matrices without heavy zero-diagonal KKT coupling take a self-verifying branchless Ruiz fast path (automatically escalating if residual norm deviation exceeds $0.25$).
+  Hard indefinite, zero-diagonal KKT, QP, and arrow systems run a compact SPRAL-style symmetric auction matcher (\code{scale\_auction\_core}, packed 8-byte \code{AuctionEdge(u32, f32)} entries with log-transformed weights and parallel deterministic Jacobi/Gauss-Seidel updates) replacing the heavier shortest-augmenting-path MC64~\cite{duff2001mc64,duff2005mc64sym} inner loop while maintaining Duff-Pralet symmetrization and exact scale recomputation $B_{ij} = s_i A_{ij} s_j$ from original matrix values.
+  Sparse-first ordering on bordered block-diagonal (BBD) arrow matrices ($\text{max\_deg} > 64 \land \text{max\_deg} > 16 \cdot \text{avg\_deg}$) prevents augmenting-path blowup on dense constraint borders such as \code{boyd1} and \code{c-64} while preserving natural mesh locality on PDE matrices such as \code{stokes128}.
+\end{enumerate}
+
+When auction matching achieves low coverage on heavily singular inputs, Tier~2 falls back to \code{guarded\_kkt\_ruiz}: unlike naive diagonal-first scaling (which inflates tiny $10^{-12}$ inactive IPOPT barrier diagonals by $10^6$ and causes spurious $1\times 1$ pivots and wrong inertia), it scales only strong diagonals satisfying $|A_{jj}| \ge 10^{-8} \|A_{:,j}\|_\infty$ before running branchless $\ell_\infty$ Ruiz sweeps.
+Zero rows receive $s_i = 1.0$.
+Relative to diagonal-first Ruiz on 23 SuiteSparse indefinite ablation matrices, matching-based equilibration reduced total delayed pivots by 43.1\% and total \code{scale + factor} time by $1.60\times$.
+
+\subsection{Fill-Reducing Ordering and Symbolic Analysis}
+\label{sec:ordering}
+
+The ordering subsystem (\code{src/ordering/}) first checks for identical closed neighborhoods $N[u] = N[v]$ in $O(n + \text{nnz})$ using a SplitMix64 bijective hash mixer, compressing structural supervariables whenever $n_{\text{orig}} / n_{\text{comp}} \ge 1.20$ for AMD/AMF or $\ge 1.05$ for Nested Dissection.
+Three fill-reducing algorithms are provided:
+
+\begin{itemize}
+  \item \textbf{Cache-tiered \code{u16}/\code{u32} AMD (\code{amd.rs}):} Implements Amestoy-Davis-Duff AMD~\cite{amestoy1996amd,amestoy2004amd} with a 16-byte \code{Core<u16>} vertex record (4 records per 64-byte cache line) for $n < 65{,}535$ and \code{V = u32, L = u16} (with automatic lossless fallback to \code{L = u32} if a front exceeds 65,535) for larger graphs.
+  Dense rows are stripped via \code{P99Hybrid}: an $O(n)$ L1-resident counting histogram (zero sorting, zero allocation when $\text{max\_deg} \le \text{min\_floor}$) computes
+  \begin{equation}
+    \tau = \min\!\Big(\lfloor k_{\text{cap}}\sqrt{n} \rfloor,\; \max\!\big(\text{min\_floor},\; \lfloor 3.5 \cdot p_{99}(\text{deg}) \rfloor\big)\Big),
+  \end{equation}
+  catching graded heavy-tail BBD borders (\code{boyd1}, \code{c-64}, \code{brainpc2}) without false positives on regular meshes. If removing dense rows isolates all remaining vertices (pure arrowhead BBD graphs), AMD exits immediately without allocating a quotient graph.
+
+  \item \textbf{Hybrid Mass-Amortized AMF (\code{amf.rs}, \code{HybAMF-Bitset}):} Implements an approximate minimum fill ordering~\cite{rothberg1998amf} scoring each supervariable of mass $m = \text{nv}[i]$ and external degree $d$ by $\text{score}(i) = \text{fill}/m + d + (m - 1)/2$, where $\text{fill} = \min(\text{fill}_{\text{all}}, \text{fill}_{\text{tight}})$ combines an $O(1)$-per-element disjoint-complement bound with a degree-capped two-clique bound.
+  Scores in $[0, 4096)$ reside in an $O(1)$ two-level 64-bit hierarchical bitset queue (3-instruction minimum extraction via \code{trailing\_zeros}) backed by a 4-ary indexed overflow min-heap.
+
+  \item \textbf{Deterministic Parallel Multilevel Nested Dissection (\code{nd.rs}):} Built on a single-scope idle-aware worker pool (\code{SharedPool}) combining a max-size \code{BinaryHeap<NdTask>} with helper \code{par\_for} batches that execute inline once all cores are saturated on independent subtrees.
+  Coarsening visits vertices in 96-bucket log-linear degree order (SHEM), combining weighted-degree normalized heavy-edge matching $w(u,v) / \sqrt{\text{wdeg}(u)\text{wdeg}(v)}$ with local Jaccard similarity $|N(u)\cap N(v)| / |N(u)\cup N(v)|$ (gated by a 64-vertex level-0 triangle probe to skip Jaccard on bipartite graphs), METIS-style vertex-weight ceilings~\cite{karypis1998metis}, multi-stage 2-hop coarsening under ratio guards ($>80\%/85\%/90\%$), and a dense-stop guard ($n \le 512$ and edge density $\ge 15\%$).
+  Coarse bisection uses flat-CSR Dinic max-flow and frontier-list GGGP with adaptive trial budgets (8 top-level, 4 mid, 2 near-leaf), followed by coarsest-level edge-cut FM refinement, non-jamming $O(|S|)$ boundary-list Fiduccia-Mattheyses~\cite{fiduccia1982fm} vertex-separator refinement with incremental dirty-only rollback, and exact ancestor-separator bitset Halo Minimum Degree (Halo-MD) ordering on leaf subgraphs ($n \le 128$, tracking frozen ancestor-separator adjacencies during leaf elimination, with AMD fallback when halo adjacencies are absent or exceed the bitset window).
+  In isolated ordering benchmarks across 13 SuiteSparse graphs, this multilevel ND pipeline produces lower exact symbolic fill than Intel MKL's METIS on 12/13 tested matrices.
+  Deterministic per-branch RNG seeding guarantees bit-for-bit identical permutations across any thread count.
+\end{itemize}
+
+\paragraph{Symbolic Analysis, \code{Auto} Selector, and Density-Adaptive Amalgamation.}
+In \code{src/symbolic/}, \code{OrderingStrategy::Auto} evaluates AMD first via a direct permuted elimination tree (\code{fast\_\allowbreak build\_\allowbreak etree\_\allowbreak permuted}, eliminating the first \code{permute\_\allowbreak lower} pass~\cite{liu1990etree}) and Gilbert-Ng-Peyton exact column counts accelerated by Davis's directed postorder DSU~\cite{gilbert1994colcounts,davis2006csparse}.
+An $O(n)$ Brent's-Law cost model predicts factorization time from total work $W = \sum_k c_k^2$, critical-path span $S$, an early-zero-diagonal delayed-pivot multiplier, and a pure zero-diagonal graph penalty ($z_{\text{frac}} > 0.80 \land \text{max\_col} \ge 1{,}000$) that steers zero-diagonal adjacency graphs toward balanced ND trees.
+Nested Dissection is considered starting at $n \ge 4{,}000$ for dense 3D grids and meshes (average degree $24$ to $128$, or predicted AMD factor time $> 2\times$ ND overhead) and at $n \ge 8{,}000$ generally, invoking ND only when predicted factorization savings exceed its parallel ordering overhead.
+
+Fundamental supernodes are then merged via bottom-up contiguous-preserving density-adaptive relaxed amalgamation (\code{etree.rs}, \code{panel\_cap = max(nemin, 256)}).
+\code{AmalgConfig::\allowbreak recommended\_\allowbreak for\_tree} adapts amalgamation aggressiveness to average column density $\bar{c} = (\sum_k c_k)/n$: dense 3D and expander trees ($\bar{c} \ge 75$) retain full \code{nemin = 32} to keep BLAS-3 fronts large and DAG task counts low, whereas sparse 2D, circuit, and KKT trees ($\bar{c} < 75$) tighten \code{eff\_nemin}, cap local small-front explicit zeros ($\le 45\%$), and bound sibling leaf packing proportionally to tree width, cutting sparse-tree fill by 21\% to 73\%.
+Merging is governed by five explicit rules:
+\begin{enumerate}
+  \item Zero-fill structural merges ($\text{extra\_zeros} = 0$, up to \code{panel\_cap} columns).
+  \item Classic Duff-Reid small-pair merges ($n_c < \text{nemin} \land n_p < \text{nemin}$, cumulative explicit zeros $\le 25\%$).
+  \item Large-front anti-fragmentation merges ($f_p \ge 512$, $n_c, n_p < \text{panel\_cap}$, cumulative explicit zeros $\le 5\%$), eliminating giant-front allocation churn on expander and 3D spines (on \code{sparsine}, this rule cuts frontal allocation traffic by $9.0\times$ and contribution-block traffic by $11.2\times$ at $+0.3\%$ fill and $+0.8\%$ FLOPs).
+  \item FLOP-guarded relaxed multi-child absorption ($n_c < \text{nemin}$, $\le 25\%$ zeros, and cumulative extra FLOPs $\le 10\%$ computed via the incremental identity $\Delta\text{flops} = \text{extra\_zeros}\cdot(f_p + f_c)$ under the standard continuous symmetric $LDL^T$ cubic model $\frac{1}{3}(f^3 - (f - n_s)^3)$).
+  \item Bounded small-sibling leaf packing ($\le \min(\text{nemin}, 16)$ columns) plus $O(n)$ splitting of non-root supernodes exceeding \code{panel\_cap} while keeping root supernodes unsplit for full intra-front parallelism.
+\end{enumerate}
+Finally, \code{assembly.rs} constructs $O(1)$ child-to-parent relative row maps (\code{sn\_rel\_map}) and top-down critical-path scheduling weights $\text{cp\_weight}[s] = \text{front\_flops}[s] + \text{cp\_weight}[\text{parent}[s]]$.
+
+\subsection{SIMD Microkernels and Dense Frontal Factorization}
+\label{sec:kernels}
+
+The dominant numeric operation in supernodal multifrontal factorization is the symmetric lower-triangular Schur complement update $C_{\text{lower}} \leftarrow C_{\text{lower}} - L_{21} D_{11} L_{21}^T$.
+As in BLIS-structured solvers~\cite{goto2008gemm,vanzee2015blis}, \nhver{} decouples $1\times 1$ and $2\times 2$ pivot block logic from the $O(m^2 k)$ inner loop by materializing $W = L_{21} D_{11}$ in $O(mk)$ time, reducing the update to a pure lower-triangular rank-$k$ GEMM (\code{gemm\_nt\_lower\_sub}).
+
+\paragraph{Zen~5 96~MiB 3D V-Cache Cache-Tiled AVX-512 and AVX2 Microkernels (\code{gemm\_avx512.rs}).}
+Runtime CPUID dispatch selects among three backends:
+\begin{itemize}
+  \item \textbf{AVX-512 (\code{avx512f,fma} only):} Uses an 8x $k$-unrolled \code{24x8} ZMM microkernel plus masked edge and diagonal microkernels (24 ZMM accumulators, 3 aligned A-loads, 2 ping-pong B-broadcast registers = 29/32 ZMMs, verified zero inner-loop stack spills via \code{rustc -{}-emit=asm} and zero \code{avx512dq} instructions for Knights Landing compatibility).
+  The inner loop accumulates $-A B^T$ into zeroed registers and issues \code{\_mm\_prefetch<T0>} on all 24 cache lines of $C$ before loop exit to hide DDR5 latency on $m = 8192$ fronts while keeping $C$ resident in Zen~5's 48~KiB L1D.
+  L1D-set-conflict-free AVX-512 strip packers (135.1~GB/s) pack $A$ and $B$ once per dynamic $k$-slab (\code{kc} $\le 384$) with L2-aware $m$-blocking and longest-processing-time (LPT) tile scheduling into persistent 64-byte-aligned workspaces, while small fronts execute a direct unpacked AVX-512 fast path.
+  On an 8-core AMD Ryzen~7 9800X3D (Zen~5), the FP64 kernel reaches up to 1,080~GFLOP/s on rectangular updates and 1,055~GFLOP/s on lower-triangular Schur updates.
+  \item \textbf{AVX2 (\code{avx2,fma}):} Uses an \code{8x6} YMM microkernel (\code{NC = 240}, a multiple of $\operatorname{lcm}(8,6,4) = 24$; 12 accumulators + 2 A + 1 reused B = 15/16 YMM registers, zero inner-loop spills under \code{-C target-cpu=x86-64-v3}), achieving 71.5 to 72.7~GFLOP/s single-threaded on Zen~5.
+  \item \textbf{Scalar fallback:} A cache-tiled \code{4x4} microkernel (15.9~GFLOP/s 1T) ensures portability to non-x86 architectures.
+\end{itemize}
+
+\paragraph{Stack Small-Front Kernel, Band-Parallel Panels, \code{HybridAuto} SQD, and KKT Fast Paths (\code{dense\_ldlt.rs}).}
+Small fronts ($\text{front\_size} \le 32$) bypass heap scratch buffers entirely via a zero-allocation stack-backed micro-factorizer with unrolled AVX-512F rank-1 and rank-2 updates.
+For large fronts ($m \ge 512$), \nhver{} uses two-level row-banded panel blocking: outer panels of width \code{NB\_OUTER = 192} ($512 \le m < 4096$) or \code{384} ($m \ge 4096$) are factored in inner sub-panels of width \code{NB\_INNER = 32} inside a padded shadow band buffer (padded stride $+8$ doubles to eliminate 4~KiB set aliasing) with band-parallel fused optimistic $1\times 1$ updates, deferred \code{l\_inner} synchronization, single-pass AVX-512F fused GEMV+\code{max\_abs}, parallel zero-allocation \code{compute\_front\_scale}, and parallel small-$K$ giant Schur updates partitioned over equal-area column slabs (\code{DenseSlabBounds}).
+This lifts arithmetic intensity on $m \ge 4096$ fronts out of the DDR5 bandwidth wall.
+
+Three algorithmic fast paths operate inside \code{factor\_front\_partial}:
+\begin{enumerate}
+  \item \textbf{\code{HybridAuto} SPD/NSD/SQD fast path:} Eliminates per-front workspace allocations via thread-local \code{PanelScratch} and a stack-backed path for \code{n\_elim\_target = 1}.
+  On fronts whose initial diagonals are nonzero and same-sign (SPD or negative-definite) or on symmetric quasi-definite (SQD) panels where dual diagonals become nonzero after primal elimination, single-pass AVX-512 fused GEMV + $W$ store + $L$ scaling + $|L_{ij}| \le u^{-1}$ + Inf/NaN verification factors \code{SUB\_NB = 16} sub-blocks with BLAS-3 intra-panel updates.
+  If any column violates the threshold or finiteness bound, exact bit-for-bit rollback from \code{w\_buf} transfers control to full $1\times 1$/$2\times 2$ Bunch-Kaufman~\cite{bunch1977symmetric}, Rook~\cite{ashcraft1998rook}, or APTP~\cite{duff2020aptp} pivoting.
+
+  \item \textbf{KKT Delay-Burst Fast Path and $O(1)$ Doomed-Delay Pruning:} Profiling KKT matrices (\code{ncvxqp1}, \code{cvxqp3}, \code{bratu3d}, \code{ncvxqp3}) showed that 44\% to 53\% of unpruned factorization time went to BLAS-2 \code{compute\_updated\_col} gathers on un-eliminable delayed columns, of which 99.0\% to 100.0\% fail for every partner in the front.
+  This behavior is governed by an exact necessary condition:
+
+  \begin{theorem}[Necessary Condition for Duff-Reid $2\times 2$ Acceptance]
+  \label{thm:kkt_prune}
+  Let column $c \in [k, n_e)$ of a symmetric front have diagonal $d_{11} = A_{cc}$, active off-diagonal norm $m_{\mathrm{act}} = \max_{r \in [k, n_e)\setminus\{c\}} |A_{rc}|$, and update-block norm $m_{\mathrm{upd}} = \max_{i \in [n_e, m)} |A_{ic}|$.
+  For threshold $u \in (0, 0.5]$, if
+  \begin{equation}
+    |d_{11}| + m_{\mathrm{act}} < u \cdot m_{\mathrm{upd}},
+  \end{equation}
+  then no partner $r \in [k, n_e) \setminus \{c\}$ can satisfy the Duff-Reid $2\times 2$ pivot test with column $c$.
+  \end{theorem}
+
+  \begin{proof}
+  For any partner $r \in [k, n_e)\setminus\{c\}$, let $d_{21} = A_{rc}$, $d_{22} = A_{rr}$, $\gamma_k = \max_{i \in [k, m)\setminus\{c, r\}} |A_{ic}| \ge m_{\mathrm{upd}}$, and $\gamma_r = \max_{i \in [k, m)\setminus\{c, r\}} |A_{ir}|$.
+  The Duff-Reid condition requires nonsingular $D_2$ ($\det D_2 \neq 0$) and $|D_2^{-1}| \begin{pmatrix} \gamma_k \\ \gamma_r \end{pmatrix} \le u^{-1} \begin{pmatrix} 1 \\ 1 \end{pmatrix}$, which implies
+  $|\det D_2| \ge u (|d_{22}| \gamma_k + |d_{21}| \gamma_r)$ and $|\det D_2| \ge u (|d_{21}| \gamma_k + |d_{11}| \gamma_r)$.
+  From the triangle inequality $|\det D_2| \le |d_{11}||d_{22}| + d_{21}^2$, the first bound gives
+  $(u\gamma_k - |d_{11}|)|d_{22}| \le d_{21}^2 - u |d_{21}| \gamma_r \le d_{21}^2$.
+  Since $|d_{21}| \le m_{\mathrm{act}}$ and $|d_{11}| + m_{\mathrm{act}} < u m_{\mathrm{upd}} \le u\gamma_k$, we have $u\gamma_k - |d_{11}| > |d_{21}| \ge 0$.
+  If $d_{21} = 0$, nonsingularity of $D_2$ ($\det D_2 = d_{11} d_{22} \neq 0$) forces $d_{22} \neq 0$, so dividing the first bound by $|d_{22}|$ yields $u\gamma_k \le |d_{11}|$, contradicting $|d_{11}| < u m_{\mathrm{upd}} \le u\gamma_k$.
+  If $|d_{21}| > 0$, then $|d_{22}| < |d_{21}|$, so the second bound yields
+  $u|d_{21}|\gamma_k \le |d_{11}||d_{22}| + d_{21}^2 \le |d_{21}|(|d_{11}| + |d_{21}|)$ (with equality at $d_{11} = 0$), giving $u\gamma_k \le |d_{11}| + |d_{21}| \le |d_{11}| + m_{\mathrm{act}} < u m_{\mathrm{upd}} \le u\gamma_k$, a contradiction.
+  \end{proof}
+
+  Note that the same bound holds directly for exact a posteriori APTP ($\max(|L_{i,1}|, |L_{i,2}|) \le u^{-1}$), because $A_{ic} = d_{11} L_{i,1} + d_{21} L_{i,2}$ implies $|A_{ic}| \le (|d_{11}| + |d_{21}|) u^{-1}$.
+  When a front hits 4 consecutive delays with at least 32 remaining active columns, \nhver{} flushes the open panel via BLAS-3, activates a lazy column max-abs/diagonal cache, and prunes doomed columns in $O(1)$ using Theorem~\ref{thm:kkt_prune} (with a $0.5 u$ floating-point safety margin) using zero-swap in-place scanning.
+  In standalone kernel ablations, this cuts \code{dense\_ldlt} kernel time by $5.16\times$ on \code{ncvxqp1}, $3.80\times$ on \code{bratu3d}, $3.56\times$ on \code{ncvxqp3}, and $3.00\times$ on \code{cvxqp3}.
+
+  \item \textbf{Local Decoupled Zero-Column Commit and NaN Safety:} Identically zero fully-summed columns in non-root fronts are committed locally rather than delayed to the root, preventing $O(m^3)$ root scans on structurally singular KKT systems such as \code{GHS\_indef/dtoc} (nullity 4,999).
+  A fully-summed column satisfying $|a_{kk}| \le \epsilon_{\text{eff}}$ and $\max_{i>k} |a_{ik}| \le \epsilon_{\text{eff}}$ is committed locally with $\epsilon_{\text{eff}} = \text{small\_pivot\_tol} \cdot \text{front\_scale}$, where \code{front\_scale} uses $\min(\text{front\_max}, 10^4 \cdot \text{median})$ across nonzero column infinity-norms so unscaled interior-point fronts with large $10^{16}$ primal barrier diagonals do not zero valid constraint pivots.
+  Remaining zero pivots at the root are batched in $O(m^2)$ time, and all max-abs reductions propagate \code{f64::NAN} explicitly.
+\end{enumerate}
+
+\subsection{Lock-Free Work-Stealing Multifrontal Engine (\code{NestedDagPool})}
+\label{sec:parallel}
+
+Sparse multifrontal factorization alternates between wide tree parallelism near the leaves and wide dense fronts near the root spine.
+\code{src/parallel/dag\_pool.rs} implements a panic-safe, fork-safe thread pool combining:
+\begin{itemize}
+  \item \textbf{100\%-safe lock-free Chase-Lev deques~\cite{chase2005deque} and packed \code{AtomicU64} job dispatch:} Per-worker cache-line-padded fixed-capacity \code{Box<[\allowbreak AtomicU32]>} ring buffers avoid \code{unsafe} memory reclamation and ABA hazards, paired with lock-free packed \code{AtomicU64} job dispatch and a 150~$\mu$s hybrid spin-wait before \code{Condvar} parking so repeated sub-millisecond interior-point factorizations avoid OS wake latency.
+  \item \textbf{Top-down \code{cp\_weight} leaf-subtree coarsening:} Subtrees and sibling batches are merged top-down by critical-path weight, reducing DAG task counts by 91\% to 97\% (for example, from 22,072 to 1,315 tasks on \code{G2\_circuit} and from 15,700 to 414 on \code{c-64}).
+  When a worker decrements \code{remaining\_deps[parent]} from 1 to 0 (\code{AcqRel}), it continues directly into \code{parent} inline on the same core (keeping contribution blocks hot in L1/L2) unless an unclaimed critical task exceeds \code{2.0x} the parent's weight.
+  Tiny matrices ($\text{total\_flops} < 2\times 10^6$) bypass the pool completely and run inline on 1 thread.
+  \item \textbf{Deadlock-free idle-aware depth-1 nested parallelism:} Non-root intra-front parallelism (\code{NONROOT\_NESTED\_PAR\_THRESHOLD = 384}) propagates \code{is\_nested} through frontal scaling, band updates, and equal-area column-slab Schur updates via \code{parallel\_for\_nested} whenever idle DAG workers are available (or unconditionally on wide fronts).
+  Idle DAG workers help execute open leaf sub-jobs before stealing new DAG nodes, while nested calls inside a leaf sub-job fall back inline, guaranteeing a strictly acyclic depth-1 wait graph.
+\end{itemize}
+
+In \code{src/numeric/multifrontal.rs}, frontal memory management uses lock-free \code{DisjointSlots<T>} and \code{DisjointVec<T>} per-supernode slots (for contribution blocks, factor panels, and local stats) paired with zero-allocation \code{FactorBufferRecycle} (which recycles \code{FrontFactorData} buffers across repeated \code{refactor\_values} calls in interior-point loops), per-thread reusable \code{Front\allowbreak Workspace} buffers, a bounded shared \code{CbBufferPool}, equal-area parallel lower-triangle zeroing, run-length-encoded (RLE) parallel \code{extend\_add} (contiguous AVX-512 \code{vaddpd} for runs $\ge 8$), adaptive non-temporal stores (\code{vmovntpd} above 80~MiB on Zen~5's 96~MiB L3 to eliminate DRAM read-for-ownership traffic), single-child \code{DirectDense} zero-pack handoff, and a hard 4~GiB per-front allocation cap returning \code{SolverError::\allowbreak OutOfMemory} cleanly instead of aborting.
+
+\subsection{Triangular Solve, Multi-RHS BLAS-3, DD-GMRES-IR, and Opt-In FP32}
+\label{sec:solve}
+
+\paragraph{Single- and Multi-RHS Solves (\code{solve.rs}).}
+Repeated solves reuse a caller-owned \code{SolveWorkspace} and cached two-level \code{SolvePlan} with zero steady-state heap allocations; \code{solve\_with\_workspace} takes \code{\&self} for lock-free concurrent solves across threads.
+Forward and backward substitution use AVX-512/AVX2 4- and 8-column unrolled kernels with L1 row blocking (\code{FWD\_ROW\_BLOCK = 512}), blocked diagonal solves (\code{TRSV\_NB = 64}), fused $D^{-1}$ application, and a zero-overhead \code{max\_ir\_steps = 0} fast path that bypasses $\|A\|_\infty$ and SpMV completely for interior-point loops.
+Multi-RHS calls (\code{solve\_batch}) convert to row-major internal layout and dispatch forward updates to BLIS \code{gemm\_nt\_rect\_sub} and backward updates to register-blocked AVX-512 \code{3x8}/\code{4x4} \code{gemm\_tn} microkernels.
+
+\paragraph{Hybrid Classical IR and Carson-Higham \code{DD-GMRES(10)-IR}.}
+By default (\code{max\_ir\_steps = 2}, \code{ir\_tol = 1e-12}), \nhver{} runs cheap rate-based classical iterative refinement in FP64 with exact unscaled normwise backward error~\cite{higham2002accuracy} (contrasted with componentwise sparse backward error~\cite{arioli1989backward}):
+\begin{equation}
+  \eta(x) = \frac{\|Ax - b\|_\infty}{\|A\|_\infty \|x\|_\infty + \|b\|_\infty}.
+  \label{eq:berr}
+\end{equation}
+Let $M = D_s^{-1} P^T \hat{L}\hat{D}\hat{L}^T P D_s^{-1} \approx A$ denote the unscaled approximate factorization corresponding to Eq.~\eqref{eq:congruence}.
+If classical IR stalls with $\eta(x) > 10^{-10}$, \nhver{} lazily allocates a Krylov workspace and escalates to right-preconditioned Carson-Higham \code{DD-GMRES(10)-IR}~\cite{carson2018gmresir} on the equilibrated operator $D_s A M^{-1} D_s^{-1} \approx I$, computing residuals in ${\sim}106$-bit double-double precision via Knuth \code{TwoSum} and FMA \code{TwoProd}.
+
+\paragraph{Opt-In Mixed-Precision FP32 + FGMRES (\code{fp32.rs}).}
+Behind the explicit opt-in \code{PrecisionMode::\allowbreak MixedFp32Auto} (never enabled by default), \nhver{} provides 8x $k$-unrolled AVX-512F FP32 \code{48x8} and \code{32x8} microkernels ($>1{,}326$~GFLOP/s on Zen~5), shared-pack 2D LPT + nested intra-front parallelism, adaptive outer panel widths \code{NB\_OUTER = 256} to \code{512}, \code{LargeFrontPoolF32}/\code{DirectDense} handoff, and blocked AVX-512F FP32 triangular solves while halving front and factor $L$ memory.
+Because inheriting FP64's $u = 0.01$ ($|L_{ij}| \le 100$) amplifies single-step Schur roundoff by $u^{-1}\epsilon_{32} = 100\epsilon_{32} \approx 1.2\times 10^{-5}$ per step (accumulating to $O(10^{-3})$ across wide fronts such as \code{sparsine}), FP32 mode tightens pivoting to \code{DEFAULT\_FP32\_\allowbreak PIVOT\_THRESHOLD = 0.1} ($|L_{ij}| \le 10$), restoring FGMRES(10) convergence to backward error $\eta \le 10^{-12}$.
+If FP32 overflows, produces zero pivots, or fails to reach $\eta \le 10^{-12}$, \code{MixedFp32Auto} transparently re-factors in FP64.
+As detailed in Sections~\ref{sec:fp32} and~\ref{sec:limits}, however, FP32 factorization can flip eigenvalues on near-singular indefinite matrices even when achieving $\eta \le 10^{-14}$, so FP64 remains the mandatory default whenever exact inertia is required.
+
+\subsection{C ABI, CoinHSL \code{MA27}/\code{MA57} Drop-In Shims, and Adapters}
+\label{sec:abi}
+
+The core library exports a 14-function C ABI (\code{include/\allowbreak native\_hsl.h}, \code{src/ffi/\allowbreak c\_api.rs}) with zero-padding \code{NativeHslOptions} (56~B) and \code{NativeHslStats} (128~B) structs, thread-local error messages, \code{std::panic::\allowbreak catch\_unwind} guards on every entry point, \code{native\_hsl\_\allowbreak refactor\_values} for zero-allocation IPM refactorization, and \code{native\_hsl\_\allowbreak solve\_batch}.
+Separately, \code{crates/native-hsl-coinhsl} builds a unified \code{libcoinhsl}-compatible shared library exporting Fortran-77 ABI symbols \code{ma27id\_}, \code{ma27ad\_}, \code{ma27bd\_}, \code{ma27cd\_} (plus single-precision and uppercase/no-underscore aliases) and \code{ma57id\_} through \code{ma57ed\_} over a shared process-wide \code{DagThreadPool} with generation-stamped handle registries and Windows DLL pinning (\code{GET\_MODULE\_HANDLE\_EX\_FLAG\_PIN}) to keep worker threads safe across dynamic unload.
+Stock binaries of IPOPT, MadNLP, CasADi, and Pyomo load this shared library via \code{hsllib} with zero recompilation.
+Additional thin adapters reside in \code{adapters/} and \code{python/} for IPOPT, MadNLP, CasADi, PETSc, Eigen/C++, Julia, and Python/SciPy.
+
+\section{Verification Protocol and Experimental Setup}
+\label{sec:protocol}
+
+\paragraph{Hardware and Toolchain.}
+All benchmarks were executed on a single native Windows~11 workstation equipped with an AMD Ryzen~7 9800X3D (8 physical Zen~5 cores / 16 threads, dual 512-bit AVX-512 FMA pipes, 48~KiB L1D and 1~MiB L2 per core, 96~MiB 3D V-Cache L3), 64~GB DDR5 RAM, and an NVIDIA GeForce RTX~3070 GPU (8~GB VRAM, Ampere GA104).
+\nhver{} was compiled with \code{rustc 1.100.0} (edition 2024, \code{opt-level = 3}, \code{lto = "thin"}, \code{codegen-units = 1}, zero external crate dependencies).
+No Intel CPU was tested.
+On this machine MKL's \code{dgemm} measures 79~GFLOP/s on one core and about 460~GFLOP/s on 8 threads (machine lightly loaded), consistent with an AVX2 code path (the AVX2 FMA peak is about 83~GFLOP/s per core at 5.2~GHz), and \code{MKL\_VERBOSE} reports the generic ``Intel(R) Architecture processors'' path, while \nhver{} uses AVX-512.
+MKL may perform better on an Intel CPU.
+For scale, in a separate session on a machine that was not idle, forcing \nhver{} to AVX2 moved it from $1.42\times$ to $1.37\times$ total and from $0.78\times$ to $0.67\times$ factor against MKL on 17 flagship matrices (\code{sparsine} excluded); these figures are indicative only.
+
+\paragraph{Reference Baselines and Settings.}
+We compare \nhver{} (1 thread and 8 physical-core threads, default \code{Auto} ordering, APTP $u = 0.01$, scaling enabled, \code{max\_ir\_steps = 2} classical IR with lazy escalation to \code{DD-GMRES(10)-IR} if $\eta > 10^{-10}$, \code{ir\_tol = 1e-12}) against six external solvers:
+\begin{itemize}
+  \item \textbf{Intel MKL PARDISO (1T and 8T, default and KKT-scaled)~\cite{schenk2004pardiso}:} Invoked directly via \code{ctypes} on \code{mkl\_rt.3.dll} (oneMKL 2026.3.0) with \code{mtype = -2} (real symmetric indefinite), \code{iparm[34] = 1} (0-based C indexing), \code{iparm[7] = 2} (maximum 2 classical iterative refinement steps for one-shot solves; \code{iparm[7] = 0} in the 50-iteration IPM loop to match \code{max\_ir\_steps = 0}), and \code{MKL\_DYNAMIC = FALSE}.
+  For parallel symbolic ordering and identical warmup, we preserve \code{pardisoinit(-2)}'s true default \code{iparm[1] = 3} (OpenMP parallel Nested Dissection) and run one full target-matrix warmup pass prior to timing on every suite (3-repeat phase medians on the 24-matrix flagship and 7-matrix FP32 suites; 1-repeat warmed timing on the 156-matrix extended corpus).
+  Because \code{pardisoinit(-2)} leaves scaling and weighted matching disabled (\code{iparm[10] = 0, iparm[12] = 0}), we additionally benchmark MKL PARDISO 8T in Intel's documented symmetric-indefinite KKT mode (\code{iparm[1] = 3, iparm[10] = 1, iparm[12] = 1}) on the full 24-matrix flagship suite so both default and KKT-scaled MKL are reported side by side.
+  \item \textbf{HSL MA27 (1T):} CoinHSL Archive v2023.11.17 Fortran-77 library (\code{libhsl.dll}), invoked with default unscaled, zero-IR single-threaded settings (45~s flagship / 30~s extended / 120~s IPM timeout).
+  \item \textbf{MUMPS (1T):} \code{MUMPS\_seq\_jll} v5.9.2 invoked per matrix via Julia/MadNLP sequential defaults (\code{ICNTL(7) = 0} AMD ordering, 60~s per-matrix timeout, eliminating cross-matrix batch-timeout contamination).
+  \item \textbf{cuDSS 1.1.0 (GPU):} NVIDIA cuDSS on the RTX~3070 with default Nested Dissection ordering (1T CPU host symbolic analysis, no external scaling, host-to-device copy time excluded from \code{total\_ms}, inertia reporting enabled).
+  \item \textbf{\code{faer 0.24.4} (1T and 8T):} Pure-Rust supernodal intranodal $LBL^T$ with \code{SupernodalThreshold::\allowbreak FORCE\_\allowbreak SUPERNODAL} (0 IR, no scaling) so Bunch-Kaufman pivoting is exercised instead of silent unpivoted simplicial fallback.
+  \item \textbf{SciPy / SuperLU (1T):} General unsymmetric sparse LU (45~s timeout; cannot report symmetric inertia; \code{splu()} folds symbolic ordering into \code{factor\_ms}, so numeric-only factor ratios are marked N/A).
+\end{itemize}
+Multithreaded MUMPS with METIS ordering (\code{ICNTL(7) = 5}), BSD-3-Clause SPRAL SSIDS, and proprietary HSL MA57/MA97 were not locally available in the automated Windows harness; all ratios strictly reflect the six measured baselines above.
+
+\paragraph{Ground Truth, Acceptance Criteria, and Test Suite.}
+Every solver is evaluated on identical Matrix Market lower-triangular CSC inputs using deterministic ground truth $x_{\text{true}}[i] = \sin(0.1 i + 1.0)$ and exact double-precision symmetric SpMV $b = A x_{\text{true}}$ outside timed regions.
+Both \nhver{} and MKL PARDISO define \code{total\_ms} on multi-repeat runs as the sum of phase medians ($\text{median}(\text{sym}) + \text{median}(\text{fac}) + \text{median}(\text{slv})$).
+A run is graded \code{GOLD} if $\eta \le 10^{-12}$, \code{PASS} if $\eta \le 10^{-10}$ and inertia $(n_+, n_-, n_0)$ exactly matches the consensus reference (MA27 where available, otherwise MUMPS/cuDSS/MKL), and \code{FAIL} on timeout, numeric failure, backward error $> 10^{-10}$, or inertia mismatch.
+Prior to benchmarking, \nhver{} passed the full offline automated test suite (130 active unit tests plus 1 ignored profiling test, 21 adversarial/C-ABI tests, and 4 CoinHSL Fortran-ABI tests = 155 active passing tests) across \code{x86-64}, \code{x86-64-v3}, \code{knl}, and \code{native} targets with zero compiler warnings and an empty \code{CARGO\_HOME}.
+The released 1.0.0 has 158 passing tests (133 unit, 21 adversarial and 4 CoinHSL).
+
+\section{Benchmark Results}
+\label{sec:results}
+
+\subsection{Flagship 24-Matrix SuiteSparse Evaluation}
+\label{sec:bench24}
+
+The flagship corpus spans 24 real symmetric matrices ($n = 1{,}138$ to $150{,}102$, 162.6~MiB SHA-256 verified) covering interior-point optimization KKT systems, optimal control, CFD/PDE/geomechanics saddle points, structural FEM, electromagnetics, circuits, and power grids.
+Table~\ref{tab:summary24} summarizes solver reliability and geometric mean speedups (including both MKL PARDISO 8T default \code{iparm[1]=3} and KKT-scaled \code{iparm[1]=3, 10=1, 12=1}), and Table~\ref{tab:flagship24} reports per-matrix wall times and accuracy.
+
+\begin{table}[htbp]
+\centering
+\caption{Flagship 24-matrix SuiteSparse pass rates and head-to-head speedups of \nhver{} (8T) over verified common \code{PASS} matrices. Ratios are baseline time over \nhver{} 8T time; rows with 1T baselines, including MKL 1T, are 8T vs.\ 1T (see text for 1T vs.\ 1T ratios). SuperLU folds symbolic analysis into \code{factor\_ms}, so numeric-only factor speedup is N/A.}
+\label{tab:summary24}
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Solver (Threads / Device) & Solved & Verified \code{PASS} & Common & \nh{} 8T Wins & Geomean Total & Geomean Factor & Extra \nh{} \code{PASS} \\
+\midrule
+\nhver{} (8T, CPU) & 24 / 24 & \textbf{24 / 24} (24 GOLD) & 24 & N/A & 1.00$\times$ & 1.00$\times$ & N/A \\
+\nhver{} (1T, CPU) & 23 / 24 & 23 / 24 (23 GOLD) & 23 & 21 / 23 & 1.57$\times$ & 2.02$\times$ & +1 \\
+Intel MKL PARDISO 8T (\code{iparm[1]=3}) & 24 / 24 & 18 / 24 (18 GOLD) & 18 & 13 / 18 & \textbf{1.62$\times$} & 0.93$\times$ & +6 \\
+Intel MKL PARDISO 8T KKT (\code{10=1,12=1}) & 24 / 24 & 21 / 24 (20 GOLD) & 21 & \textbf{19 / 21} & \textbf{2.40$\times$} & \textbf{1.22$\times$} & +3 \\
+Intel MKL PARDISO 1T (\code{iparm[1]=3}) & 23 / 24 & 17 / 24 (17 GOLD) & 17 & \textbf{17 / 17} & \textbf{3.49$\times$} & \textbf{2.95$\times$} & +7 \\
+HSL MA27 (1T, CPU, unscaled) & 20 / 24 & 18 / 24 (18 GOLD) & 18 & 16 / 18 & \textbf{3.32$\times$} & \textbf{7.34$\times$} & +6 \\
+NVIDIA cuDSS 1.1.0 (RTX 3070) & 24 / 24 & 19 / 24 (19 GOLD) & 19 & \textbf{19 / 19} & \textbf{5.33$\times$} & \textbf{2.17$\times$} & +5 \\
+MUMPS (1T, AMD default) & 23 / 24 & 16 / 24 (13 GOLD) & 16 & \textbf{16 / 16} & \textbf{3.20$\times$} & \textbf{5.26$\times$} & +8 \\
+\code{faer 0.24.4} (8T, CPU) & 14 / 24 & 11 / 24 (9 GOLD) & 11 & \textbf{11 / 11} & \textbf{11.74$\times$} & \textbf{46.17$\times$} & +13 \\
+\code{faer 0.24.4} (1T, CPU) & 14 / 24 & 11 / 24 (9 GOLD) & 11 & 7 / 11 & \textbf{1.17$\times$} & \textbf{2.58$\times$} & +13 \\
+SciPy / SuperLU (1T, no inert.) & 21 / 24 & 21 / 24 (21 GOLD) & 21 & \textbf{21 / 21} & \textbf{11.71$\times$} & N/A & +3 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Per-matrix total wall time (ms) on the 24-matrix SuiteSparse flagship corpus. Bold denotes the fastest verified \code{PASS} solver shown in each row. Entries marked with $^*$ completed with status \code{ok} but failed verification ($\eta > 10^{-10}$ or inertia mismatch). \code{T/O} denotes timeout; \code{FAIL} denotes non-finite numeric failure. \nhver{} (8T) achieves 24/24 \code{GOLD} and 100\% exact inertia.}
+\label{tab:flagship24}
+\scriptsize
+\setlength{\tabcolsep}{1.9pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrrrr@{}}
+\toprule
+Matrix & $n$ & \nh{} 1T & \nh{} 8T & (sym / fac) & MKL 8T & MKL KKT & MA27 & MUMPS & cuDSS & \code{faer} 1T & SuperLU & \nh{} 8T $\eta$ \\
+\midrule
+\code{1138\_bus} & 1,138 & 0.67 & 0.64 & (0.4 / 0.2) & 1.67 & 2.16 & \textbf{0.32} & 1.70 & 19.2 & 0.70 & 0.90 & $6.0\times 10^{-17}$ \\
+\code{Chem97ZtZ} & 2,541 & 0.91 & 0.87 & (0.5 / 0.3) & 1.93 & 2.42 & \textbf{0.29} & 0.88 & 17.2 & 0.83 & 1.41 & $1.3\times 10^{-16}$ \\
+\code{t2dal\_a} & 4,257 & 3.16 & \textbf{2.72} & (1.9 / 0.7) & 5.47 & 7.21 & 3.36 & 3.21 & 30.6 & 3.12 & 8.96 & $7.5\times 10^{-17}$ \\
+\code{bcsstk17} & 10,974 & 18.4 & \textbf{13.1} & (8.6 / 3.9) & 27.9 & 46.8 & 33.4 & 333.2 & 64.3 & 18.8 & 118.3 & $1.1\times 10^{-16}$ \\
+\code{ncvxqp1} & 12,111 & 131.9 & \textbf{71.2} & (31.9 / 38.1) & 34.5$^*$ & 87.7 & 14,218 & 646.0 & 200.1 & FAIL & 3,028 & $5.8\times 10^{-17}$ \\
+\code{tuma2} & 12,992 & 9.01 & \textbf{5.79} & (3.0 / 2.5) & 12.1 & 15.2 & 11.5 & 8.02 & 45.8 & FAIL & 25.7 & $6.8\times 10^{-15}$ \\
+\code{cvxqp3} & 17,500 & 162.3 & \textbf{80.0} & (44.6 / 32.9) & 57.3$^*$ & 216.9$^*$ & T/O & 1,587 & 285.4$^*$ & FAIL & 11,841 & $1.6\times 10^{-16}$ \\
+\code{bodyy6} & 19,366 & 14.3 & \textbf{10.1} & (7.3 / 2.4) & 21.0 & 26.5 & 18.0 & 16.1 & 74.5 & 16.9 & 46.0 & $9.9\times 10^{-17}$ \\
+\code{tuma1} & 22,967 & 17.0 & \textbf{11.4} & (5.4 / 5.5) & 22.5 & 25.7 & 41.3 & 21.9 & 80.5$^*$ & FAIL & 83.0 & $2.1\times 10^{-14}$ \\
+\code{brainpc2} & 27,607 & 12.7 & 13.6 & (5.9 / 6.9) & 15.9$^*$ & 22.8 & 25.3 & 36.8 & 48.2 & \textbf{7.34} & 49.0 & $3.8\times 10^{-15}$ \\
+\code{bratu3d} & 27,792 & 353.6 & 146.7 & (56.4 / 83.7) & 82.8$^*$ & \textbf{58.3} & 4,127$^*$ & 2,556$^*$ & 192.0 & FAIL & 3,099 & $1.3\times 10^{-16}$ \\
+\code{aug3dcqp} & 35,543 & 23.6 & \textbf{17.9} & (9.9 / 7.3) & 51.3 & 88.0 & 61.5 & 37.1 & 161.4 & 35.7 & 390.7 & $1.2\times 10^{-16}$ \\
+\code{mario001} & 38,434 & 21.6 & \textbf{16.3} & (12.0 / 3.6) & 41.0 & 48.2 & 16.9 & 25.8 & 107.5$^*$ & FAIL & 94.9 & $4.0\times 10^{-15}$ \\
+\code{c-59} & 41,282 & \textbf{96.5} & 151.0 & (118.4 / 30.2) & 118.9 & 447.3 & 492.4 & 148.1$^*$ & 426.0 & 104.2$^*$ & 14,654 & $2.5\times 10^{-15}$ \\
+\code{stokes128} & 49,666 & 47.1 & \textbf{29.3} & (17.0 / 11.0) & 52.0 & 117.6$^*$ & 152.0 & 89.5$^*$ & 254.1$^*$ & FAIL & 538.6 & $7.8\times 10^{-15}$ \\
+\code{sparsine} & 50,000 & T/O$^\ddagger$ & \textbf{4,960} & (487.9 / 4358.8) & 11,273 & 13,166 & T/O & 157,905 & 7,164 & T/O & T/O & $1.2\times 10^{-16}$ \\
+\code{c-64} & 51,035 & 157.8 & 74.4 & (61.3 / 11.8) & 74.1 & 140.5 & 653.2 & 169.3$^*$ & 348.7 & \textbf{59.7} & 9,571 & $1.7\times 10^{-14}$ \\
+\code{dawson5} & 51,537 & 285.9 & 103.1 & (89.1 / 12.3) & 91.4 & 180.8 & 242.8 & 121.7 & 309.1 & \textbf{84.7} & 831.4 & $1.0\times 10^{-13}$ \\
+\code{ncvxqp3} & 75,000 & 925.5 & \textbf{406.7} & (189.6 / 201.1) & 358.0$^*$ & 1,906$^*$ & T/O & 23,360$^*$ & 4,245$^*$ & FAIL & T/O & $1.4\times 10^{-16}$ \\
+\code{c-71} & 76,638 & 867.4 & 376.8 & (243.1 / 126.6) & \textbf{281.6} & 2,039 & 6,374 & 1,375$^*$ & 1,127 & 903.8$^*$ & T/O & $4.3\times 10^{-16}$ \\
+\code{cont-201} & 80,595 & 103.0 & \textbf{47.8} & (29.8 / 15.5) & 84.2$^*$ & 87.4 & 705.4$^*$ & 761.8$^*$ & 185.4 & FAIL & 483.1 & $5.5\times 10^{-15}$ \\
+\code{boyd1} & 93,279 & 56.0 & \textbf{46.5} & (31.5 / 11.2) & 77.8 & 551.3 & T/O & T/O & 1,410 & 42.1$^*$ & 492.0 & $2.7\times 10^{-17}$ \\
+\code{filter3D} & 106,437 & 1,302 & 457.6 & (406.2 / 41.6) & \textbf{325.9} & 452.5 & 2,399 & 894.1 & 1,134 & 584.0 & 7,530 & $2.8\times 10^{-16}$ \\
+\code{G2\_circuit} & 150,102 & 170.9 & \textbf{104.5} & (64.2 / 33.4) & 155.5 & 197.4 & 903.2 & 308.1 & 592.2 & 226.8 & 1,450 & $4.9\times 10^{-16}$ \\
+\bottomrule
+\multicolumn{13}{@{}l@{}}{\scriptsize $^\ddagger$ \nhver{} (1T) 3-repeat subprocess hit the 60~s harness timeout on \code{sparsine} (MKL PARDISO 1T also timed out, at 90~s).}
+\end{tabular}%
+}
+\end{table}
+
+Key observations from the flagship evaluation:
+\begin{itemize}
+  \item \textbf{24/24 verified completion:} \nhver{} is the only solver in this benchmark that solved and verified all 24 matrices (100\% GOLD $\eta \le 1.04\times 10^{-13}$, true median $2.16\times 10^{-16}$, 100\% exact inertia).
+  HSL MA27 (unscaled 1T) times out on 4 large KKT/expander systems (\code{cvxqp3}, \code{sparsine}, \code{ncvxqp3}, \code{boyd1}) and fails backward error on \code{bratu3d} ($1.4\times 10^{-9}$) and \code{cont-201} ($1.1\times 10^{-10}$).
+  cuDSS solves 24/24 but fails verification on 5 saddle-point matrices (\code{cvxqp3}, \code{tuma1}, \code{mario001}, \code{ncvxqp3} with $\eta \in [7.6\times 10^{-10}, 8.6\times 10^{-7}]$, plus \code{stokes128} with $\eta = 1.8\times 10^{-3}$ and a 1-eigenvalue inertia mismatch).
+  MUMPS (1T, AMD default, per-matrix timed) achieves 16/24 verified PASS (13 GOLD), with 1 genuine timeout (\code{boyd1}), 6 backward-error failures (\code{bratu3d}, \code{c-59}, \code{c-64}, \code{ncvxqp3}, \code{c-71}, \code{cont-201}), and 1 inertia mismatch (\code{stokes128}); \nhver{} (8T) is faster on 16/16 common matrices by $3.20\times$ total / $5.26\times$ factor ($3.84\times$ total / $13.08\times$ factor on the 4 verified $n \ge 50{,}000$ matrices, while single-threaded \nhver{} 1T is faster than MUMPS 1T on 11/15 common matrices by $1.82\times$ total / $2.44\times$ factor, and MUMPS 1T is faster on \code{Chem97ZtZ}, \code{tuma2}, \code{dawson5} and \code{filter3D}).
+  \item \textbf{Intel MKL PARDISO 8T comparison (both default \code{iparm[1]=3} and KKT-scaled \code{10=1, 12=1}):}
+  Under oneMKL's true parallel-ND default (\code{iparm[1]=3}, scaling and matching OFF), MKL PARDISO 8T passes 18/24 matrices and fails 6/24: exact-inertia mismatches on \code{ncvxqp1} ($(7639,4472,0)$ vs.\ $(7111,5000,0)$) and \code{cvxqp3} ($(10005,7495,0)$ vs.\ $(10000,7500,0)$), backward-error failures on \code{brainpc2} ($2.7\times 10^{-7}$) and \code{cont-201} ($4.3\times 10^{-1}$), and both backward-error and inertia failures on \code{bratu3d} ($5.0\times 10^{-1}$, off by 9 eigenvalues) and \code{ncvxqp3} ($2.1\times 10^{-9}$, off by 3 eigenvalues).
+  On the 18 common verified matrices, \nhver{} (8T) wins 13/18 by \textbf{$1.62\times$} geomean total ($1.68\times$ symbolic, $0.93\times$ numeric factor with 8/18 wins, $3.26\times$ solve; $1.15\times$ total / $1.11\times$ factor on the 7 verified $n \ge 50{,}000$ matrices; 15/24 wins at $1.37\times$ across all 24).
+  Numeric factorization is slower overall; the total-time advantage comes from symbolic analysis and triangular solve.
+  The $n \ge 50{,}000$ result depends on \code{sparsine}: without it the six remaining matrices give $1.03\times$ total and $0.97\times$ factor; the median total ratio over all seven is $1.00\times$.
+  The 156-matrix corpus is a broader sample at that size ($1.28\times$ total, $1.16\times$ factor over 20 matrices).
+  MKL 8T default wins total wall time on 5/18 verified matrices (\code{c-59}, \code{c-64}, \code{dawson5}, \code{c-71}, \code{filter3D}) due to faster parallel OpenMP ND symbolic analysis and static pivoting.
+  Enabling MKL's documented symmetric-indefinite KKT scaling and weighted matching (\code{iparm[1]=3, iparm[10]=1, iparm[12]=1}, matching \nhver{}'s default scaling) recovers 4 of MKL's 6 failures (\code{ncvxqp1}, \code{brainpc2}, \code{bratu3d}, \code{cont-201}) to 21/24 verified PASS, leaving 3 failures (\code{cvxqp3} $\eta = 1.7\times 10^{-10}$, \code{ncvxqp3} $\eta = 7.1\times 10^{-10}$, and \code{stokes128} $\eta = 2.9\times 10^{-3}$ with a 33-eigenvalue inertia mismatch).
+  Against MKL 8T KKT-scaled on the 21 common verified matrices, \nhver{} (8T) wins \textbf{19/21} by \textbf{$2.40\times$} geomean total and \textbf{$1.22\times$} geomean factor ($2.41\times$ symbolic, $3.12\times$ solve; \textbf{$2.57\times$} total and \textbf{$1.62\times$} factor on $n \ge 50{,}000$; 22/24 at $2.53\times$ across all 24), with MKL KKT winning only \code{bratu3d} (58.3 vs.\ 146.7~ms) and \code{filter3D} (452.5 vs.\ 457.6~ms).
+  At matching 1T, \nhver{} (1T) is faster than MKL PARDISO (1T) on 16/17 common matrices by $2.36\times$ total ($1.43\times$ factor).
+  \item \textbf{\code{faer} 1T vs.\ 8T comparison and \code{c-59} 1T/8T trade-off:} Because \code{faer 0.24.4} lacks inter-supernode delayed pivoting, it fails numerically on 9 zero-diagonal KKT/saddle-point matrices, times out on \code{sparsine}, and fails backward error on \code{c-59}, \code{c-71}, and \code{boyd1} (11/24 verified).
+  On those 11 common verified matrices, \nhver{} (8T) is faster than \code{faer} (8T) on 11/11, by $11.74\times$ total ($46.17\times$ factor) because \code{faer}'s sequential outer supernode loop incurs heavy \code{rayon} synchronization overhead at 8 threads.
+  Against \code{faer} (1T) on the same 11 matrices (shown directly in Table~\ref{tab:flagship24}), \nhver{} (8T) is faster on 7/11, by $1.17\times$ geomean total ($2.58\times$ geomean factor), while \code{faer} (1T) remains faster on 4/11 smaller definite or low-front graphs (\code{Chem97ZtZ}, \code{brainpc2}, \code{c-64}, \code{dawson5}) due to lower symbolic overhead ($0.63\times$).
+  Similarly, on \code{c-59}, \nhver{} 8T (151.0~ms) is slower than 1T (96.5~ms) because the \code{Auto} selector switches from AMD (32.3~ms sym / 61.1~ms fac at 1T) to parallel ND (118.4~ms sym / 30.2~ms fac at 8T); this choice pays back across repeated IPM refactorizations (halving per-factor time) even though one-shot total time increases.
+  \item \textbf{\code{sparsine} case study (CPU, RTX~3070 cuDSS and both MKL 8T modes):} \code{GHS\_indef/sparsine} ($n = 50{,}000$, $\text{nnz} = 1.55\text{M}$) is a diameter-9 multiplicative expander with zero dense rows and almost no delayed pivots (13), but an inherent top separator of ${\sim}8{,}000$ vertices.
+  Every minimum-degree solver (MA27, \code{faer}, SuperLU, and AMD-default MUMPS at 157.9~s / 562.7M \code{nnz(L)} / 10.15~TFLOPs) suffers catastrophic fill.
+  \nhver{}'s parallel Multilevel ND with Halo-MD leaf ordering produces 184.0M \code{nnz(L)} (9.4\% fewer nonzeros than MKL METIS's 203.1M and 26.0\% fewer than cuDSS's 248.6M) in 487.9~ms symbolic time (vs.\ 419.3~ms for MKL \code{iparm[1]=3}).
+  Combined with Zen~5 AVX-512 microkernels, band-parallel \code{NB = 384} panels, and nested non-root intra-front parallelism, CPU FP64 factorization completes in \textbf{4.36~s} (\textbf{4.96~s} total, $1.18\times 10^{-16}$ backward error, exact inertia $(10044, 39956, 0)$), compared with RTX~3070 \code{cuDSS} (7.16~s total, 6.25~s factor; $1.44\times$ total and $1.43\times$ factor faster), Intel MKL PARDISO 8T default (11.27~s total, 10.72~s factor; $2.27\times$ total and $2.46\times$ factor faster), MKL 8T KKT-scaled (13.17~s total, 12.53~s factor; $2.65\times$ total / $2.87\times$ factor), and MUMPS ($31.8\times$ faster), \nhver{} is faster than verified \code{cuDSS} on 19/19 common matrices ($5.33\times$ total, $2.17\times$ factor).
+\end{itemize}
+
+\FloatBarrier
+\subsection{156-Matrix SuiteSparse Corpus Evaluation}
+\label{sec:bench156}
+
+To evaluate generality beyond 24 curated benchmarks, we ran \nhver{} (8T) side by side against HSL MA27 (1T) and Intel MKL PARDISO (8T, \code{iparm[1]=3} parallel ND, 1 target-matrix warmup pass + 1 timed pass, 30~s timeout) on a 156-matrix SuiteSparse corpus ($n = 1{,}000$ to $256{,}000$, $\text{nnz} = 3{,}750$ to $2{,}624{,}331$; 46 SPD and 110 indefinite/singular matrices across power grids, FEM, quantum chemistry PARSEC, social/citation graphs, DIMACS10, and IPM flow problems).
+Table~\ref{tab:corpus_tiers} aggregates results by dimension tier, and Table~\ref{tab:corpus_50k} lists all 21 matrices with $n \ge 50{,}000$.
+
+\begin{table}[htbp]
+\centering
+\caption{156-matrix SuiteSparse corpus summary by dimension tier (\nhver{} 8T vs.\ HSL MA27 1T and Intel MKL PARDISO 8T with \code{iparm[1]=3} and target-matrix warmup). MA27 completes 141/156 (15 timeouts); MKL PARDISO 8T passes backward-error verification (\code{bwd-PASS}) on 125/156 (30 backward-error failures plus 1 timeout = 31 failures; 21 of the 125 MKL bwd-PASS rows additionally mismatch MA27's inertia). The one unsolved matrix, \code{GHS\_indef/laser}, is in the $n < 5{,}000$ tier; MKL passes it, so it is counted in the MKL ratios.}
+\label{tab:corpus_tiers}
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+Dimension Tier & $N$ & \nh{} Solved & vs.\ MA27 Wins & MA27 Tot & MA27 Fac & vs.\ MKL bwd-PASS & MKL 8T Tot & MKL 8T Fac \\
+\midrule
+$1{,}000 \le n < 5{,}000$ & 60 & 59 / 60 & 45 / 60 & 1.70$\times$ & 2.17$\times$ & 50 / 51 & 2.11$\times$ & 0.65$\times$ \\
+$5{,}000 \le n < 15{,}000$ & 47 & 47 / 47 & 38 / 45 & 5.13$\times$ & 10.39$\times$ & 32 / 39 & 1.35$\times$ & 0.64$\times$ \\
+$15{,}000 \le n < 50{,}000$ & 28 & 28 / 28 & 21 / 23 & 4.92$\times$ & 16.58$\times$ & 7 / 15 & 1.12$\times$ & 1.18$\times$ \\
+$n \ge 50{,}000$ & 21 & \textbf{21 / 21} & \textbf{13 / 13} & \textbf{9.06$\times$} & \textbf{28.39$\times$} & 14 / 20 & \textbf{1.28$\times$} & \textbf{1.16$\times$} \\
+\midrule
+\textbf{All 156 matrices} & \textbf{156} & \textbf{155 / 156} & \textbf{117 / 141} & \textbf{3.36$\times$} & \textbf{6.32$\times$} & \textbf{103 / 125} & \textbf{1.57$\times$} & 0.76$\times$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Complete $n \ge 50{,}000$ subset (21 matrices) from the 156-matrix SuiteSparse corpus (\nhver{} 8T vs.\ Intel MKL PARDISO 8T with \code{iparm[1]=3} and target warmup, and HSL MA27 1T; times in ms). Bold total time marks the fastest solver in each row. \nhver{} solves 21/21 (including \code{uni\_chimera\_i5}, where both MA27 and MKL 8T time out at $>30$~s), winning 14/20 total ($1.28\times$) and 16/20 pure numeric factor ($1.16\times$) vs.\ MKL 8T, and 13/13 vs.\ MA27 ($9.06\times$ total, $28.39\times$ factor).}
+\label{tab:corpus_50k}
+\scriptsize
+\setlength{\tabcolsep}{2.3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+Matrix ID & $n$ & \nh{} sym & \nh{} fac & \nh{} tot & MKL 8T tot & MKL Tot & MKL Fac & MA27 tot & vs.\ MA27 & \nh{} $\eta$ \\
+\midrule
+\code{Andrews/Andrews} & 60,000 & 306.1 & 282.9 & \textbf{607.1} & 783.1 & 1.29$\times$ & \textbf{2.00$\times$} & T/O & N/A & $4.1\times 10^{-16}$ \\
+\code{Cunningham/qa8fk} & 66,127 & 221.8 & 100.9 & 331.3 & \textbf{242.0} & 0.73$\times$ & 1.07$\times$ & 18,545.7 & \textbf{55.98$\times$} & $9.7\times 10^{-16}$ \\
+\code{Cunningham/qa8fm} & 66,127 & 246.5 & 102.2 & 357.5 & \textbf{242.0} & 0.68$\times$ & 1.02$\times$ & T/O & N/A & $2.7\times 10^{-16}$ \\
+\code{TAMU\_SmartGridCenter/ACTIVSg70K} & 69,999 & 34.4 & 8.3 & \textbf{44.6} & 69.8 & 1.57$\times$ & 0.42$\times$ & 86.8 & 1.95$\times$ & $4.9\times 10^{-17}$ \\
+\code{Rothberg/cfd1} & 70,656 & 276.6 & 73.5 & 359.8 & \textbf{278.2} & 0.77$\times$ & 1.48$\times$ & 15,691.2 & \textbf{43.61$\times$} & $1.7\times 10^{-16}$ \\
+\code{Mulvey/finan512} & 74,752 & 26.1 & 7.1 & \textbf{35.1} & 64.8 & \textbf{1.85$\times$} & 0.94$\times$ & 783.7 & \textbf{22.31$\times$} & $3.9\times 10^{-16}$ \\
+\code{MaxPlanck/shallow\_water1} & 81,920 & 34.3 & 10.5 & \textbf{46.9} & 75.0 & 1.60$\times$ & 1.06$\times$ & 158.1 & 3.37$\times$ & $2.6\times 10^{-16}$ \\
+\code{Schmid/thermal1} & 82,654 & 51.1 & 8.2 & \textbf{61.6} & 106.9 & 1.74$\times$ & 1.43$\times$ & 202.1 & 3.28$\times$ & $3.4\times 10^{-16}$ \\
+\code{Castrillon/denormal} & 89,400 & 38.6 & 27.6 & \textbf{71.6} & 141.8 & \textbf{1.98$\times$} & \textbf{1.52$\times$} & 1,000.5 & \textbf{13.98$\times$} & $5.2\times 10^{-16}$ \\
+\code{FlowIPM22/uni\_chimera\_i3}$^\dagger$ & 100,000 & 72.1 & 19.8 & \textbf{96.6} & 161.0 & 1.67$\times$ & 1.36$\times$ & 559.9 & 5.79$\times$ & $3.4\times 10^{-16}$ \\
+\code{FlowIPM22/uni\_chimera\_i5} & 100,000 & 353.3 & 10,277.8 & \textbf{10,687.7} & T/O & N/A & N/A & T/O & N/A & $4.9\times 10^{-16}$ \\
+\code{FlowIPM22/uni\_chimera\_i2} & 100,000 & 259.4 & 188.7 & \textbf{457.5} & 505.2 & 1.10$\times$ & \textbf{1.55$\times$} & T/O & N/A & $3.5\times 10^{-16}$ \\
+\code{FlowIPM22/uni\_chimera\_i4} & 100,000 & 432.3 & 3,768.4 & \textbf{4,254.6} & 7,074.3 & 1.66$\times$ & \textbf{1.77$\times$} & T/O & N/A & $6.1\times 10^{-16}$ \\
+\code{Um/2cubes\_sphere} & 101,492 & 334.5 & 283.5 & \textbf{634.1} & 642.4 & 1.01$\times$ & 1.39$\times$ & T/O & N/A & $2.9\times 10^{-16}$ \\
+\code{Botonakis/thermomech\_TC} & 102,158 & 56.1 & 10.0 & \textbf{69.1} & 142.3 & \textbf{2.06$\times$} & \textbf{1.57$\times$} & 305.4 & 4.42$\times$ & $1.5\times 10^{-16}$ \\
+\code{Botonakis/thermomech\_TK} & 102,158 & 63.1 & 9.7 & \textbf{75.6} & 133.8 & \textbf{1.77$\times$} & 1.50$\times$ & 322.9 & 4.27$\times$ & $2.0\times 10^{-16}$ \\
+\code{Williams/cop20k\_A} & 121,192 & 268.0 & 69.8 & 348.7 & \textbf{258.9} & 0.74$\times$ & 1.03$\times$ & 13,135.1 & \textbf{37.67$\times$} & $1.7\times 10^{-16}$ \\
+\code{AMD/G2\_circuit} & 150,102 & 67.0 & 35.4 & \textbf{109.0} & 155.7 & 1.43$\times$ & 0.93$\times$ & 1,284.7 & \textbf{11.78$\times$} & $4.9\times 10^{-16}$ \\
+\code{IPSO/HTC\_336\_9129} & 226,340 & 58.4 & 22.9 & \textbf{87.9} & 150.2 & 1.71$\times$ & 0.39$\times$ & 307.4 & 3.50$\times$ & $7.0\times 10^{-17}$ \\
+\code{Bodendiek/CurlCurl\_1} & 226,451 & 537.8 & 540.7 & 1,106.0 & \textbf{1,045.5} & 0.95$\times$ & 1.23$\times$ & T/O & N/A & $1.9\times 10^{-17}$ \\
+\code{Lin/Lin} & 256,000 & 522.7 & 1,109.8 & 1,670.5 & \textbf{1,632.8} & 0.98$\times$ & 1.14$\times$ & T/O & N/A & $3.7\times 10^{-14}$ \\
+\bottomrule
+\multicolumn{11}{@{}l@{}}{\scriptsize $^\dagger$ \code{uni\_chimera\_i3} achieves $\eta = 3.4\times 10^{-16}$ but reports inertia $(99999, 1, 0)$ vs.\ MA27's $(100000, 0, 0)$.}
+\end{tabular}%
+}
+\end{table}
+
+Overall, \nhver{} solves \textbf{155/156} matrices (0 timeouts, \textbf{155/156 GOLD} $\eta \le 7.40\times 10^{-13}$, GOLD median $2.50\times 10^{-16}$; the exception is the singular \code{GHS\_indef/laser}, $\eta = 1.0$), including \code{FlowIPM22/uni\_chimera\_i5} ($n = 100{,}000$, 179.6M \code{nnz(L)}) in 10.69~s ($\eta = 4.9\times 10^{-16}$, exact SPD inertia) where both HSL MA27 and Intel MKL PARDISO 8T time out at $>30$~s, and all 15 matrices where HSL MA27 times out.
+Both large rank-deficient collaboration graphs (\code{Newman/cond-mat-2003} at $\eta = 4.4\times 10^{-18}$ and \code{Newman/cond-mat-2005} at $\eta = 1.3\times 10^{-15}$) reach GOLD.
+Against Intel MKL PARDISO 8T (\code{iparm[1]=3} with target-matrix warmup, which completes 155/156 and passes backward error on 125/156: 122 GOLD + 3 PASS, 30 bwd failures, 1 timeout; note 21 of the 125 MKL bwd-PASS rows disagree with MA27's inertia), \nhver{} is faster in total time on 103/125 matrices, by $1.57\times$ geomean total ($1.81\times$ symbolic, $0.76\times$ pure numeric factor with 48/125 factor wins, $3.19\times$ solve; on the 124 mutually bwd-PASS pairs, 102/124 wins at $1.58\times$ total and $0.77\times$ factor).
+Numeric factorization is therefore slower overall than with MKL default ($0.64\times$ on the 83 indefinite matrices, $1.08\times$ on the 42 SPD ones); the total-time advantage comes from symbolic analysis and triangular solve.
+For $n \ge 15{,}000$ the numeric factorization ratio is above one: $1.18\times$ on $15\text{k} \le n < 50\text{k}$ (10/15 factor wins) and $1.16\times$ on $n \ge 50{,}000$ (16/20 factor wins, 14/20 total wins at $1.28\times$ total, plus the asymmetric solve of \code{uni\_chimera\_i5}).
+Against HSL MA27 (8T vs.\ 1T), \nhver{} achieves $2.98\times$ total and $5.39\times$ factor speedup on the 110 strictly nonsingular exact-inertia pairs (93/110 wins), $3.06\times$ total and $5.60\times$ factor across all 119 MA27-\code{ok} pairs (101/119 wins), and $3.36\times$ total and $6.32\times$ factor across all 141 MA27-timed pairs (117/141 wins); on $n \ge 50{,}000$, \nhver{} wins all 13/13 by $9.06\times$ total ($28.39\times$ factor), with $56.0\times$ on \code{qa8fk} and $43.6\times$ on \code{cfd1}.
+
+\paragraph{Audit of All 25 Non-PASS Entries in the 156-Matrix Corpus.}
+Strict verification (requiring $\eta \le 10^{-10}$ and exact inertia agreement with MA27 where MA27 returns an inertia) passes 131/156 rows and flags 25 rows with zero timeouts; auditing every row partitions them into three disjoint mechanisms:
+\begin{enumerate}
+  \item \textbf{Single backward-error failure on a structurally singular matrix (1 matrix):}
+  \code{GHS\_indef/laser} ($n = 3{,}002$, structural nullity 2) matches exact inertia $(2000, 1000, 2)$ while MA27 returns non-finite \code{Inf} entries; under default APTP ($u = 0.01$), a 1,000-stage $2\times 2$ chain produces $|L| = 4.0$ and overflows $L^{-1}$ ($\eta = 1.0$), whereas $u = 0.26$ ($\eta = 4.7\times 10^{-17}$) or Rook/BK pivoting ($\eta = 7.8\times 10^{-18}$) gives a small backward error.
+  Tables and CSVs keep the measured run. The library now returns an error here: \code{solve()} in the Rust API and the CLI return \code{SingularMatrix} when the factor has zero pivots, \code{static\_reg} is 0 and the backward error of the solution exceeds $10^{-6}$; the C ABI and Python already rejected singular factors at factor time.
+  \item \textbf{Numerical rank / zero-pivot threshold divergence (18 matrices):} Fourteen matrices already flagged \code{singular} by MA27 (including DIMACS10 state graphs and Newman/Pajek/TKK/Arenas networks) plus four matrices MA27 treats as nonsingular (\code{GHS\_indef/\allowbreak sit100}, \code{Bodendiek/\allowbreak CurlCurl\_0}, \code{Cote/\allowbreak vibrobox}, \code{Guettel/\allowbreak TEM27623}) all reach GOLD $\eta \in [1.0\times 10^{-19}, 1.9\times 10^{-13}]$, yet \nhver{} detects more zero pivots than unscaled MA27 (e.g., \code{DIMACS10/\allowbreak ak2010}: 3,531 vs.\ 778; \code{TEM27623}: 3,100 vs.\ 0; \code{CurlCurl\_0}: 743 vs.\ 0).
+  This arises from \nhver{}'s scale-invariant relative zero-pivot threshold ($\text{small\_pivot\_tol} \cdot \text{front\_scale}$ with default $10^{-15}$) combined with Ruiz/auction equilibration and local zero-column commit.
+  Conversely, on \code{HB/zenios} in a dedicated 10-matrix singular audit, dense \code{scipy.linalg.eigvalsh} proved \nhver{}'s inertia $(94, 171, 2608)$ exact while MA27 was off by one eigenvalue $(95, 171, 2607)$.
+  \item \textbf{Single-eigenvalue sign flips on near-singular matrices (6 matrices):} \code{FIDAP/\allowbreak ex32}, \code{FIDAP/\allowbreak ex12}, \code{Newman/\allowbreak netscience} (matching 172 zero pivots), \code{Oberwolfach/\allowbreak t2dal\_bci}, \code{Gaertner/\allowbreak nopoly}, and \code{FlowIPM22/\allowbreak uni\_chimera\_i3} achieve GOLD $\eta \in [2.5\times 10^{-18}, 6.4\times 10^{-16}]$ but differ from MA27 by $\pm 1$ in $(n_+, n_-)$ on a near-zero eigenvalue.
+\end{enumerate}
+
+\FloatBarrier
+\subsection{Synthetic Repeated-Refactorization Loop (50 Iterations)}
+\label{sec:ipm50}
+
+Interior-point optimizers analyze the KKT sparsity pattern once and execute tens of numeric refactorizations and solves as primal-dual barrier diagonals evolve.
+To measure repeated-refactorization throughput we evaluated a synthetic 50-iteration loop, in which only the diagonal changes, by about 0.05\% to 0.2\% (zero diagonals receive the same factor on a $-10^{-6}$ scale). Real interior-point barrier terms vary far more; the interior-point evidence is the live \code{MadNLP.jl} run of Section~\ref{sec:ipopt}. The loop runs across 10 SuiteSparse matrices ($n = 10{,}974$ to $106{,}437$), comparing \nhver{} 8T (\code{native\_hsl\_analyze\_csc} once, then $50\times$ \code{native\_hsl\_refactor\_values} + \code{native\_hsl\_solve}, \code{max\_ir\_steps = 0}, with and without scaling) against Intel MKL PARDISO 8T (\code{phase = 11} once, then $50\times$ \code{phase = 22} + \code{phase = 33}, \code{mtype = -2}, \code{iparm[1] = 3}, \code{iparm[7] = 0}) and HSL MA27 1T (\code{ma27ad\_} once, then $50\times$ \code{ma27bd\_} + \code{ma27cd\_}, 120~s timeout) on identical perturbed matrices and right-hand sides.
+Table~\ref{tab:ipm50} reports total 50-iteration wall time and mean per-iteration refactor+solve time.
+
+\begin{table}[htbp]
+\centering
+\caption{Synthetic 50-iteration repeated-refactorization loop (1 symbolic analysis + 50 refactorizations and solves, \code{max\_ir\_steps = 0}, MKL \code{iparm[1] = 3, iparm[7] = 0}, times in ms). Entries with $^*$ finished with exact inertia but $\eta > 10^{-10}$ on iteration 50 without IR; \code{FAIL} indicates numeric/OOM failure without equilibration; \code{T/O} exceeds 120~s. Per-matrix speedup columns report scaled \nhver{} 8T vs.\ MKL 8T and MA27 1T.}
+\label{tab:ipm50}
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Matrix & $n$ & \nh{} Scale & (iter) & \nh{} NoScale & MKL 8T & (iter) & Sc.\ vs.\ MKL & MA27 1T & Sc.\ vs.\ MA27 \\
+\midrule
+\code{bcsstk17} & 10,974 & 147.1 & 2.74 & \textbf{136.4} & 341.6 & 6.40 & \textbf{2.32$\times$} & 1,162.8 & 7.91$\times$ \\
+\code{tuma1} & 22,967 & 198.4 & 3.87 & \textbf{162.9} & 285.3 & 5.35 & 1.44$\times$ & 1,063.0 & 5.36$\times$ \\
+\code{aug3dcqp} & 35,543 & \textbf{244.6} & 4.70 & FAIL & 612.1 & 11.48 & \textbf{2.50$\times$} & 1,888.3 & 7.72$\times$ \\
+\code{mario001} & 38,434 & 125.8 & 2.29 & \textbf{110.1} & 202.5$^*$ & 3.23 & 1.61$\times$ & 405.0 & 3.22$\times$ \\
+\code{c-59} & 41,282 & 1,608.8 & 29.68 & \textbf{1,377.3} & 1,753.5$^*$ & 33.45 & 1.09$\times$ & 17,704 & 11.00$\times$ \\
+\code{stokes128} & 49,666 & \textbf{509.6} & 9.89 & 1,138.8 & 714.4 & 13.50 & 1.40$\times$ & 7,938.4 & 15.58$\times$ \\
+\code{dawson5} & 51,537 & 623.5 & 10.54 & \textbf{436.2} & 994.5 & 18.53 & 1.60$\times$ & 7,595.6 & 12.18$\times$ \\
+\code{c-71} & 76,638 & 6,873.6 & 133.25 & \textbf{6,369.6} & 7,181.3$^*$ & 140.74 & 1.04$\times$ & T/O & N/A \\
+\code{boyd1} & 93,279 & 828.9$^*$ & 15.94 & FAIL & 506.7$^*$ & 8.72 & 0.61$\times$ & T/O & N/A \\
+\code{filter3D} & 106,437 & 2,471.4 & 41.47 & \textbf{2,417.9} & 4,257.4 & 80.80 & 1.72$\times$ & 103,235 & \textbf{41.77$\times$} \\
+\midrule
+\textbf{Geomean (scaled)} & & \textbf{9/10 vs.\ MKL} & & & & & \textbf{1.43$\times$} & \textbf{8/8} & \textbf{9.89$\times$} \\
+\textbf{Geomean (unscaled)} & & & & \textbf{7/8 vs.\ MKL} & & & \textbf{1.52$\times$} & \textbf{7/7} & \textbf{10.45$\times$} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Across all 10 completed matrices, scaled \nhver{} 8T is faster than Intel MKL PARDISO 8T (\code{iparm[1]=3}) on 9/10 matrices, by \textbf{1.43$\times$} total geomean ($1.42\times$ mean iteration, $1.29\times$ factor, $1.98\times$ solve), while achieving exact inertia on 10/10 and $\eta \le 1.6\times 10^{-12}$ on 9/10 (on \code{boyd1} with zero IR, both scaled \nhver{} at $\eta = 1.89\times 10^{-10}$ and MKL at $4.12\times 10^{-10}$ fall slightly above $10^{-10}$).
+MKL PARDISO 8T additionally fails backward error on \code{mario001} ($2.5\times 10^{-7}$), \code{c-59} ($7.6\times 10^{-10}$), and \code{c-71} ($4.6\times 10^{-10}$); on the 6 mutually verified PASS pairs, scaled \nhver{} is faster on 6/6, by $1.78\times$ total ($1.82\times$ mean iteration, $1.62\times$ factor).
+Disabling equilibration (\code{scaling = 0}) accelerates well-scaled meshes (7/8 wins and \textbf{1.52$\times$} total / $1.55\times$ mean iteration / $1.43\times$ factor vs.\ MKL PARDISO 8T; \textbf{10.45$\times$} total / $11.50\times$ mean iteration vs.\ MA27 8T vs.\ 1T), but fails on \code{aug3dcqp} (spurious zero pivot) and \code{boyd1} (delayed-pivot blowup exceeding the 4~GiB front budget), confirming why equilibration is enabled by default.
+Against HSL MA27 (8/10 completed, timing out on \code{c-71} and \code{boyd1}), scaled \nhver{} is faster on 8/8, by \textbf{9.89$\times$} total ($10.71\times$ mean iteration, $11.77\times$ factor; 8T vs.\ 1T).
+
+\subsection{Opt-In Mixed-Precision FP32 + FGMRES Evaluation}
+\label{sec:fp32}
+
+Table~\ref{tab:fp32} evaluates opt-in \code{PrecisionMode::MixedFp32Auto} on 7 hand-selected large dense-front 3D, quantum-chemistry, and expander SuiteSparse matrices against FP64 \nhver{} 8T, FP64 Intel MKL PARDISO 8T (\code{iparm[1]=3}), and FP64 GPU NVIDIA cuDSS (3-repeat medians in a dedicated matched run, exact FP64 normwise backward error against the original matrix $A$).
+Neither Intel MKL PARDISO's opt-in single-precision mode (\code{iparm[27]=1}) nor cuDSS FP32 was benchmarked; all baseline timings in Table~\ref{tab:fp32} reflect FP64 execution.
+
+\begin{table}[htbp]
+\centering
+\caption{Opt-in FP32+FGMRES evaluation across 7 large dense-front SuiteSparse matrices (8T CPU vs.\ FP64 \nhver{} 8T, FP64 Intel MKL PARDISO 8T with \code{iparm[1]=3}, and FP64 RTX~3070 cuDSS; collected in a separate matched 3-repeat run, so FP64 times vary by ${\sim}4\%$ from Table~\ref{tab:flagship24}). Factor and total times are in ms; speedup columns compare numeric factorization time. All 7 matrices reach \code{GOLD} backward error and exact inertia on this set; see Section~\ref{sec:limits} for the mandatory indefinite inertia caveat.}
+\label{tab:fp32}
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+Matrix & $n$ & FP32 Fac & FP32 Tot & FP64 Fac & MKL Fac & cuDSS Fac & vs.\ FP64 & vs.\ MKL & vs.\ cuDSS & IR & FP32 $\eta$ \\
+\midrule
+\code{Si5H12} & 19,896 & \textbf{262.3} & 459.6 & 607.8 & 876.5 & 846.8 & 2.32$\times$ & 3.34$\times$ & 3.23$\times$ & 2 & $2.1\times 10^{-15}$ \\
+\code{sparsine} & 50,000 & \textbf{2,625.3} & 3,440.7 & 4,566.7 & 11,772.2 & 5,552.0 & 1.74$\times$ & \textbf{4.48$\times$} & 2.11$\times$ & 10 & $5.8\times 10^{-13}$ \\
+\code{dawson5} & 51,537 & 13.0 & 107.9 & \textbf{12.4} & 19.2 & 43.6 & 0.95$\times$ & 1.48$\times$ & 3.35$\times$ & 3 & $1.1\times 10^{-14}$ \\
+\code{c-71} & 76,638 & \textbf{78.8} & 303.5 & 127.6 & 137.8 & 725.9 & 1.62$\times$ & 1.75$\times$ & \textbf{9.21$\times$} & 1 & $5.2\times 10^{-14}$ \\
+\code{2cubes\_sphere} & 101,492 & \textbf{155.2} & 512.4 & 340.7 & 412.3 & 415.8 & 2.19$\times$ & 2.66$\times$ & 2.68$\times$ & 1 & $2.5\times 10^{-14}$ \\
+\code{filter3D} & 106,437 & \textbf{40.7} & 471.3 & 42.0 & 74.6 & 129.9 & 1.03$\times$ & 1.83$\times$ & 3.19$\times$ & 2 & $1.6\times 10^{-13}$ \\
+\code{Lin} & 256,000 & \textbf{521.8} & 1,135.1 & 1,100.2 & 1,313.7 & 1,214.1 & 2.11$\times$ & 2.52$\times$ & 2.33$\times$ & 2 & $8.9\times 10^{-14}$ \\
+\midrule
+\textbf{Geomean (7)} & & & & & & & \textbf{1.62$\times$} & \textbf{2.41$\times$} & \textbf{3.29$\times$} & & \textbf{7/7 GOLD} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+On all 7 matrices, opt-in FP32+FGMRES achieves GOLD backward error ($\eta \le 5.8\times 10^{-13}$) and exact inertia, accelerating numeric factorization by \textbf{1.62$\times$} geomean ($1.30\times$ total, 6/7 wins) over FP64 \nhver{}, \textbf{2.41$\times$} ($1.37\times$ total, 7/7 factor wins and 4/7 total wins) over FP64 Intel MKL PARDISO 8T, and \textbf{3.29$\times$} ($2.49\times$ total, 7/7 wins) over FP64 GPU cuDSS.
+On \code{sparsine}, FP32 factorization completes in \textbf{2.63~s} (\textbf{3.44~s} total, $4.48\times$ faster factor than MKL PARDISO 8T and $2.11\times$ faster factor than RTX~3070 cuDSS) while halving factor memory.
+On small-factor matrices such as \code{dawson5} (12.4~ms FP64 factor), FP32 provides no gain ($0.95\times$) because 3 refinement steps offset the modest factor savings.
+Crucially, as detailed in Section~\ref{sec:limits}, FP32 factorization can flip near-zero eigenvalues on indefinite saddle-point systems even when reaching GOLD backward error, so it must remain strictly opt-in and never replace FP64 when exact Sylvester inertia is required.
+
+\FloatBarrier
+\subsection{Live IPOPT and MadNLP.jl Nonlinear Optimization Integration}
+\label{sec:ipopt}
+
+To validate real-world interior-point behavior beyond standalone matrix solves, we evaluated \nhver{} end-to-end inside both IPOPT and \code{MadNLP.jl}:
+\begin{itemize}
+  \item \textbf{Stock \code{Ipopt.jl} (IPOPT 3.14.20) via \code{native-hsl-coinhsl} (\code{ma57} ABI):} Across 8 constrained NLPs (\code{hs071}, 2,000-variable chained constrained Rosenbrock, 2D semilinear PDE optimal control at $32\times 32$, $64\times 64$, and $100\times 100$ up to $n_{\text{kkt}} = 50{,}000$, and three PGLib AC-OPF grids \code{case118\_ieee}, \code{case1354\_pegase}, and \code{case2383wp\_k}), \nhver{} (8T) converged (\code{Solve\_Succeeded}) on \textbf{8/8} problems with identical iteration counts on 8/8, exact KKT feasibility, and relative objective difference $\le 5.55\times 10^{-15}$ against CoinHSL MA27 and MUMPS.
+  On \code{pde\_2d\_100x100} ($n_{\text{kkt}} = 50{,}000$), \nhver{} solved the full NLP in 150.36~ms, achieving \textbf{$2.70\times$} speedup over MUMPS (406.56~ms) and \textbf{$1.43\times$} over CoinHSL MA27 (215.04~ms), and was faster than MUMPS on 8/8 problems.
+  Because IPOPT defaults \code{ma57\_automatic\_scaling} to \code{"no"}, ill-scaled AC-OPF NLPs via the CoinHSL shim must set \code{ma57\_automatic\_scaling = "yes"}; on ultra-sparse AC-OPF grids (\code{case1354\_pegase}, \code{case2383wp\_k}, $\text{max\_front} \le 165$), per-iteration scaling overhead keeps 1T CoinHSL MA27 faster inside IPOPT's Fortran shim, though \nhver{} is still faster than MUMPS on both grids.
+  \item \textbf{\code{MadNLP.jl} v0.12.1 + \code{ExaModelsPower} (native C-ABI plugin with \code{refactor\_values}):} Across 6 medium and large PGLib AC-OPF grids (\code{case300} through \code{case9241}, KKT $n = 7{,}000$ to $265{,}000$; 9/9 grids total including smaller benchmarks), \nhver{} (8T) achieved 9/9 \code{SOLVE\_SUCCEEDED} with exact iteration counts, exact inertia, and relative objective difference $\le 1.50\times 10^{-14}$.
+  Across the 6 medium/large grids, \nhver{} (8T) averaged \textbf{$1.30\times$} geometric mean speedup over CoinHSL \code{Ma27Solver} ($1.12\times$ on \code{case9241}: 6,066.1~ms with \code{refactor\_values} vs.\ 6,821.6~ms MA27) and \textbf{$2.81\times$} over \code{MumpsSolver} (17,172.5~ms on \code{case9241}).
+  Modest 8T-vs-1T margins on AC-OPF reflect the ultra-sparse grid topology ($\text{max\_front} \le 165$), which limits intra-front BLAS-3 concurrency for any multifrontal solver.
+\end{itemize}
+
+\section{Limitations, Threats to Validity, and Future Work}
+\label{sec:limits}
+
+A rigorous evaluation of \nhver{} requires stating its current gaps explicitly:
+\begin{enumerate}
+  \item \textbf{Numeric factorization vs.\ Intel MKL PARDISO 8T and unbenchmarked baselines:} Against default MKL PARDISO 8T, \nhver{}'s numeric factorization is slower overall: $0.93\times$ geomean across the 18 flagship pairs and $0.76\times$ across the 125 extended pairs ($0.64\times$ on the 83 indefinite, $1.08\times$ on the 42 SPD).
+  It is faster in total time ($1.62\times$ and $1.57\times$) because of symbolic analysis and triangular solve, and MKL default is faster in total time on 5/18 flagship matrices.
+  At $n \ge 50{,}000$ the factor ratio is above one ($1.11\times$ flagship, $1.16\times$ extended), but the flagship value is $0.97\times$ without \code{sparsine}.
+  Against KKT-scaled MKL (\code{10=1, 12=1}) the factor ratio is $1.22\times$ overall and $1.62\times$ on $n \ge 50{,}000$.
+  This gap reflects a deliberate algorithmic trade-off: default MKL PARDISO uses static supernodal pivoting with diagonal perturbation and no scaling (avoiding inter-front delayed pivots at the expense of 6/24 flagship and 30/156 extended accuracy/inertia failures), whereas \nhver{} enforces full inter-front delayed pivoting and equilibration by default.
+  HSL MA57/MA97, BSD-3-Clause SPRAL SSIDS, and OpenMP/METIS-ordered MUMPS (\code{ICNTL(7)=5}) were not locally available; benchmarking against SPRAL SSIDS and multithreaded METIS-MUMPS on Linux remains important future work.
+  \item \textbf{AMD hardware only:} All measurements used a Ryzen~7 9800X3D, where MKL appears to take an AVX2 code path while \nhver{} uses AVX-512 (Section~\ref{sec:protocol}). No Intel CPU was tested, and MKL may do better there.
+  \item \textbf{Synthetic refactorization loop:} The 50-iteration loop changes only the diagonal, by about 0.05\% to 0.2\%, and does not reproduce the variation of real barrier terms.
+  \item \textbf{Small-matrix and low-front overhead:} For $n < 5{,}000$ (\code{1138\_bus}, \code{Chem97ZtZ}), single-threaded Fortran MA27 remains faster than \nhver{} due to lower symbolic and supernodal metadata overhead.
+  Similarly, although 8-thread \nhver{} is faster than single-threaded \code{faer} overall on the 11 verified common flagship matrices ($1.17\times$ geomean total, $2.58\times$ geomean factor, 7/11 wins), \code{faer} (1T) still wins 4/11 smaller definite or low-front grids (\code{Chem97ZtZ}, \code{brainpc2}, \code{c-64}, \code{dawson5}) on total time due to lower symbolic overhead ($0.63\times$).
+  \item \textbf{Singular matrices and numerical rank detection:} As audited in Section~\ref{sec:bench156}, 1 singular corpus matrix (\code{GHS\_indef/laser}) is not solved under default APTP ($u = 0.01$) and now returns an error, 18 singular or ill-conditioned matrices diverge from unscaled MA27 on zero-pivot rank count under scale-invariant thresholding ($\text{small\_pivot\_tol} \cdot \text{front\_scale}$), and 6 near-singular matrices differ by $\pm 1$ eigenvalue sign. Applications relying on numerical rank detection or solving rank-deficient graph Laplacians should tune \code{pivot\_threshold} and \code{small\_pivot\_tol} explicitly.
+  \item \textbf{Opt-in FP32 inertia caveat:} Although \code{PrecisionMode::MixedFp32Auto} achieves 7/7 GOLD accuracy and exact inertia on the 7 dense-front matrices in Table~\ref{tab:fp32}, in a broader 24-matrix flagship safety audit, 23/24 matrices reached GOLD backward error $\le 10^{-12}$ in FP32 (only \code{ncvxqp3} triggered automatic FP64 fallback, restoring exact inertia) and 7/7 definite matrices preserved exact inertia, whereas 4/17 indefinite matrices (\code{stokes128} off by 1, \code{cvxqp3} off by 2, \code{ncvxqp3} off by 2, \code{ncvxqp1} off by 154) flipped inertia in the raw FP32 factorization prior to FP64 fallback, leaving 3/17 silent post-fallback inertia flips (\code{stokes128}, \code{cvxqp3}, \code{ncvxqp1}) that still passed $\eta \le 10^{-12}$.
+  Crucially, \code{stokes128} reached $\eta = 1.5\times 10^{-14}$ while off by 1 eigenvalue because FP32 Schur roundoff ($O(10^{-4})$) swamped its $-8.3\times 10^{-13}$ pressure modes, masking them from a naive $\min |D|$ check. Consequently, FP32 mode must never be used when strict indefinite inertia is required.
+  \item \textbf{Peak memory footprint, scope, and future work:} Peak process RSS relative to left-looking solvers (such as MKL PARDISO) was not systematically benchmarked across the full corpus; multifrontal frontal stacks and \code{FactorBufferRecycle} pools trade higher transient memory for BLAS-3 locality and zero-allocation IPM reuse. Additional scope limits include real double-precision inputs only (no complex symmetric/Hermitian $LDL^T$/$LDL^H$ yet), 32-bit internal graph/supernode indexing ($n < 2^{31}$), x86-64-only SIMD microkernels (ARM NEON/SVE microkernels are planned), single-node shared-memory execution without out-of-core or MPI support, and lack of independent third-party reproduction to date.
+\end{enumerate}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+\nhver{} demonstrates that a zero-dependency pure-Rust multifrontal solver can combine exact Sylvester inertia, inter-supernode $1\times 1$/$2\times 2$ delayed pivoting, and Zen~5 AVX-512 BLAS-3 throughput in a single self-contained library with drop-in C and CoinHSL \code{MA27}/\code{MA57} interfaces.
+On the 24-matrix flagship suite \nhver{} verifies 24/24 with exact inertia, and on the 156-matrix corpus it solves 155/156 with no timeouts.
+Against Intel MKL PARDISO 8T default it is $1.62\times$ (flagship) and $1.57\times$ (corpus) faster in total time, while its numeric factorization is slower overall ($0.93\times$ and $0.76\times$); the total-time advantage comes from symbolic analysis and triangular solve.
+These results were obtained on an AMD CPU only.
+Against MA27 (8T vs.\ 1T) the flagship total-time ratio is $3.32\times$, and in live \code{MadNLP.jl} AC-OPF runs it is $1.30\times$ (6 medium and large grids).
+The 50-iteration loop ($1.43\times$ to $1.52\times$ against MKL) is synthetic.
+No independent external reproduction has been done.
+The code is distributed under PolyForm Noncommercial 1.0.0.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

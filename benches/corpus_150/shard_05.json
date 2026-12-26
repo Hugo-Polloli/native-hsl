@@ -1,0 +1,150 @@
+{
+  "shard": 5,
+  "count": 13,
+  "est_mb": 63.4,
+  "matrices": [
+    {
+      "id": "Boeing/msc01050",
+      "group": "Boeing",
+      "name": "msc01050",
+      "n": 1050,
+      "nnz": 26198,
+      "posdef": 1,
+      "kind": "structural problem,29156",
+      "est_mb": 0.31,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/msc01050.tar.gz"
+    },
+    {
+      "id": "TKK/plbuckle",
+      "group": "TKK",
+      "name": "plbuckle",
+      "n": 1282,
+      "nnz": 30644,
+      "posdef": 1,
+      "kind": "structural problem,30644",
+      "est_mb": 0.36,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TKK/plbuckle.tar.gz"
+    },
+    {
+      "id": "Boeing/nasa1824",
+      "group": "Boeing",
+      "name": "nasa1824",
+      "n": 1824,
+      "nnz": 39208,
+      "posdef": 0,
+      "kind": "duplicate structural problem,39208",
+      "est_mb": 0.47,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/nasa1824.tar.gz"
+    },
+    {
+      "id": "Schenk_IBMNA/c-19",
+      "group": "Schenk_IBMNA",
+      "name": "c-19",
+      "n": 2327,
+      "nnz": 21817,
+      "posdef": 0,
+      "kind": "optimization problem,21817",
+      "est_mb": 0.26,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Schenk_IBMNA/c-19.tar.gz"
+    },
+    {
+      "id": "FIDAP/ex12",
+      "group": "FIDAP",
+      "name": "ex12",
+      "n": 3973,
+      "nnz": 79077,
+      "posdef": 0,
+      "kind": "computational fluid dynamics problem,80211",
+      "est_mb": 0.94,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FIDAP/ex12.tar.gz"
+    },
+    {
+      "id": "PARSEC/SiNa",
+      "group": "PARSEC",
+      "name": "SiNa",
+      "n": 5743,
+      "nnz": 198787,
+      "posdef": 0,
+      "kind": "theoretical/quantum chemistry problem,198787",
+      "est_mb": 2.37,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/PARSEC/SiNa.tar.gz"
+    },
+    {
+      "id": "Newman/hep-th",
+      "group": "Newman",
+      "name": "hep-th",
+      "n": 8361,
+      "nnz": 31502,
+      "posdef": 0,
+      "kind": "undirected weighted graph,31502",
+      "est_mb": 0.37,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Newman/hep-th.tar.gz"
+    },
+    {
+      "id": "Bindel/ted_B",
+      "group": "Bindel",
+      "name": "ted_B",
+      "n": 10605,
+      "nnz": 144579,
+      "posdef": 1,
+      "kind": "thermal problem,144579",
+      "est_mb": 1.72,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Bindel/ted_B.tar.gz"
+    },
+    {
+      "id": "Pajek/Reuters911",
+      "group": "Pajek",
+      "name": "Reuters911",
+      "n": 13332,
+      "nnz": 296076,
+      "posdef": 0,
+      "kind": "undirected weighted graph sequence,296076",
+      "est_mb": 3.52,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Pajek/Reuters911.tar.gz"
+    },
+    {
+      "id": "PARSEC/Si10H16",
+      "group": "PARSEC",
+      "name": "Si10H16",
+      "n": 17077,
+      "nnz": 875923,
+      "posdef": 0,
+      "kind": "theoretical/quantum chemistry problem,875923",
+      "est_mb": 10.43,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/PARSEC/Si10H16.tar.gz"
+    },
+    {
+      "id": "IPSO/OPF_6000",
+      "group": "IPSO",
+      "name": "OPF_6000",
+      "n": 29902,
+      "nnz": 274697,
+      "posdef": 0,
+      "kind": "power network problem,302418",
+      "est_mb": 3.27,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/IPSO/OPF_6000.tar.gz"
+    },
+    {
+      "id": "Cunningham/qa8fk",
+      "group": "Cunningham",
+      "name": "qa8fk",
+      "n": 66127,
+      "nnz": 1660579,
+      "posdef": 0,
+      "kind": "acoustics problem,1660579",
+      "est_mb": 19.76,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Cunningham/qa8fk.tar.gz"
+    },
+    {
+      "id": "Um/2cubes_sphere",
+      "group": "Um",
+      "name": "2cubes_sphere",
+      "n": 101492,
+      "nnz": 1647264,
+      "posdef": 1,
+      "kind": "electromagnetics problem,1647264",
+      "est_mb": 19.61,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Um/2cubes_sphere.tar.gz"
+    }
+  ]
+}

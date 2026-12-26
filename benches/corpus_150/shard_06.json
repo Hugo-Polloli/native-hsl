@@ -1,0 +1,150 @@
+{
+  "shard": 6,
+  "count": 13,
+  "est_mb": 55.7,
+  "matrices": [
+    {
+      "id": "HB/bcsstk08",
+      "group": "HB",
+      "name": "bcsstk08",
+      "n": 1074,
+      "nnz": 12960,
+      "posdef": 1,
+      "kind": "structural problem,12960",
+      "est_mb": 0.15,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/HB/bcsstk08.tar.gz"
+    },
+    {
+      "id": "Oberwolfach/rail_1357",
+      "group": "Oberwolfach",
+      "name": "rail_1357",
+      "n": 1357,
+      "nnz": 8985,
+      "posdef": 0,
+      "kind": "model reduction problem,8985",
+      "est_mb": 0.11,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Oberwolfach/rail_1357.tar.gz"
+    },
+    {
+      "id": "Nasa/nasa1824",
+      "group": "Nasa",
+      "name": "nasa1824",
+      "n": 1824,
+      "nnz": 39208,
+      "posdef": 1,
+      "kind": "structural problem,39208",
+      "est_mb": 0.47,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nasa/nasa1824.tar.gz"
+    },
+    {
+      "id": "Moqri/MISKnowledgeMap",
+      "group": "Moqri",
+      "name": "MISKnowledgeMap",
+      "n": 2427,
+      "nnz": 57022,
+      "posdef": 0,
+      "kind": "undirected weighted graph,57022",
+      "est_mb": 0.68,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Moqri/MISKnowledgeMap.tar.gz"
+    },
+    {
+      "id": "Cannizzo/sts4098",
+      "group": "Cannizzo",
+      "name": "sts4098",
+      "n": 4098,
+      "nnz": 72356,
+      "posdef": 1,
+      "kind": "structural problem,72356",
+      "est_mb": 0.86,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Cannizzo/sts4098.tar.gz"
+    },
+    {
+      "id": "PARSEC/Na5",
+      "group": "PARSEC",
+      "name": "Na5",
+      "n": 5832,
+      "nnz": 305630,
+      "posdef": 0,
+      "kind": "theoretical/quantum chemistry problem,305630",
+      "est_mb": 3.64,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/PARSEC/Na5.tar.gz"
+    },
+    {
+      "id": "Nemeth/nemeth02",
+      "group": "Nemeth",
+      "name": "nemeth02",
+      "n": 9506,
+      "nnz": 394808,
+      "posdef": 0,
+      "kind": "subsequent theoretical/quantum chemistry problem,394808",
+      "est_mb": 4.7,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nemeth/nemeth02.tar.gz"
+    },
+    {
+      "id": "Bindel/ted_B_unscaled",
+      "group": "Bindel",
+      "name": "ted_B_unscaled",
+      "n": 10605,
+      "nnz": 144579,
+      "posdef": 1,
+      "kind": "thermal problem,144579",
+      "est_mb": 1.72,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Bindel/ted_B_unscaled.tar.gz"
+    },
+    {
+      "id": "TKK/cbuckle",
+      "group": "TKK",
+      "name": "cbuckle",
+      "n": 13681,
+      "nnz": 676515,
+      "posdef": 1,
+      "kind": "structural problem,676515",
+      "est_mb": 8.05,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/TKK/cbuckle.tar.gz"
+    },
+    {
+      "id": "Pothen/bodyy4",
+      "group": "Pothen",
+      "name": "bodyy4",
+      "n": 17546,
+      "nnz": 121550,
+      "posdef": 1,
+      "kind": "structural problem,121938",
+      "est_mb": 1.45,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Pothen/bodyy4.tar.gz"
+    },
+    {
+      "id": "GHS_psdef/wathen100",
+      "group": "GHS_psdef",
+      "name": "wathen100",
+      "n": 30401,
+      "nnz": 471601,
+      "posdef": 1,
+      "kind": "random 2D/3D problem,471601",
+      "est_mb": 5.61,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/GHS_psdef/wathen100.tar.gz"
+    },
+    {
+      "id": "Cunningham/qa8fm",
+      "group": "Cunningham",
+      "name": "qa8fm",
+      "n": 66127,
+      "nnz": 1660579,
+      "posdef": 1,
+      "kind": "acoustics problem,1660579",
+      "est_mb": 19.76,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Cunningham/qa8fm.tar.gz"
+    },
+    {
+      "id": "Botonakis/thermomech_TC",
+      "group": "Botonakis",
+      "name": "thermomech_TC",
+      "n": 102158,
+      "nnz": 711558,
+      "posdef": 1,
+      "kind": "thermal problem,711558",
+      "est_mb": 8.47,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Botonakis/thermomech_TC.tar.gz"
+    }
+  ]
+}

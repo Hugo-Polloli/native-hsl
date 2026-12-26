@@ -1,0 +1,150 @@
+{
+  "shard": 3,
+  "count": 13,
+  "est_mb": 30.7,
+  "matrices": [
+    {
+      "id": "ML_Graph/collins_15NN",
+      "group": "ML_Graph",
+      "name": "collins_15NN",
+      "n": 1000,
+      "nnz": 16492,
+      "posdef": 0,
+      "kind": "undirected weighted graph,16492",
+      "est_mb": 0.2,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/ML_Graph/collins_15NN.tar.gz"
+    },
+    {
+      "id": "VDOL/spaceStation_9",
+      "group": "VDOL",
+      "name": "spaceStation_9",
+      "n": 1180,
+      "nnz": 19674,
+      "posdef": 0,
+      "kind": "optimal control problem,19674",
+      "est_mb": 0.23,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/VDOL/spaceStation_9.tar.gz"
+    },
+    {
+      "id": "FIDAP/ex33",
+      "group": "FIDAP",
+      "name": "ex33",
+      "n": 1733,
+      "nnz": 22189,
+      "posdef": 1,
+      "kind": "computational fluid dynamics problem,22189",
+      "est_mb": 0.26,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FIDAP/ex33.tar.gz"
+    },
+    {
+      "id": "Nasa/nasa2146",
+      "group": "Nasa",
+      "name": "nasa2146",
+      "n": 2146,
+      "nnz": 72250,
+      "posdef": 1,
+      "kind": "structural problem,72250",
+      "est_mb": 0.86,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Nasa/nasa2146.tar.gz"
+    },
+    {
+      "id": "Schenk_IBMNA/c-22",
+      "group": "Schenk_IBMNA",
+      "name": "c-22",
+      "n": 3792,
+      "nnz": 28870,
+      "posdef": 0,
+      "kind": "optimization problem,28872",
+      "est_mb": 0.34,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Schenk_IBMNA/c-22.tar.gz"
+    },
+    {
+      "id": "Cylshell/s1rmt3m1",
+      "group": "Cylshell",
+      "name": "s1rmt3m1",
+      "n": 5489,
+      "nnz": 217651,
+      "posdef": 1,
+      "kind": "structural problem,219521",
+      "est_mb": 2.59,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Cylshell/s1rmt3m1.tar.gz"
+    },
+    {
+      "id": "Okunbor/aft01",
+      "group": "Okunbor",
+      "name": "aft01",
+      "n": 8205,
+      "nnz": 125567,
+      "posdef": 1,
+      "kind": "acoustics problem,125567",
+      "est_mb": 1.49,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Okunbor/aft01.tar.gz"
+    },
+    {
+      "id": "GHS_indef/sit100",
+      "group": "GHS_indef",
+      "name": "sit100",
+      "n": 10262,
+      "nnz": 61046,
+      "posdef": 0,
+      "kind": "2D/3D problem,61046",
+      "est_mb": 0.73,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/GHS_indef/sit100.tar.gz"
+    },
+    {
+      "id": "Cote/vibrobox",
+      "group": "Cote",
+      "name": "vibrobox",
+      "n": 12328,
+      "nnz": 301700,
+      "posdef": 0,
+      "kind": "acoustics problem,342828",
+      "est_mb": 3.59,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Cote/vibrobox.tar.gz"
+    },
+    {
+      "id": "Newman/astro-ph",
+      "group": "Newman",
+      "name": "astro-ph",
+      "n": 16706,
+      "nnz": 242502,
+      "posdef": 0,
+      "kind": "undirected weighted graph,242502",
+      "est_mb": 2.89,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Newman/astro-ph.tar.gz"
+    },
+    {
+      "id": "Guettel/TEM27623",
+      "group": "Guettel",
+      "name": "TEM27623",
+      "n": 27623,
+      "nnz": 439469,
+      "posdef": 0,
+      "kind": "electromagnetics problem,439469",
+      "est_mb": 5.23,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Guettel/TEM27623.tar.gz"
+    },
+    {
+      "id": "DIMACS10/nh2010",
+      "group": "DIMACS10",
+      "name": "nh2010",
+      "n": 48837,
+      "nnz": 234550,
+      "posdef": 0,
+      "kind": "undirected weighted graph,234550",
+      "est_mb": 2.79,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/DIMACS10/nh2010.tar.gz"
+    },
+    {
+      "id": "FlowIPM22/uni_chimera_i2",
+      "group": "FlowIPM22",
+      "name": "uni_chimera_i2",
+      "n": 100000,
+      "nnz": 797974,
+      "posdef": 1,
+      "kind": "undirected weighted graph,797974",
+      "est_mb": 9.5,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FlowIPM22/uni_chimera_i2.tar.gz"
+    }
+  ]
+}

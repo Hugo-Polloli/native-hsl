@@ -1,0 +1,445 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Format, Clippy, and Zero-Dep Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting (root and coinhsl crate)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/native-hsl-coinhsl/Cargo.toml --all -- --check
+
+      - name: Run clippy with warnings denied (root and coinhsl crate)
+        run: |
+          cargo clippy --all-targets --offline -- -A clippy::style -A clippy::complexity -A clippy::perf -A clippy::approx_constant -D warnings
+          cargo clippy --manifest-path crates/native-hsl-coinhsl/Cargo.toml --all-targets --offline -- -D warnings
+
+      - name: Verify zero third-party crate dependencies
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+
+          root_meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--offline"], text=True
+          ))
+          root_pkgs = sorted(p["name"] for p in root_meta["packages"])
+          if root_pkgs != ["native-hsl"]:
+              print(f"ERROR: unexpected root dependencies: {root_pkgs}", file=sys.stderr)
+              sys.exit(1)
+
+          coinhsl_meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--offline",
+               "--manifest-path", "crates/native-hsl-coinhsl/Cargo.toml"], text=True
+          ))
+          coinhsl_pkgs = sorted(p["name"] for p in coinhsl_meta["packages"])
+          if coinhsl_pkgs != ["native-hsl", "native-hsl-coinhsl"]:
+              print(f"ERROR: unexpected coinhsl dependencies: {coinhsl_pkgs}", file=sys.stderr)
+              sys.exit(1)
+
+          print("OK: zero external crate dependencies verified:", root_pkgs, coinhsl_pkgs)
+          PY
+
+  test-matrix:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86-64: baseline, x86-64-v3 (AVX2+FMA), and AVX-512F+FMA
+          - label: ubuntu-x86-64
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=x86-64"
+            target: ""
+            run_tests: true
+            require_avx512: false
+            lib_rel: "target/release/libnative_hsl.so"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/libnative_hsl_coinhsl.so"
+
+          - label: ubuntu-x86-64-v3
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=x86-64-v3"
+            target: ""
+            run_tests: true
+            require_avx512: false
+            lib_rel: "target/release/libnative_hsl.so"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/libnative_hsl_coinhsl.so"
+
+          - label: ubuntu-avx512f-fma
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=x86-64 -C target-feature=+avx512f,+fma"
+            target: ""
+            run_tests: true
+            require_avx512: true
+            lib_rel: "target/release/libnative_hsl.so"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/libnative_hsl_coinhsl.so"
+
+          # Linux ARM64 (native)
+          - label: ubuntu-arm64-native
+            os: ubuntu-24.04-arm
+            rustflags: "-C target-cpu=native"
+            target: ""
+            run_tests: true
+            require_avx512: false
+            lib_rel: "target/release/libnative_hsl.so"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/libnative_hsl_coinhsl.so"
+
+          # Windows x86-64: baseline, x86-64-v3, and AVX-512F+FMA
+          - label: windows-x86-64
+            os: windows-latest
+            rustflags: "-C target-cpu=x86-64"
+            target: ""
+            run_tests: true
+            require_avx512: false
+            lib_rel: "target/release/native_hsl.dll"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/native_hsl_coinhsl.dll"
+
+          - label: windows-x86-64-v3
+            os: windows-latest
+            rustflags: "-C target-cpu=x86-64-v3"
+            target: ""
+            run_tests: true
+            require_avx512: false
+            lib_rel: "target/release/native_hsl.dll"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/native_hsl_coinhsl.dll"
+
+          - label: windows-avx512f-fma
+            os: windows-latest
+            rustflags: "-C target-cpu=x86-64 -C target-feature=+avx512f,+fma"
+            target: ""
+            run_tests: true
+            require_avx512: true
+            lib_rel: "target/release/native_hsl.dll"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/native_hsl_coinhsl.dll"
+
+          # macOS Apple Silicon ARM64 (native)
+          - label: macos-arm64-native
+            os: macos-latest
+            rustflags: "-C target-cpu=native"
+            target: ""
+            run_tests: true
+            require_avx512: false
+            lib_rel: "target/release/libnative_hsl.dylib"
+            coinhsl_lib_rel: "crates/native-hsl-coinhsl/target/release/libnative_hsl_coinhsl.dylib"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Configure MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # Git Bash puts its own coreutils `link.exe` ahead of the MSVC linker on PATH.
+      - name: Pin the MSVC linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $link = (Get-Command link.exe -All | Where-Object Source -like '*\MSVC\*' | Select-Object -First 1).Source
+          if (-not $link) { throw 'MSVC link.exe not found' }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+
+      - name: Detect host AVX-512F capability
+        id: cpu
+        shell: bash
+        run: |
+          can_exec="true"
+          if [ "${{ matrix.run_tests }}" != "true" ]; then
+            can_exec="false"
+          elif [ "${{ matrix.require_avx512 }}" = "true" ]; then
+            if [ "${{ runner.os }}" = "Linux" ]; then
+              if ! grep -qw avx512f /proc/cpuinfo; then
+                echo "Runner CPU lacks avx512f; compile-checking tests only (skipping execution)."
+                can_exec="false"
+              fi
+            elif [ "${{ runner.os }}" = "Windows" ]; then
+              has_avx512=$(python3 - <<'PY'
+          import ctypes
+          PF_AVX512F_INSTRUCTIONS_AVAILABLE = 41
+          ok = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(PF_AVX512F_INSTRUCTIONS_AVAILABLE))
+          print("true" if ok else "false")
+          PY
+              )
+              if [ "$has_avx512" != "true" ]; then
+                echo "Runner CPU lacks avx512f; compile-checking tests only (skipping execution)."
+                can_exec="false"
+              fi
+            else
+              can_exec="false"
+            fi
+          fi
+          echo "can_exec=$can_exec" >> "$GITHUB_OUTPUT"
+
+      - name: Build release targets (root and native-hsl-coinhsl, offline)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --all-targets --offline --target "${{ matrix.target }}"
+            cargo build --release --all-targets --offline --manifest-path crates/native-hsl-coinhsl/Cargo.toml --target "${{ matrix.target }}"
+          else
+            cargo build --release --all-targets --offline
+            cargo build --release --all-targets --offline --manifest-path crates/native-hsl-coinhsl/Cargo.toml
+          fi
+
+      - name: Compile test binaries (root and native-hsl-coinhsl, offline)
+        if: matrix.target == ''
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        shell: bash
+        run: |
+          cargo test --release --no-run --offline
+          cargo test --release --no-run --offline --manifest-path crates/native-hsl-coinhsl/Cargo.toml
+
+      - name: Run release test suites (root and native-hsl-coinhsl, offline)
+        if: steps.cpu.outputs.can_exec == 'true'
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        shell: bash
+        run: |
+          cargo test --release --offline
+          cargo test --release --offline --manifest-path crates/native-hsl-coinhsl/Cargo.toml
+
+      - name: C-ABI v1.0 smoke test (Unix)
+        if: steps.cpu.outputs.can_exec == 'true' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          cat <<'EOF' > /tmp/native_hsl_c_smoke.c
+          #include <math.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include "native_hsl.h"
+
+          int main(void) {
+              if (strcmp(native_hsl_version_string(), "1.0.0") != 0) return 9;
+
+              NativeHslOptions opts;
+              if (native_hsl_default_options(&opts) != NATIVE_HSL_OK) return 10;
+
+              NativeHslHandle *h = NULL;
+              if (native_hsl_create(&opts, &h) != NATIVE_HSL_OK || h == NULL) return 11;
+
+              /* Indefinite 3x3 KKT system: [[2,0,1],[0,2,1],[1,1,0]], exact x = [1,1,1] */
+              const int64_t n = 3;
+              const int64_t col_ptr[4] = {0, 2, 4, 4};
+              const int64_t row_idx[4] = {0, 2, 1, 2};
+              const double vals[4] = {2.0, 1.0, 2.0, 1.0};
+              const double rhs[3] = {3.0, 3.0, 2.0};
+              double sol[3] = {0.0, 0.0, 0.0};
+
+              if (native_hsl_analyze_csc(h, n, col_ptr, row_idx) != NATIVE_HSL_OK) return 12;
+              if (native_hsl_factor_csc(h, n, col_ptr, row_idx, vals) != NATIVE_HSL_OK) return 13;
+              if (native_hsl_solve(h, n, rhs, sol) != NATIVE_HSL_OK) return 14;
+
+              for (int i = 0; i < 3; ++i) {
+                  if (fabs(sol[i] - 1.0) > 1e-12) {
+                      fprintf(stderr, "sol[%d] = %.16e != 1.0\n", i, sol[i]);
+                      return 15;
+                  }
+              }
+
+              /* Test v1.0 refactor_values fast path */
+              if (native_hsl_refactor_values(h, 4, vals) != NATIVE_HSL_OK) return 21;
+              if (native_hsl_solve(h, n, rhs, sol) != NATIVE_HSL_OK) return 22;
+              for (int i = 0; i < 3; ++i) {
+                  if (fabs(sol[i] - 1.0) > 1e-12) return 23;
+              }
+
+              NativeHslStats st;
+              if (native_hsl_get_stats(h, &st) != NATIVE_HSL_OK) return 16;
+              if (st.inertia_pos != 2 || st.inertia_neg != 1 || st.inertia_zero != 0) {
+                  fprintf(stderr, "wrong inertia (%lld, %lld, %lld)\n",
+                          (long long)st.inertia_pos, (long long)st.inertia_neg, (long long)st.inertia_zero);
+                  return 17;
+              }
+
+              /* Null and NaN safety checks */
+              if (native_hsl_solve(NULL, n, rhs, sol) != NATIVE_HSL_ERR_INVALID_ARGS) return 18;
+              double bad_rhs[3] = {NAN, 1.0, 1.0};
+              if (native_hsl_solve(h, n, bad_rhs, sol) != NATIVE_HSL_ERR_INVALID_ARGS) return 19;
+
+              if (native_hsl_destroy(h) != NATIVE_HSL_OK) return 20;
+              printf("C-ABI smoke PASS: version=%s simd=%d inertia=(%lld,%lld,%lld), berr=%.3e\n",
+                     native_hsl_version_string(), native_hsl_simd_level(),
+                     (long long)st.inertia_pos, (long long)st.inertia_neg, (long long)st.inertia_zero,
+                     st.backward_error);
+              return 0;
+          }
+          EOF
+
+          cc -O2 -Wall -Wextra -Werror -Iinclude /tmp/native_hsl_c_smoke.c \
+            -Ltarget/release -lnative_hsl -lm -Wl,-rpath,"$(pwd)/target/release" \
+            -o /tmp/native_hsl_c_smoke
+          /tmp/native_hsl_c_smoke
+
+      - name: C-ABI v1.0 smoke test (Windows MSVC)
+        if: steps.cpu.outputs.can_exec == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cFile = Join-Path $env:RUNNER_TEMP 'native_hsl_c_smoke.c'
+          $exeFile = Join-Path $env:RUNNER_TEMP 'native_hsl_c_smoke.exe'
+          @'
+          #include <math.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include "native_hsl.h"
+
+          int main(void) {
+              if (strcmp(native_hsl_version_string(), "1.0.0") != 0) return 9;
+
+              NativeHslOptions opts;
+              if (native_hsl_default_options(&opts) != NATIVE_HSL_OK) return 10;
+
+              NativeHslHandle *h = NULL;
+              if (native_hsl_create(&opts, &h) != NATIVE_HSL_OK || h == NULL) return 11;
+
+              const int64_t n = 3;
+              const int64_t col_ptr[4] = {0, 2, 4, 4};
+              const int64_t row_idx[4] = {0, 2, 1, 2};
+              const double vals[4] = {2.0, 1.0, 2.0, 1.0};
+              const double rhs[3] = {3.0, 3.0, 2.0};
+              double sol[3] = {0.0, 0.0, 0.0};
+
+              if (native_hsl_analyze_csc(h, n, col_ptr, row_idx) != NATIVE_HSL_OK) return 12;
+              if (native_hsl_factor_csc(h, n, col_ptr, row_idx, vals) != NATIVE_HSL_OK) return 13;
+              if (native_hsl_solve(h, n, rhs, sol) != NATIVE_HSL_OK) return 14;
+
+              for (int i = 0; i < 3; ++i) {
+                  if (fabs(sol[i] - 1.0) > 1e-12) return 15;
+              }
+
+              if (native_hsl_refactor_values(h, 4, vals) != NATIVE_HSL_OK) return 21;
+              if (native_hsl_solve(h, n, rhs, sol) != NATIVE_HSL_OK) return 22;
+              for (int i = 0; i < 3; ++i) {
+                  if (fabs(sol[i] - 1.0) > 1e-12) return 23;
+              }
+
+              NativeHslStats st;
+              if (native_hsl_get_stats(h, &st) != NATIVE_HSL_OK) return 16;
+              if (st.inertia_pos != 2 || st.inertia_neg != 1 || st.inertia_zero != 0) return 17;
+
+              if (native_hsl_solve(NULL, n, rhs, sol) != NATIVE_HSL_ERR_INVALID_ARGS) return 18;
+              double bad_rhs[3] = {NAN, 1.0, 1.0};
+              if (native_hsl_solve(h, n, bad_rhs, sol) != NATIVE_HSL_ERR_INVALID_ARGS) return 19;
+
+              if (native_hsl_destroy(h) != NATIVE_HSL_OK) return 20;
+              printf("C-ABI smoke PASS: version=%s simd=%d inertia=(%lld,%lld,%lld), berr=%.3e\n",
+                     native_hsl_version_string(), native_hsl_simd_level(),
+                     (long long)st.inertia_pos, (long long)st.inertia_neg, (long long)st.inertia_zero,
+                     st.backward_error);
+              return 0;
+          }
+          '@ | Set-Content -Path $cFile -Encoding ASCII
+
+          cl /nologo /O2 /W4 /WX /Iinclude $cFile target\release\native_hsl.dll.lib /Fe:$exeFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$(Join-Path (Get-Location) 'target\release');$env:PATH"
+          & $exeFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Python ctypes and CoinHSL MA27/MA57 export smoke test
+        if: steps.cpu.outputs.can_exec == 'true'
+        env:
+          NATIVE_HSL_LIB: ${{ matrix.lib_rel }}
+          NATIVE_HSL_COINHSL_LIB: ${{ matrix.coinhsl_lib_rel }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import ctypes, os, sys
+          sys.path.insert(0, os.getcwd())
+          from python.native_hsl import NativeHslSolver
+
+          with NativeHslSolver(ordering="auto", pivot_strategy="aptp") as s:
+              x, st = s.solve_triplets(3, [0, 2, 1, 2], [0, 0, 1, 1], [2.0, 1.0, 2.0, 1.0], [3.0, 3.0, 2.0])
+              assert all(abs(float(v) - 1.0) < 1e-12 for v in x), f"unexpected solution: {x}"
+              assert st["inertia"] == (2, 1, 0), f"unexpected inertia: {st['inertia']}"
+              print("Python ctypes smoke PASS:", st["inertia"], f"berr={st['backward_error']:.3e}")
+
+          coinhsl = ctypes.CDLL(os.path.abspath(os.environ["NATIVE_HSL_COINHSL_LIB"]))
+          for sym in ("ma27id_", "ma27ad_", "ma27bd_", "ma27cd_", "ma57id_", "ma57ad_", "ma57bd_", "ma57cd_"):
+              assert hasattr(coinhsl, sym), f"missing CoinHSL symbol: {sym}"
+          print("CoinHSL MA27/MA57 ABI export check PASS")
+          PY
+
+  macos-x86-64-check:
+    name: macos-x86-64 type check (cross, from Linux)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rustflags:
+          - "-C target-cpu=x86-64"
+          - "-C target-cpu=x86-64-v3"
+          - "-C target-cpu=x86-64 -C target-feature=+avx512f,+fma"
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Check root and native-hsl-coinhsl (no linking)
+        run: |
+          cargo check --all-targets --offline --target x86_64-apple-darwin
+          cargo check --all-targets --offline --manifest-path crates/native-hsl-coinhsl/Cargo.toml --target x86_64-apple-darwin
+
+  release-package-check:
+    name: Release Archive & Offline Clean-Dir Verification
+    needs: [lint, test-matrix, macos-x86-64-check]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify SHA256SUMS against the checkout
+        run: sha256sum --check --quiet SHA256SUMS
+
+      - name: Build release zip and verify offline in clean temp dir
+        run: |
+          python3 scripts/build_release_zip.py --output-dir dist
+
+      - name: Upload release package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-hsl-release-package
+          path: |
+            dist/native-hsl-*.zip
+            dist/SHA256SUMS
+          retention-days: 14

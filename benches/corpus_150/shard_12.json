@@ -1,0 +1,150 @@
+{
+  "shard": 12,
+  "count": 13,
+  "est_mb": 70.2,
+  "matrices": [
+    {
+      "id": "VDOL/spaceStation_7",
+      "group": "VDOL",
+      "name": "spaceStation_7",
+      "n": 1134,
+      "nnz": 18252,
+      "posdef": 0,
+      "kind": "optimal control problem,18252",
+      "est_mb": 0.22,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/VDOL/spaceStation_7.tar.gz"
+    },
+    {
+      "id": "ML_Graph/semeion_10NN",
+      "group": "ML_Graph",
+      "name": "semeion_10NN",
+      "n": 1593,
+      "nnz": 22226,
+      "posdef": 0,
+      "kind": "undirected weighted graph,22226",
+      "est_mb": 0.26,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/ML_Graph/semeion_10NN.tar.gz"
+    },
+    {
+      "id": "Gset/G42",
+      "group": "Gset",
+      "name": "G42",
+      "n": 2000,
+      "nnz": 23558,
+      "posdef": 0,
+      "kind": "undirected weighted random graph,23558",
+      "est_mb": 0.28,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Gset/G42.tar.gz"
+    },
+    {
+      "id": "FIDAP/ex14",
+      "group": "FIDAP",
+      "name": "ex14",
+      "n": 3251,
+      "nnz": 65875,
+      "posdef": 0,
+      "kind": "computational fluid dynamics problem,66775",
+      "est_mb": 0.78,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/FIDAP/ex14.tar.gz"
+    },
+    {
+      "id": "Boeing/crystk01",
+      "group": "Boeing",
+      "name": "crystk01",
+      "n": 4875,
+      "nnz": 315891,
+      "posdef": 0,
+      "kind": "materials problem,315891",
+      "est_mb": 3.76,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/crystk01.tar.gz"
+    },
+    {
+      "id": "Pajek/geom",
+      "group": "Pajek",
+      "name": "geom",
+      "n": 7343,
+      "nnz": 23796,
+      "posdef": 0,
+      "kind": "undirected weighted graph,23796",
+      "est_mb": 0.28,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Pajek/geom.tar.gz"
+    },
+    {
+      "id": "Norris/fv1",
+      "group": "Norris",
+      "name": "fv1",
+      "n": 9604,
+      "nnz": 85264,
+      "posdef": 1,
+      "kind": "2D/3D problem,85264",
+      "est_mb": 1.01,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Norris/fv1.tar.gz"
+    },
+    {
+      "id": "Oberwolfach/t2dah_e",
+      "group": "Oberwolfach",
+      "name": "t2dah_e",
+      "n": 11445,
+      "nnz": 176117,
+      "posdef": 1,
+      "kind": "duplicate model reduction problem,176117",
+      "est_mb": 2.1,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Oberwolfach/t2dah_e.tar.gz"
+    },
+    {
+      "id": "IPSO/OPF_3754",
+      "group": "IPSO",
+      "name": "OPF_3754",
+      "n": 15435,
+      "nnz": 141478,
+      "posdef": 0,
+      "kind": "power network problem,158273",
+      "est_mb": 1.68,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/IPSO/OPF_3754.tar.gz"
+    },
+    {
+      "id": "Boeing/crystk03",
+      "group": "Boeing",
+      "name": "crystk03",
+      "n": 24696,
+      "nnz": 1751178,
+      "posdef": 0,
+      "kind": "materials problem,1751178",
+      "est_mb": 20.84,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Boeing/crystk03.tar.gz"
+    },
+    {
+      "id": "Newman/cond-mat-2005",
+      "group": "Newman",
+      "name": "cond-mat-2005",
+      "n": 40421,
+      "nnz": 351382,
+      "posdef": 0,
+      "kind": "undirected weighted graph,351386",
+      "est_mb": 4.18,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Newman/cond-mat-2005.tar.gz"
+    },
+    {
+      "id": "Castrillon/denormal",
+      "group": "Castrillon",
+      "name": "denormal",
+      "n": 89400,
+      "nnz": 1156224,
+      "posdef": 1,
+      "kind": "counter-example problem,1156224",
+      "est_mb": 13.76,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Castrillon/denormal.tar.gz"
+    },
+    {
+      "id": "Lin/Lin",
+      "group": "Lin",
+      "name": "Lin",
+      "n": 256000,
+      "nnz": 1766400,
+      "posdef": 0,
+      "kind": "structural problem,1766400",
+      "est_mb": 21.02,
+      "url": "https://suitesparse-collection-website.herokuapp.com/MM/Lin/Lin.tar.gz"
+    }
+  ]
+}

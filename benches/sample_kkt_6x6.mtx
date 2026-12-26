@@ -1,0 +1,16 @@
+%%MatrixMarket matrix coordinate real symmetric
+% Tiny 6x6 symmetric indefinite KKT saddle-point sample matrix for quickstart verification.
+% Block form: [H B^T; B 0] with 4x4 SPD tridiagonal H (diag=4, offdiag=-1) and full-rank 2x4 B.
+% Exact Sylvester inertia: (n_pos=4, n_neg=2, n_zero=0).
+6 6 11
+1 1 4.0
+2 1 -1.0
+2 2 4.0
+3 2 -1.0
+3 3 4.0
+4 3 -1.0
+4 4 4.0
+5 1 1.0
+5 2 1.0
+6 3 1.0
+6 4 1.0

@@ -1,0 +1,17 @@
+[package]
+name = "faer_bench"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone faer sparse symmetric indefinite (LBL^T / LDL^T / LL^T) benchmark binary for native-hsl comparison"
+
+[workspace]
+
+[dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = false

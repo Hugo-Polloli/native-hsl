@@ -1,0 +1,110 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+set(_native_hsl_includedir "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set(_native_hsl_libdir "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+set(_native_hsl_bindir "@PACKAGE_CMAKE_INSTALL_BINDIR@")
+
+# ------------------------------------------------------------------------------
+# Locate the installed native_hsl C shared library
+# ------------------------------------------------------------------------------
+if(NOT TARGET NativeHSL::native_hsl)
+    if(WIN32)
+        find_library(_native_hsl_implib
+            NAMES native_hsl.dll.lib native_hsl.lib libnative_hsl.dll.a native_hsl
+            PATHS "${_native_hsl_libdir}"
+            NO_DEFAULT_PATH
+        )
+        find_file(_native_hsl_dll
+            NAMES native_hsl.dll
+            PATHS "${_native_hsl_bindir}" "${_native_hsl_libdir}"
+            NO_DEFAULT_PATH
+        )
+        if(NOT _native_hsl_implib OR NOT _native_hsl_dll)
+            set(NativeHSL_FOUND FALSE)
+            set(NativeHSL_NOT_FOUND_MESSAGE
+                "NativeHSL shared library (native_hsl.dll / import lib) not found under '${PACKAGE_PREFIX_DIR}'."
+            )
+            return()
+        endif()
+
+        add_library(NativeHSL::native_hsl SHARED IMPORTED)
+        set_target_properties(NativeHSL::native_hsl PROPERTIES
+            IMPORTED_LOCATION "${_native_hsl_dll}"
+            IMPORTED_IMPLIB "${_native_hsl_implib}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_native_hsl_includedir}"
+        )
+        unset(_native_hsl_implib CACHE)
+        unset(_native_hsl_dll CACHE)
+    else()
+        find_library(_native_hsl_shared
+            NAMES native_hsl
+            PATHS "${_native_hsl_libdir}"
+            NO_DEFAULT_PATH
+        )
+        if(NOT _native_hsl_shared)
+            set(NativeHSL_FOUND FALSE)
+            set(NativeHSL_NOT_FOUND_MESSAGE
+                "NativeHSL shared library (libnative_hsl) not found under '${PACKAGE_PREFIX_DIR}'."
+            )
+            return()
+        endif()
+
+        add_library(NativeHSL::native_hsl SHARED IMPORTED)
+        set_target_properties(NativeHSL::native_hsl PROPERTIES
+            IMPORTED_LOCATION "${_native_hsl_shared}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_native_hsl_includedir}"
+        )
+        unset(_native_hsl_shared CACHE)
+    endif()
+endif()
+
+# ------------------------------------------------------------------------------
+# Exported C++20 wrapper target: NativeHSL::cpp
+# ------------------------------------------------------------------------------
+include("${CMAKE_CURRENT_LIST_DIR}/NativeHSLTargets.cmake")
+
+if(TARGET NativeHSL::cpp)
+    set_property(TARGET NativeHSL::cpp APPEND PROPERTY
+        INTERFACE_LINK_LIBRARIES NativeHSL::native_hsl
+    )
+    set(NativeHSL_cpp_FOUND TRUE)
+endif()
+
+set(NativeHSL_C_FOUND TRUE)
+
+# ------------------------------------------------------------------------------
+# Optional Eigen3 adapter component: NativeHSL::eigen
+# ------------------------------------------------------------------------------
+set(NativeHSL_Eigen_FOUND FALSE)
+set(NativeHSL_eigen_FOUND FALSE)
+
+if(NOT TARGET Eigen3::Eigen)
+    find_package(Eigen3 3.3 QUIET NO_MODULE)
+    if(NOT TARGET Eigen3::Eigen AND DEFINED EIGEN3_INCLUDE_DIR AND EXISTS "${EIGEN3_INCLUDE_DIR}/Eigen/SparseCore")
+        add_library(Eigen3::Eigen INTERFACE IMPORTED)
+        set_target_properties(Eigen3::Eigen PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${EIGEN3_INCLUDE_DIR}"
+        )
+    endif()
+endif()
+
+if(TARGET Eigen3::Eigen)
+    if(NOT TARGET NativeHSL::eigen)
+        add_library(NativeHSL::eigen INTERFACE IMPORTED)
+        set_target_properties(NativeHSL::eigen PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${_native_hsl_includedir}"
+            INTERFACE_LINK_LIBRARIES "NativeHSL::cpp;Eigen3::Eigen"
+            INTERFACE_COMPILE_FEATURES "cxx_std_20"
+        )
+    endif()
+    set(NativeHSL_Eigen_FOUND TRUE)
+    set(NativeHSL_eigen_FOUND TRUE)
+endif()
+
+unset(_native_hsl_includedir)
+unset(_native_hsl_libdir)
+unset(_native_hsl_bindir)
+
+check_required_components(NativeHSL)
