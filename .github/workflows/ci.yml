@@ -365,7 +365,7 @@ jobs:
           }
           '@ | Set-Content -Path $cFile -Encoding ASCII
 
-          cl /nologo /O2 /W4 /WX "/DEXPECTED_VERSION=\"$version\"" /Iinclude $cFile target\release\native_hsl.dll.lib /Fe:$exeFile
+          cl /nologo /O2 /W4 /WX "/DEXPECTED_VERSION=`"$version`"" /Iinclude $cFile target\release\native_hsl.dll.lib /Fe:$exeFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$(Join-Path (Get-Location) 'target\release');$env:PATH"
           & $exeFile

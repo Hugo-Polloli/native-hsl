@@ -1,6 +1,6 @@
 {
   "cpu": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz",
-  "mkl_lib": "/home/Hugo/.cache/uv/archive-v0/-THsxShHMZ9NU6-H/lib/python3.12/site-packages/../../libmkl_rt.so.3",
+  "mkl_lib": "libmkl_rt.so.3",
   "mkl_version": "Intel(R) oneAPI Math Kernel Library Version 2026.3-Product Build 20261215 for Intel(R) 64 architecture applications",
   "mkl_verbose_header": [],
   "mkl_cblas_dgemm": [

@@ -547,7 +547,7 @@ function MadCore.improve!(M::NativeHslSolver)
 end
 
 function MadCore.introduce(M::NativeHslSolver)
-    return "native-hsl v1.0.0 (t=$(M.opt.native_hsl_num_threads), u=$(M.current_pivtol))"
+    return "native-hsl v1.0.1 (t=$(M.opt.native_hsl_num_threads), u=$(M.current_pivtol))"
 end
 
 end # module MadNLPNativeHSL

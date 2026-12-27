@@ -3412,8 +3412,16 @@ fn solve_in_place_slices(
     plan: Option<&SolvePlan>,
 ) {
     let n = sym.n;
-    debug_assert_eq!(rhs.len(), n);
-    debug_assert!(y.len() >= n);
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != symbolic dimension {}",
+        factor.n, n
+    );
+    assert_eq!(rhs.len(), n, "rhs length must equal matrix dimension");
+    assert!(
+        y.len() >= n,
+        "workspace y buffer smaller than matrix dimension"
+    );
     if n == 0 {
         return;
     }
@@ -3466,6 +3474,11 @@ fn solve_in_place_slices(
     }
 
     if let Some(ref compact) = factor.compact {
+        assert_eq!(
+            compact.n, n,
+            "compact factor dimension {} != symbolic dimension {}",
+            compact.n, n
+        );
         solve_compact_permuted_in_place(compact, y, front_buf);
     } else {
         let owned_plan;
@@ -3915,6 +3928,11 @@ pub fn solve_in_place_ws(
     ws: &mut SolveWorkspace,
 ) {
     let n = sym.n;
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != symbolic dimension {}",
+        factor.n, n
+    );
     assert_eq!(rhs.len(), n, "rhs length must equal matrix dimension");
     if n == 0 {
         return;
@@ -3946,6 +3964,11 @@ pub fn solve_in_place_par_ws(
     ws: &mut SolveWorkspace,
 ) {
     let n = sym.n;
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != symbolic dimension {}",
+        factor.n, n
+    );
     assert_eq!(rhs.len(), n, "rhs length must equal matrix dimension");
     if n == 0 {
         return;
@@ -3971,6 +3994,11 @@ pub fn solve_in_place_par_ws(
 /// $P (D_s A D_s) P^T = L D L^T$ factorization (AVX-512 / AVX2 accelerated).
 pub fn solve_in_place(factor: &NumericFactor, sym: &SymbolicAnalysis, rhs: &mut [f64]) {
     let n = sym.n;
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != symbolic dimension {}",
+        factor.n, n
+    );
     assert_eq!(rhs.len(), n, "rhs length must equal matrix dimension");
     if n == 0 {
         return;
@@ -3987,6 +4015,11 @@ pub fn solve_in_place_par(
     pool: &DagThreadPool,
 ) {
     let n = sym.n;
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != symbolic dimension {}",
+        factor.n, n
+    );
     assert_eq!(rhs.len(), n, "rhs length must equal matrix dimension");
     if n == 0 {
         return;
@@ -4650,6 +4683,11 @@ fn solve_batch_in_place_impl(
     ws: &mut SolveWorkspace,
 ) {
     let n = sym.n;
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != symbolic dimension {}",
+        factor.n, n
+    );
     assert_eq!(
         rhs_col_major.len(),
         n * nrhs,
@@ -5490,6 +5528,11 @@ fn solve_with_gmres_ir_core(
         sym.n, n,
         "symbolic analysis dimension must equal matrix dimension"
     );
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != matrix dimension {}",
+        factor.n, n
+    );
     assert_eq!(b.len(), n, "rhs length must equal matrix dimension");
     assert_eq!(x.len(), n, "solution length must equal matrix dimension");
 
@@ -5938,6 +5981,11 @@ pub fn solve_with_ir(
         sym.n, n,
         "symbolic analysis dimension must equal matrix dimension"
     );
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != matrix dimension {}",
+        factor.n, n
+    );
     assert_eq!(b.len(), n, "rhs length must equal matrix dimension");
     assert_eq!(x.len(), n, "solution length must equal matrix dimension");
     if n == 0 {
@@ -5969,6 +6017,11 @@ pub fn solve_with_ir_par(
     assert_eq!(
         sym.n, n,
         "symbolic analysis dimension must equal matrix dimension"
+    );
+    assert_eq!(
+        factor.n, n,
+        "factor dimension {} != matrix dimension {}",
+        factor.n, n
     );
     assert_eq!(b.len(), n, "rhs length must equal matrix dimension");
     assert_eq!(x.len(), n, "solution length must equal matrix dimension");

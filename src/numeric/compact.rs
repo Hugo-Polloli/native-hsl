@@ -45,6 +45,7 @@ pub struct CompactSnMeta {
 /// per-supernode heap allocations.
 #[derive(Clone, Debug, Default)]
 pub struct CompactFactor {
+    pub(crate) n: usize,
     pub(crate) sn_meta: Vec<CompactSnMeta>,
     pub(crate) front_rows: Vec<u32>,
     pub(crate) l_vals: Vec<f64>,
@@ -55,6 +56,7 @@ pub struct CompactFactor {
 
 impl CompactFactor {
     pub fn clear_keep_capacity(&mut self) {
+        self.n = 0;
         self.sn_meta.clear();
         self.front_rows.clear();
         self.l_vals.clear();
@@ -64,6 +66,7 @@ impl CompactFactor {
     }
 
     pub fn release(&mut self) {
+        self.n = 0;
         self.sn_meta = Vec::new();
         self.front_rows = Vec::new();
         self.l_vals = Vec::new();
@@ -307,6 +310,7 @@ pub(crate) fn factor_compact_reuse(
     let num_sn = sym.num_supernodes();
 
     compact.clear_keep_capacity();
+    compact.n = n;
     ws.clear_keep_capacity();
 
     if compact.sn_meta.capacity() < num_sn {
@@ -888,6 +892,13 @@ pub(crate) fn solve_compact_permuted_in_place(
     y: &mut [f64],
     front_buf: &mut [f64],
 ) {
+    assert_eq!(
+        y.len(),
+        compact.n,
+        "compact factor dimension {} != rhs length {}",
+        compact.n,
+        y.len()
+    );
     let front_rows = &compact.front_rows;
     let l_vals = &compact.l_vals;
     let d_diag = &compact.d_diag;
@@ -1084,6 +1095,13 @@ pub(crate) fn solve_compact_permuted_in_place(
 
 /// Separate `L` forward solve (`MA57CD` job 2) on `CompactFactor`.
 pub fn forward_sub_compact(compact: &CompactFactor, y: &mut [f64], front_buf: &mut [f64]) {
+    assert_eq!(
+        y.len(),
+        compact.n,
+        "compact factor dimension {} != rhs length {}",
+        compact.n,
+        y.len()
+    );
     let front_rows = &compact.front_rows;
     let l_vals = &compact.l_vals;
     for meta in &compact.sn_meta {
@@ -1125,6 +1143,13 @@ pub fn forward_sub_compact(compact: &CompactFactor, y: &mut [f64], front_buf: &m
 
 /// Separate `D^{-1}` diagonal solve (`MA57CD` job 3) on `CompactFactor`.
 pub fn diag_sub_compact(compact: &CompactFactor, y: &mut [f64]) {
+    assert_eq!(
+        y.len(),
+        compact.n,
+        "compact factor dimension {} != rhs length {}",
+        compact.n,
+        y.len()
+    );
     let front_rows = &compact.front_rows;
     let d_diag = &compact.d_diag;
     let d_sub = &compact.d_sub;
@@ -1171,6 +1196,13 @@ pub fn diag_sub_compact(compact: &CompactFactor, y: &mut [f64]) {
 
 /// Separate `L^T` backward solve (`MA57CD` job 4) on `CompactFactor`.
 pub fn backward_sub_compact(compact: &CompactFactor, y: &mut [f64], front_buf: &mut [f64]) {
+    assert_eq!(
+        y.len(),
+        compact.n,
+        "compact factor dimension {} != rhs length {}",
+        compact.n,
+        y.len()
+    );
     let front_rows = &compact.front_rows;
     let l_vals = &compact.l_vals;
     for meta in compact.sn_meta.iter().rev() {

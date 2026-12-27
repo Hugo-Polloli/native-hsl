@@ -81,7 +81,7 @@ flowchart LR
 
 ## Zero-Dependency Build
 
-Root `Cargo.toml` declares no external crates (`[dependencies]` is empty). `crates/native-hsl-coinhsl` depends solely on the local `native-hsl` path crate. Only a Rust 2024 toolchain is required; builds and tests run offline without network access or external BLAS/LAPACK/METIS installations. The release has 165 passing tests (134 unit + 24 adversarial + 7 CoinHSL).
+Root `Cargo.toml` declares no external crates (`[dependencies]` is empty). `crates/native-hsl-coinhsl` depends solely on the local `native-hsl` path crate. Only a Rust 2024 toolchain is required; builds and tests run offline without network access or external BLAS/LAPACK/METIS installations. The release has 166 passing tests (134 unit + 25 adversarial + 7 CoinHSL).
 
 ```bash
 # Portable release build (runtime CPUID selects AVX-512 or AVX2 automatically on x86_64)

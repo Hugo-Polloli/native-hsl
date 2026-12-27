@@ -2154,11 +2154,11 @@ fn test_licq_duplicate_constraint_kkt_rank_deficiency_suite() {
             }
         }
     }
-    let rate = detected as f64 / total as f64;
-    assert!(
-        rate >= 0.98,
-        "LICQ rank-deficiency detection rate {detected}/{total} ({:.2}%) < 98%",
-        rate * 100.0
+    assert_eq!(
+        detected,
+        total,
+        "LICQ rank-deficiency detection rate {detected}/{total} ({:.2}%) < 100%",
+        (detected as f64 / total as f64) * 100.0
     );
 }
 
@@ -2200,4 +2200,60 @@ fn test_solve_plan_factor_id_mismatch_safe_fallback() {
         berr < 1e-12,
         "mismatched SolvePlan fallback failed: berr={berr:.3e}"
     );
+}
+
+#[test]
+#[should_panic(expected = "dimension")]
+fn test_compact_factor_smaller_sym_panics_instead_of_oob() {
+    use native_hsl::numeric::multifrontal::factor_multifrontal;
+    use native_hsl::numeric::solve::{SolveWorkspace, solve_in_place_ws};
+    use native_hsl::parallel::dag_pool::DagThreadPool;
+    use native_hsl::symbolic::analyze;
+
+    // Build a narrow-band 1D chain (n = 600) that triggers the CompactFactor path,
+    // and pair it with a smaller SymbolicAnalysis (n = 16) + mutated factor.n = 16.
+    // Must panic cleanly via compact.n / factor.n assertions rather than indexing OOB.
+    let n_big = 600usize;
+    let mut rows = Vec::with_capacity(2 * n_big);
+    let mut cols = Vec::with_capacity(2 * n_big);
+    let mut vals = Vec::with_capacity(2 * n_big);
+    for i in 0..n_big {
+        rows.push(i);
+        cols.push(i);
+        vals.push(4.0);
+        if i + 1 < n_big {
+            rows.push(i + 1);
+            cols.push(i);
+            vals.push(-1.0);
+        }
+    }
+    let mat_big = SymCscMatrix::from_triplets(n_big, &rows, &cols, &vals).unwrap();
+    let mat_small = SymCscMatrix::from_triplets(
+        16,
+        &(0..16).collect::<Vec<_>>(),
+        &(0..16).collect::<Vec<_>>(),
+        &vec![2.0; 16],
+    )
+    .unwrap();
+
+    let opts = SolverOptions {
+        ordering: OrderingStrategy::Natural,
+        num_threads: 1,
+        ..Default::default()
+    };
+    let pool = DagThreadPool::new(1);
+    let sym_big = analyze(&mat_big, &opts).unwrap();
+    let mut fac_big = factor_multifrontal(&mat_big, &sym_big, &opts, &pool).unwrap();
+    assert!(
+        fac_big.compact.is_some(),
+        "expected compact fast path for n={n_big} tridiagonal"
+    );
+
+    let sym_small = analyze(&mat_small, &opts).unwrap();
+    // Even if a safe Rust caller mutates public `fac_big.n` to match `sym_small.n`,
+    // `compact.n` is `pub(crate)` and MUST catch the mismatch before any unchecked indexing!
+    fac_big.n = sym_small.n;
+    let mut rhs = vec![1.0; sym_small.n];
+    let mut ws = SolveWorkspace::for_factor(&fac_big);
+    solve_in_place_ws(&fac_big, &sym_small, &mut rhs, &mut ws);
 }
