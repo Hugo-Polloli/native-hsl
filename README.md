@@ -1,4 +1,4 @@
-# native-hsl 1.0.1
+# Native HSL
 
 `native-hsl` is a multi-threaded multifrontal direct solver for sparse symmetric indefinite (and positive definite) linear systems, written in Rust with no external crate dependencies. It computes an `LDL^T` factorization with 1x1/2x2 pivoting and exposes a Rust API, a C ABI and a CoinHSL `MA27`/`MA57` compatible library.
 

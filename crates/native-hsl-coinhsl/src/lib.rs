@@ -4082,17 +4082,17 @@ mod tests {
         // tested unscaled (ICNTL(15)=0) across Sigma in {1e10, 1e14, 1e16} and u in {0.01, 1e-8}.
         for &sigma in &[1e10_f64, 1e14_f64, 1e16_f64] {
             let mut k = [[0.0f64; 7]; 7];
-            for i in 0..5 {
-                for j in 0..5 {
-                    k[i][j] = 0.1;
+            for (i, row) in k.iter_mut().enumerate().take(5) {
+                for cell in row.iter_mut().take(5) {
+                    *cell = 0.1;
                 }
-                k[i][i] += if i < 4 { sigma } else { 1.0 };
+                row[i] += if i < 4 { sigma } else { 1.0 };
             }
             let j_mat = [[1.0, 0.5, 0.25, 0.1, 1.0], [0.2, 1.0, -0.5, 0.5, 1.0]];
-            for r in 0..2 {
-                for c in 0..5 {
-                    k[5 + r][c] = j_mat[r][c];
-                    k[c][5 + r] = j_mat[r][c];
+            for (r, j_row) in j_mat.iter().enumerate() {
+                for (c, &val) in j_row.iter().enumerate() {
+                    k[5 + r][c] = val;
+                    k[c][5 + r] = val;
                 }
                 k[5 + r][5 + r] = -1e-8;
             }
@@ -4100,11 +4100,11 @@ mod tests {
             let mut jcn = Vec::new();
             let mut vals = Vec::new();
             for c in 0..7 {
-                for r in c..7 {
-                    if k[r][c] != 0.0 {
+                for (r, row) in k.iter().enumerate().skip(c) {
+                    if row[c] != 0.0 {
                         irn.push((r + 1) as c_int);
                         jcn.push((c + 1) as c_int);
-                        vals.push(k[r][c]);
+                        vals.push(row[c]);
                     }
                 }
             }
