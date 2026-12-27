@@ -4,7 +4,7 @@
 
 License: **PolyForm Noncommercial License 1.0.0** (source-available, noncommercial; not OSI open-source; commercial use requires a separate license). `native-hsl` is an independent project and is not affiliated with, endorsed by, or derived from STFC or the Harwell Subroutine Library (HSL).
 
-Authorship: the solver, tests, scripts and documentation were written by AI coding agents under Hugo Polloli's direction. No code was written by hand, and there is no independent external reproduction yet.
+Authorship: the solver, tests, scripts and documentation were written by AI coding agents.
 
 ## Results against Intel MKL PARDISO
 
