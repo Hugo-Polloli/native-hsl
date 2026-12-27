@@ -22,10 +22,22 @@ Authorship: the solver, tests, scripts and documentation were written by AI codi
 | 24-matrix flagship, MKL KKT-scaled | 21 | 2.40x | 1.22x |
 | Synthetic repeated-refactorization loop, MKL default | 10 | 1.43x | 1.29x |
 
+### Intel Xeon Platinum 8581C (Unthrottled Intel oneMKL 2026.3 AVX-512)
+
+To address MKL's AVX2 dispatch on AMD CPUs, the 24-matrix flagship was also run on an Intel Xeon Platinum 8581C (`c4-standard-16`, 5th Gen Emerald Rapids, 8C/16T, 60 GB RAM, Ubuntu 24.04) where `MKL_VERBOSE=1` confirms Intel AVX-512 + AMX (`2048^3` DGEMM `110.2 GFLOP/s` 1T / `787.4 GFLOP/s` 8T). Raw CSVs and `MKL_VERBOSE` output are in `benches/intel_xeon_8581c/`.
+
+| Comparison (24-matrix flagship, 45s cap) | `native-hsl` PASS | MKL PASS | Common | Total time | Numeric factorization | Solve |
+|---|---:|---:|---:|---:|---:|---:|
+| `native-hsl 8T` vs MKL 8T default (`mtype=-2`) | 23/24 | 17/24 | 17 | **1.78x** | **1.00x** | 2.61x |
+| `native-hsl 8T` vs MKL 8T KKT-scaled (`iparm[10]=1,12=1`) | 23/24 | 20/24 | 20 | **2.33x** | **1.30x** | 2.62x |
+| `native-hsl 1T` vs MKL 1T default (`mtype=-2`) | 23/24 | 17/24 | 17 | **2.66x** | **1.55x** | 3.45x |
+
+On the 2.30 GHz Xeon, `native-hsl` had 0 accuracy or inertia failures (`sparsine` timed out at the 45s cap); MKL default had 4 backward-error failures, 2 inertia mismatches, and 1 timeout.
+
 Main caveats:
 
-1. Against MKL default, numeric factorization is slower overall (`0.93x` flagship, `0.76x` on the 156 corpus). The total-time advantage comes from symbolic analysis and triangular solve.
-2. All runs were on an AMD CPU (Ryzen 7 9800X3D). On this machine MKL's `dgemm` measures about 79 GFLOP/s on one core and about 460 GFLOP/s on 8 threads (machine lightly loaded), consistent with an AVX2 code path (the AVX2 FMA peak is about 83 GFLOP/s per core at 5.2 GHz), and `MKL_VERBOSE` reports the generic "Intel(R) Architecture processors" path, while `native-hsl` uses AVX-512. No Intel CPU has been tested; MKL may do better there. For scale, in a separate session on a machine that was not idle, forcing `native-hsl` to AVX2 moved it from `1.42x` to `1.37x` total and from `0.78x` to `0.67x` factor against MKL on 17 flagship matrices (`sparsine` excluded). Treat these figures as indicative only.
+1. On the AMD host against MKL default, numeric factorization is slower overall (`0.93x` flagship, `0.76x` on the 156 corpus), with total-time gains coming from symbolic analysis and triangular solve. On the Intel Xeon Platinum 8581C flagship run above, 8T factorization is at parity (`1.00x` default, `1.30x` KKT-scaled).
+2. The full 156-matrix corpus was run on AMD Ryzen 7 9800X3D, where MKL's `dgemm` measures about 79 GFLOP/s on 1T and 460-520 GFLOP/s on 8T (AVX2 code path) while `native-hsl` uses AVX-512. The 24-matrix Intel Xeon 8581C run above verifies unthrottled Intel AVX-512 MKL (`787.4 GFLOP/s` 8T DGEMM); the full 156-matrix corpus has not yet been re-run on Intel.
 3. The flagship `n >= 50,000` result depends on one matrix, `sparsine`: `1.15x` total / `1.11x` factor with it, `1.03x` / `0.97x` without it, and a median total ratio of `1.00x` over the 7 matrices. The 156 corpus is a broader sample at that size (`1.28x` / `1.16x` over 20 matrices).
 4. The synthetic loop changes only the matrix diagonal between iterations, by about 0.05% to 0.2%. Real interior-point barrier terms vary far more. The interior-point evidence is the live `MadNLP.jl` run: `1.30x` geomean against single-threaded `MA27`.
 5. On the 156-matrix corpus `native-hsl` solves **155/156** with 0 timeouts. `GHS_indef/laser` is singular and the measured solution has backward error `1.0`; `solve()` and the CLI now return `SingularMatrix` for it. The count is for the Rust API and CLI: 31 of the 156 matrices have zero pivots, and the C ABI and Python return `NATIVE_HSL_ERR_SINGULAR` for those at factor time unless `static_reg > 0`.
