@@ -527,8 +527,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--version",
-        default="1.0.0",
-        help="Release version string (default: 1.0.0).",
+        default="1.0.1",
+        help="Release version string (default: 1.0.1).",
     )
     parser.add_argument(
         "--output-dir",

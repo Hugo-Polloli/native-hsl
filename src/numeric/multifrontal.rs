@@ -19,14 +19,17 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::SolverOptions;
-use crate::kernel::dense_ldlt::factor_front_partial_in_place;
+use crate::kernel::dense_ldlt::{PivotHintRef, factor_front_partial_in_place_with_gamma};
 use crate::kernel::{SimdLevel, active_simd_level};
 use crate::matrix::{SolverError, SymCscMatrix};
+use crate::numeric::compact::{
+    CompactFactor, CompactWorkspace, PivotSequenceCache, factor_compact_reuse, is_compact_eligible,
+};
 use crate::parallel::dag_pool::DagThreadPool;
 use crate::symbolic::assembly::SymbolicAnalysis;
 
@@ -100,9 +103,16 @@ impl FrontFactorData {
 /// and same-pattern `factor()` calls to eliminate steady-state heap allocations and Windows
 /// `VirtualFree` TLB shootdowns.
 #[derive(Default)]
-pub(crate) struct FactorBufferRecycle {
+pub struct FactorBufferRecycle {
     fronts: Vec<FrontFactorData>,
+    compact: CompactFactor,
+    compact_ws: CompactWorkspace,
     scale: Vec<f64>,
+    cached_scale: Vec<f64>,
+    has_cached_scale: bool,
+    scale_row_inf: Vec<f64>,
+    pivot_cache: PivotSequenceCache,
+    prev_delayed: usize,
     perm_vals: Vec<f64>,
     perm_scale: Vec<f64>,
     contribs: Vec<Option<ChildHandoff>>,
@@ -112,19 +122,37 @@ pub(crate) struct FactorBufferRecycle {
 }
 
 impl FactorBufferRecycle {
-    /// Stash prior `NumericFactor` factor fronts and scale vector for zero-alloc reuse.
+    /// Create an empty reusable buffer bundle.
     #[inline]
-    pub(crate) fn stash_numeric(&mut self, prev: NumericFactor) {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stash prior `NumericFactor` factor fronts, compact arena, and scale vector for zero-alloc reuse.
+    #[inline]
+    pub fn stash_numeric(&mut self, prev: NumericFactor) {
         self.fronts = prev.fronts;
+        if let Some(c) = prev.compact {
+            self.compact = c;
+        }
         self.scale = prev.scale;
     }
 
     /// Release all cached buffers (called when symbolic analysis changes or on OOM).
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.fronts.clear();
         self.fronts.shrink_to_fit();
+        self.compact.release();
+        self.compact_ws.release();
         self.scale.clear();
         self.scale.shrink_to_fit();
+        self.cached_scale.clear();
+        self.cached_scale.shrink_to_fit();
+        self.has_cached_scale = false;
+        self.scale_row_inf.clear();
+        self.scale_row_inf.shrink_to_fit();
+        self.pivot_cache.clear();
+        self.prev_delayed = 0;
         self.perm_vals.clear();
         self.perm_vals.shrink_to_fit();
         self.perm_scale.clear();
@@ -140,14 +168,30 @@ impl FactorBufferRecycle {
     }
 }
 
+static NEXT_FACTOR_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn next_factor_id() -> u64 {
+    let id = NEXT_FACTOR_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        NEXT_FACTOR_ID.fetch_add(1, Ordering::Relaxed)
+    } else {
+        id
+    }
+}
+
 /// Complete multifrontal numeric $L D L^T$ factorization.
 #[derive(Clone, Debug)]
 pub struct NumericFactor {
+    pub(crate) factor_id: u64,
     pub n: usize,
     /// Diagonal Ruiz equilibration scaling (`len == n`, all `1.0` if scaling disabled).
     pub scale: Vec<f64>,
     /// Per-supernode factor data (`len == num_sn`), indexed by supernode id `s`.
+    /// Empty when [`Self::compact`] is `Some` (narrow-band fast path).
     pub fronts: Vec<FrontFactorData>,
+    /// Flat-arena compact factor used automatically for narrow-treewidth / 1D-chain matrices.
+    pub compact: Option<CompactFactor>,
     /// Aggregated factorization statistics and exact inertia.
     pub stats: FactorStats,
 }
@@ -750,6 +794,8 @@ enum ChildHandoff {
         row_idx: Vec<usize>,
         /// Column-major packed lower triangle (`len == size * (size + 1) / 2`).
         data: Vec<f64>,
+        /// Per-row accumulated diagonal cancellation magnitude (`len == size`).
+        gamma: Vec<f64>,
         size: usize,
         num_delayed: usize,
         update_order_preserved: bool,
@@ -758,6 +804,8 @@ enum ChildHandoff {
     /// directly to its unique parent, skipping `pack_cb` completely!
     DirectDense {
         buf: AlignedFrontBuffer,
+        /// Per-row accumulated diagonal cancellation magnitude (`len == size`).
+        gamma: Vec<f64>,
         ld: usize,
         nelim: usize,
         size: usize,
@@ -767,6 +815,7 @@ enum ChildHandoff {
 /// Per-thread reusable scratch arena eliminating hot-loop heap allocations (A12).
 struct FrontWorkspace {
     front: AlignedFrontBuffer,
+    front_gamma: Vec<f64>,
     child_delayed_offsets: Vec<usize>,
     map_buf: Vec<usize>,
     child_blocks: Vec<(usize, ChildHandoff)>,
@@ -786,6 +835,7 @@ impl FrontWorkspace {
     fn new(soft_retain_bytes: usize) -> Self {
         Self {
             front: AlignedFrontBuffer::new(),
+            front_gamma: Vec::new(),
             child_delayed_offsets: Vec::new(),
             map_buf: Vec::new(),
             child_blocks: Vec::new(),
@@ -1274,10 +1324,11 @@ pub fn factor_multifrontal_with_budget(
     )
 }
 
-/// Internal zero-alloc-capable entry point used by `NativeHslSolver::factor` and
-/// `NativeHslSolver::refactor_values` to recycle prior factor buffers across IPM iterations.
+/// Zero-alloc-capable entry point used by `NativeHslSolver::factor`,
+/// `NativeHslSolver::refactor_values`, and the CoinHSL MA27/MA57 FFI layer to recycle prior
+/// factor buffers across IPM iterations.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn factor_multifrontal_reuse(
+pub fn factor_multifrontal_reuse(
     mat: &SymCscMatrix,
     sym: &SymbolicAnalysis,
     opts: &SolverOptions,
@@ -1338,9 +1389,11 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
     let num_sn = sym.sn_parent.len();
     if n == 0 || num_sn == 0 {
         return Ok(NumericFactor {
+            factor_id: next_factor_id(),
             n,
             scale: vec![1.0; n],
             fronts: Vec::new(),
+            compact: None,
             stats: FactorStats {
                 n,
                 nnz_a: mat.values.len(),
@@ -1377,13 +1430,32 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
     }
 
     // Optional parallel Ruiz/MC64 diagonal equilibration: D_s A D_s preserves exact inertia.
-    // Uses `equilibrate_scale_only_par` (all threads + Pass-0 well-scaled bypass) and fuses
-    // `scale[i] * A_ij * scale[j]` directly into the reusable `perm_vals` scatter, eliminating
-    // the intermediate `nnz`-sized `scaled_vals` allocation and DRAM pass.
+    // On consecutive IPM refactorizations with the same symbolic handle, first verify/polish
+    // the cached scaling vector in O(nnz) (0 allocations, 0 MC64/auction matching overhead).
     let t_eq0 = if prof { Some(Instant::now()) } else { None };
+    let mut used_cached_scale = false;
     let scale = if opts.scaling {
-        mat.equilibrate_scale_only_par(10, 1e-2, pool)
+        if recycle.has_cached_scale
+            && recycle.cached_scale.len() == n
+            && mat.verify_or_polish_cached_scale(
+                &mut recycle.cached_scale,
+                &mut recycle.scale_row_inf,
+            )
+        {
+            used_cached_scale = true;
+            let mut s = std::mem::take(&mut recycle.scale);
+            s.clear();
+            s.extend_from_slice(&recycle.cached_scale);
+            s
+        } else {
+            let computed = mat.equilibrate_scale_only_par(10, 1e-2, pool);
+            recycle.cached_scale.clear();
+            recycle.cached_scale.extend_from_slice(&computed);
+            recycle.has_cached_scale = true;
+            computed
+        }
     } else {
+        recycle.has_cached_scale = false;
         let mut s = std::mem::take(&mut recycle.scale);
         s.clear();
         s.resize(n, 1.0);
@@ -1405,6 +1477,52 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
     let perm_vals: &[f64] = &recycle.perm_vals;
     let pm_ms = t_pm0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     let t_dag0 = if prof { Some(Instant::now()) } else { None };
+
+    // Automatic narrow-band / simplicial flat-arena fast path (zero per-supernode allocations).
+    if is_compact_eligible(sym) {
+        let mut compact = std::mem::take(&mut recycle.compact);
+        let mut stats = factor_compact_reuse(
+            sym,
+            perm_vals,
+            opts,
+            mat.values.len(),
+            &mut compact,
+            &mut recycle.compact_ws,
+            &mut recycle.pivot_cache,
+        )?;
+        if used_cached_scale
+            && (stats.num_zero_pivots > 0
+                || stats.num_delayed_pivots > recycle.prev_delayed.saturating_add(16))
+        {
+            recycle.has_cached_scale = false;
+        }
+        recycle.prev_delayed = stats.num_delayed_pivots;
+        let dag_ms = t_dag0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if prof {
+            eprintln!(
+                "[PROFILE-COMPACT] n={n} sn={num_sn} max_f={} nnzL={} del={} | fac={:.2}ms (eq={:.2} perm={:.2} compact={:.2})",
+                stats.max_front_size,
+                stats.nnz_l,
+                stats.num_delayed_pivots,
+                stats.factor_ms,
+                eq_ms,
+                pm_ms,
+                dag_ms,
+            );
+        }
+        return Ok(NumericFactor {
+            factor_id: next_factor_id(),
+            n,
+            scale,
+            fronts: Vec::new(),
+            compact: Some(compact),
+            stats,
+        });
+    }
+
+    recycle.pivot_cache.prepare_for_sym(sym);
+    let pivot_cache_ref: &PivotSequenceCache = &recycle.pivot_cache;
 
     // Total symbolic FLOPs across all roots in the assembly forest.
     let total_flops: f64 = sym
@@ -1479,6 +1597,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                 opts,
                 dispatch,
                 max_front_bytes,
+                pivot_cache_ref,
                 &mut ws,
                 &cb_pool,
                 &large_front_pool,
@@ -1508,6 +1627,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                     opts,
                     None,
                     max_front_bytes,
+                    pivot_cache_ref,
                     &mut ws,
                     &cb_pool,
                     &large_front_pool,
@@ -1577,6 +1697,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                         opts,
                         nested_dispatch,
                         max_front_bytes,
+                        pivot_cache_ref,
                         &mut ws,
                         &cb_pool,
                         &large_front_pool,
@@ -1609,6 +1730,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                         opts,
                         top_dispatch,
                         max_front_bytes,
+                        pivot_cache_ref,
                         &mut ws,
                         &cb_pool,
                         &large_front_pool,
@@ -1693,6 +1815,37 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         )));
     }
 
+    // Update cached pivot sequences for speculative replay on the next IPM iteration.
+    for (s, f) in fronts.iter().enumerate() {
+        let col_start = sym.sn_ptr[s];
+        let base_ncols = sym.sn_ptr[s + 1] - col_start;
+        if f.nelim == base_ncols && f.front_size == sym.sn_front_size(s) {
+            recycle.pivot_cache.record_from_usize(
+                s,
+                col_start,
+                base_ncols,
+                f.nelim,
+                if stats.num_zero_pivots > 0 {
+                    f.pivot_type.iter().filter(|&&p| p == 0).count()
+                } else {
+                    0
+                },
+                &f.front_rows,
+                &f.pivot_type,
+            );
+        } else {
+            recycle.pivot_cache.has_hint[s] = false;
+        }
+    }
+
+    if used_cached_scale
+        && (stats.num_zero_pivots > 0
+            || stats.num_delayed_pivots > recycle.prev_delayed.saturating_add(16))
+    {
+        recycle.has_cached_scale = false;
+    }
+    recycle.prev_delayed = stats.num_delayed_pivots;
+
     stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
     if prof {
         let col_ms = t_col0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
@@ -1710,9 +1863,11 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
     }
 
     Ok(NumericFactor {
+        factor_id: next_factor_id(),
         n,
         scale,
         fronts,
+        compact: None,
         stats,
     })
 }
@@ -1748,6 +1903,7 @@ fn factor_supernode(
     opts: &SolverOptions,
     dispatch: Option<ParDispatch<'_>>,
     max_front_bytes: usize,
+    pivot_cache: &PivotSequenceCache,
     ws: &mut FrontWorkspace,
     cb_pool: &CbBufferPool,
     large_front_pool: &LargeFrontPool,
@@ -1838,14 +1994,17 @@ fn factor_supernode(
     }
     debug_assert_eq!(front_rows.len(), front_size);
 
-    // 3. Prepare dense frontal matrix + assemble child contribution blocks.
-    //    Check B04 single-child `DirectDense` fast paths first!
+    // 3. Prepare dense frontal matrix + per-row cancellation accumulator `front_gamma` +
+    //    assemble child contribution blocks. Check B04 single-child `DirectDense` fast paths first!
+    ws.front_gamma.clear();
+    ws.front_gamma.resize(front_size, 0.0);
     let used_direct_dense = if ws.child_blocks.len() == 1
         && matches!(ws.child_blocks[0].1, ChildHandoff::DirectDense { .. })
     {
         let (c, handoff) = ws.child_blocks.pop().unwrap();
         let ChildHandoff::DirectDense {
             buf: child_buf,
+            gamma: child_gamma,
             ld: child_ld,
             nelim: child_nelim,
             size: cb_size,
@@ -1866,6 +2025,7 @@ fn factor_supernode(
             let old = std::mem::replace(&mut ws.front, child_buf);
             large_front_pool.release(old);
             ws.last_front_bytes = front_size * front_size * size_of::<f64>();
+            ws.front_gamma.copy_from_slice(&child_gamma);
         } else if exact_match {
             // ExactMatchSubmatrix: single-pass parallel adaptive-NT compaction directly into
             // `ws.front` (skips `pack_cb`, `zero_lower_triangle`, AND `extend_add` -> 3x less traffic!).
@@ -1879,6 +2039,7 @@ fn factor_supernode(
                 dispatch,
             );
             large_front_pool.release(child_buf);
+            ws.front_gamma.copy_from_slice(&child_gamma);
         } else {
             // UnpackedDirectExtAdd: skips `pack_cb` completely; zeroes parent lower triangle and
             // extend-adds straight from child's trailing dense submatrix.
@@ -1895,6 +2056,9 @@ fn factor_supernode(
                 dispatch,
             );
             large_front_pool.release(child_buf);
+            for (j, &p) in rel_map.iter().enumerate() {
+                ws.front_gamma[p] += child_gamma[j];
+            }
         }
         true
     } else {
@@ -1906,6 +2070,7 @@ fn factor_supernode(
     // 4. Assemble original matrix entries for `col in col_start..col_end` into lower triangle.
     {
         let front = ws.front.as_mut_slice();
+        let front_gamma = &mut ws.front_gamma[..front_size];
         for col in col_start..col_end {
             let local_col = col - col_start;
             let col_base = local_col * front_size;
@@ -1936,6 +2101,9 @@ fn factor_supernode(
 
                 if local_row >= local_col {
                     front[col_base + local_row] += val;
+                    if local_row == local_col {
+                        front_gamma[local_row] += val.abs();
+                    }
                 } else {
                     front[local_row * front_size + local_col] += val;
                 }
@@ -1951,7 +2119,9 @@ fn factor_supernode(
             for (c, handoff) in child_blocks.drain(..) {
                 let rel_map = &sym.sn_rel_map[sym.sn_rel_map_ptr[c]..sym.sn_rel_map_ptr[c + 1]];
                 match handoff {
-                    ChildHandoff::Packed { data, size, .. } => {
+                    ChildHandoff::Packed {
+                        data, gamma, size, ..
+                    } => {
                         debug_assert_eq!(rel_map.len(), size);
                         extend_add_fast_par(
                             ws.front.as_mut_slice(),
@@ -1961,10 +2131,14 @@ fn factor_supernode(
                             rel_map,
                             dispatch,
                         );
+                        for (j, &p) in rel_map.iter().enumerate() {
+                            ws.front_gamma[p] += gamma[j];
+                        }
                         ws.recycle_cb_buf(data, cb_pool);
                     }
                     ChildHandoff::DirectDense {
                         buf,
+                        gamma,
                         ld,
                         nelim,
                         size,
@@ -1979,6 +2153,9 @@ fn factor_supernode(
                             rel_map,
                             dispatch,
                         );
+                        for (j, &p) in rel_map.iter().enumerate() {
+                            ws.front_gamma[p] += gamma[j];
+                        }
                         large_front_pool.release(buf);
                     }
                 }
@@ -1989,6 +2166,7 @@ fn factor_supernode(
                 let ChildHandoff::Packed {
                     row_idx,
                     data,
+                    gamma,
                     size,
                     num_delayed,
                     update_order_preserved,
@@ -2036,6 +2214,9 @@ fn factor_supernode(
                     &ws.map_buf,
                     dispatch,
                 );
+                for (j, &p) in ws.map_buf.iter().enumerate() {
+                    ws.front_gamma[p] += gamma[j];
+                }
                 ws.recycle_cb_buf(data, cb_pool);
             }
         }
@@ -2047,9 +2228,15 @@ fn factor_supernode(
     let eff_u = effective_pivot_threshold(opts.pivot_threshold, front_size, max_front_bytes);
     let dense_pool = dispatch.and_then(|d| d.dense_pool_for(front_size));
     let is_nested = dispatch.is_some_and(ParDispatch::is_nested);
-    let res = factor_front_partial_in_place(
+    let hint: Option<PivotHintRef<'_>> = if num_child_delayed == 0 {
+        pivot_cache.hint_for(s, base_ncols)
+    } else {
+        None
+    };
+    let res = factor_front_partial_in_place_with_gamma(
         ws.front.as_mut_slice(),
         &mut front_rows,
+        &mut ws.front_gamma[..front_size],
         front_size,
         n_elim_target,
         is_root,
@@ -2059,6 +2246,7 @@ fn factor_supernode(
         opts.static_reg,
         dense_pool,
         is_nested,
+        hint,
     );
 
     let nelim = res.nelim;
@@ -2097,12 +2285,14 @@ fn factor_supernode(
         {
             // Zero-pack ownership transfer of the child's dense front buffer to its unique parent.
             let child_buf = std::mem::replace(&mut ws.front, AlignedFrontBuffer::new());
+            let cb_gamma = ws.front_gamma[nelim..front_size].to_vec();
             // SAFETY: Task `s` is the sole writer to `contribs[s]`, and returns before its parent runs.
             unsafe {
                 contribs.write(
                     s,
                     Some(ChildHandoff::DirectDense {
                         buf: child_buf,
+                        gamma: cb_gamma,
                         ld: front_size,
                         nelim,
                         size: cb_size,
@@ -2119,6 +2309,7 @@ fn factor_supernode(
                 &mut cb_data,
                 dispatch,
             );
+            let cb_gamma = ws.front_gamma[nelim..front_size].to_vec();
 
             // A12 fast-path `row_idx` elision: skip copying update rows when parent uses `sn_rel_map`.
             let row_idx = if num_delayed == 0 && update_order_preserved {
@@ -2136,6 +2327,7 @@ fn factor_supernode(
                     Some(ChildHandoff::Packed {
                         row_idx,
                         data: cb_data,
+                        gamma: cb_gamma,
                         size: cb_size,
                         num_delayed,
                         update_order_preserved,
@@ -4184,14 +4376,30 @@ mod tests {
 
         assert_eq!(num2.stats.inertia, fresh2.stats.inertia);
         assert_eq!(num2.fronts.len(), fresh2.fronts.len());
+        // With cached equilibration scaling enabled, `num2` reuses `mat1`'s valid scaling `D_1`
+        // instead of recomputing `D_2`, so `L` differs by the positive diagonal similarity while
+        // solving `mat2 * x = b` to machine precision with identical inertia and zero reallocs.
+        let n = mat2.n;
+        let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).sin()).collect();
+        let mut b = vec![0.0f64; n];
+        mat2.spmv(&x_true, &mut b);
+        let mut x_rec = b.clone();
+        let mut x_fresh = b.clone();
+        crate::numeric::solve::solve_in_place(&num2, &sym, &mut x_rec);
+        crate::numeric::solve::solve_in_place(&fresh2, &sym, &mut x_fresh);
+        let max_diff = x_rec
+            .iter()
+            .zip(x_fresh.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_diff < 1e-12,
+            "recycled vs fresh solve diff {max_diff:e}"
+        );
+
         let mut reused_l = 0usize;
         let mut reused_r = 0usize;
-        for (s, (f_rec, f_fresh)) in num2.fronts.iter().zip(fresh2.fronts.iter()).enumerate() {
-            assert_eq!(f_rec.front_rows, f_fresh.front_rows);
-            assert_eq!(f_rec.l_panel, f_fresh.l_panel);
-            assert_eq!(f_rec.d_diag, f_fresh.d_diag);
-            assert_eq!(f_rec.d_sub, f_fresh.d_sub);
-            assert_eq!(f_rec.pivot_type, f_fresh.pivot_type);
+        for (s, f_rec) in num2.fronts.iter().enumerate() {
             if f_rec.l_panel.len() <= l_ptrs_1[s].1 && l_ptrs_1[s].1 > 0 {
                 assert_eq!(f_rec.l_panel.as_ptr(), l_ptrs_1[s].0);
                 reused_l += 1;

@@ -163,6 +163,42 @@ thread_local! {
     /// Guaranteed valid while inside `DagJob::run_worker` (strictly nested inside
     /// `InFlightGuard` / `PublishGuard`).
     static ACTIVE_HOST: Cell<Option<ActiveHost>> = const { Cell::new(None) };
+
+    /// Active worker index in `0..num_threads` (`0` for the caller thread, `1..num_threads`
+    /// for background workers) while executing inside `DagThreadPool::parallel_for` (`ParallelForJob`).
+    static CURRENT_WORKER_ID: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Returns the active worker index (`0..pool.num_threads()`) for the calling thread while
+/// executing inside `DagThreadPool::parallel_for` (`ParallelForJob`), enabling lock-free
+/// thread-private scratch indexing without thread-local mutexes. Returns `0` outside
+/// `parallel_for` (including inside `execute_dag`).
+#[inline]
+pub fn current_worker_id() -> usize {
+    CURRENT_WORKER_ID.with(Cell::get)
+}
+
+struct WorkerIdGuard {
+    prev: usize,
+}
+
+impl WorkerIdGuard {
+    #[inline]
+    fn enter(worker_id: usize) -> Self {
+        let prev = CURRENT_WORKER_ID.with(|cell| {
+            let old = cell.get();
+            cell.set(worker_id);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for WorkerIdGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_WORKER_ID.with(|cell| cell.set(self.prev));
+    }
 }
 
 struct InWorkerGuard {
@@ -2363,7 +2399,8 @@ struct ParallelForJob<'a, F: Fn(usize) + Sync> {
 }
 
 impl<F: Fn(usize) + Sync> Job for ParallelForJob<'_, F> {
-    fn run_worker(&self, _worker_id: usize) {
+    fn run_worker(&self, worker_id: usize) {
+        let _wid_guard = WorkerIdGuard::enter(worker_id);
         loop {
             if self.aborted.load(Ordering::Acquire) {
                 return;

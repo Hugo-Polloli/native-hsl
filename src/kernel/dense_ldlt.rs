@@ -30,8 +30,31 @@ use super::{SimdLevel, active_simd_level};
 use crate::PivotStrategy;
 use crate::parallel::dag_pool::DagThreadPool;
 
-/// Small-front threshold for the zero-allocation stack-backed micro-factorizer.
-const SMALL_FAST_MAX: usize = 32;
+/// Small-front stack-backed micro-factorizer cutoff (`front_size <= SMALL_FAST_MAX`).
+/// Fronts up to 32x32 stay 100% L1/stack-resident with zero TLS/FrontState overhead.
+pub(crate) const SMALL_FAST_MAX: usize = 32;
+
+/// Zero-allocation summary returned by [`factor_front_small_into`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SmallFrontStats {
+    pub nelim: usize,
+    pub num_2x2: usize,
+    pub num_delayed: usize,
+    pub num_zero: usize,
+    pub num_static_reg: usize,
+    pub pos_eigs: usize,
+    pub neg_eigs: usize,
+    pub zero_eigs: usize,
+}
+
+/// Speculative pivot-sequence hint recorded from the previous IPM iteration for a supernode.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PivotHintRef<'a> {
+    /// Local column order (`len == 0` means identity `0..n_elim_target`, else permutation of `0..n_elim_target`).
+    pub col_order: &'a [u16],
+    /// Expected pivot types (`1`, `2`, `-2`) in elimination order (`len == n_elim_target`).
+    pub pivot_type: &'a [i8],
+}
 
 /// Minimum `m * (active_len + 4)` work to parallelize per-column fused GEMV+scale across bands.
 const PAR_COL_WORK_THRESHOLD: usize = 65_536;
@@ -549,7 +572,28 @@ fn nested_should_par(pool: &DagThreadPool, is_nested: bool, dim: usize, always_d
     }
 }
 
-/// Computes `min(front_max, median * 1e4)` over positive finite values in `norms` in-place.
+/// Scale-invariant active-set barrier-bomb guard over `[front_min, front_max]` and `med_scale`:
+/// - For normal fronts (`front_max <= front_min * 1e8`), returns `med_scale` (exact 1.0.0
+///   `front_max.min(median * 1e4)` behavior, preserving `cvxqp3`/`ncvxqp3` pivot accuracy).
+/// - For extreme mixed-scale fronts spanning `> 1e8` dynamic range (e.g., unscaled IPOPT KKT
+///   fronts mixing `Sigma = 1e10..1e16` barrier diagonals with `O(1)` constraint rows), caps
+///   the scale at `front_min * 1e4` so extreme barrier entries cannot inflate `eff_tol` and
+///   annihilate healthy `O(1)` or `-1e-8` regularized pivots while remaining 100% scale-invariant.
+#[inline]
+fn apply_barrier_scale_guard(front_min: f64, front_max: f64, med_scale: f64) -> f64 {
+    if front_max <= 0.0 || !front_min.is_finite() {
+        return 0.0;
+    }
+    let bomb_thresh = front_min * 1e8;
+    if bomb_thresh.is_finite() && front_max > bomb_thresh {
+        let cap = front_min * 1e4;
+        if cap.is_finite() && cap > 0.0 {
+            return med_scale.min(cap);
+        }
+    }
+    med_scale
+}
+
 #[inline]
 fn finish_scale_from_norms(norms: &mut [f64]) -> f64 {
     let mut len = 0usize;
@@ -571,41 +615,28 @@ fn finish_scale_from_norms(norms: &mut [f64]) -> f64 {
     if len == 0 {
         return 0.0;
     }
-    if len <= 2 || front_max <= front_min * 1e4 {
-        return front_max;
-    }
-    let active = &mut norms[..len];
-    let idx = len / 2;
-    let (_, median_ref, _) = active.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
-    let median = *median_ref;
-    let cap = median * 1e4;
-    if cap.is_finite() && cap > 0.0 {
-        front_max.min(cap)
-    } else {
+    let med_scale = if len <= 2 || front_max <= front_min * 1e4 {
         front_max
-    }
+    } else {
+        let active = &mut norms[..len];
+        let idx = len / 2;
+        let (_, median_ref, _) = active.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+        let cap = *median_ref * 1e4;
+        if cap.is_finite() && cap > 0.0 {
+            front_max.min(cap)
+        } else {
+            front_max
+        }
+    };
+    apply_barrier_scale_guard(front_min, front_max, med_scale)
 }
 
 /// Fast zero-dispatch front scale for small fronts (`ld <= SMALL_FAST_MAX`), bit-exact with
-/// [`compute_front_scale`] while avoiding 2 KB stack zeroing, SIMD dispatch, and sorting when
-/// `front_max <= front_min * 1e4`.
+/// [`compute_front_scale`].
 #[inline]
 fn compute_front_scale_small(front: &[f64], ld: usize, n_elim_target: usize) -> f64 {
     if n_elim_target == 0 || ld == 0 {
         return 0.0;
-    }
-    if n_elim_target <= 2 {
-        let mut front_max = 0.0f64;
-        for c in 0..n_elim_target {
-            let base = c * ld;
-            for &x in &front[base + c..base + ld] {
-                let v = x.abs();
-                if v > front_max && v.is_finite() {
-                    front_max = v;
-                }
-            }
-        }
-        return front_max;
     }
     let mut stack_norms = [0.0f64; SMALL_FAST_MAX];
     let mut len = 0usize;
@@ -634,25 +665,25 @@ fn compute_front_scale_small(front: &[f64], ld: usize, n_elim_target: usize) -> 
     if len == 0 {
         return 0.0;
     }
-    if len <= 2 || front_max <= front_min * 1e4 {
-        return front_max;
-    }
-    let active = &mut stack_norms[..len];
-    let idx = len / 2;
-    let (_, median_ref, _) = active.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
-    let cap = *median_ref * 1e4;
-    if cap.is_finite() && cap > 0.0 {
-        front_max.min(cap)
-    } else {
+    let med_scale = if len <= 2 || front_max <= front_min * 1e4 {
         front_max
-    }
+    } else {
+        let active = &mut stack_norms[..len];
+        let idx = len / 2;
+        let (_, median_ref, _) = active.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+        let cap = *median_ref * 1e4;
+        if cap.is_finite() && cap > 0.0 {
+            front_max.min(cap)
+        } else {
+            front_max
+        }
+    };
+    apply_barrier_scale_guard(front_min, front_max, med_scale)
 }
 
-/// Computes the maximum finite entry magnitude over the lower triangle of the fully-summed
-/// column infinity-norms across elimination columns `0..n_elim_target` (`row in c..ld`), capped
-/// relative to the median nonzero column norm. Zero heap allocations on all supernode sizes:
-/// direct return for `n_elim_target == 1`, stack `[f64; 256]` for `<= 256`, and thread-local
-/// `SCALE_SCRATCH` for larger fronts.
+/// Computes the reference front scale across the positive finite column infinity norms of
+/// elimination columns `0..n_elim_target` (`row in c..ld`): `front_max.min(median * 1e4)` on
+/// normal fronts, additionally guarded by `front_min * 1e4` when `front_max > front_min * 1e8`.
 fn compute_front_scale(
     front: &[f64],
     ld: usize,
@@ -697,18 +728,20 @@ fn compute_front_scale(
         if len == 0 {
             return 0.0;
         }
-        if len <= 2 || front_max <= front_min * 1e4 {
-            return front_max;
-        }
-        let active = &mut stack_norms[..len];
-        let idx = len / 2;
-        let (_, median_ref, _) = active.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
-        let cap = *median_ref * 1e4;
-        return if cap.is_finite() && cap > 0.0 {
-            front_max.min(cap)
-        } else {
+        let med_scale = if len <= 2 || front_max <= front_min * 1e4 {
             front_max
+        } else {
+            let active = &mut stack_norms[..len];
+            let idx = len / 2;
+            let (_, median_ref, _) = active.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+            let cap = *median_ref * 1e4;
+            if cap.is_finite() && cap > 0.0 {
+                front_max.min(cap)
+            } else {
+                front_max
+            }
         };
+        return apply_barrier_scale_guard(front_min, front_max, med_scale);
     }
 
     let compute_into = |norms: &mut [f64]| -> f64 {
@@ -732,37 +765,10 @@ fn compute_front_scale(
             });
             finish_scale_from_norms(norms)
         } else {
-            let mut len = 0usize;
-            let mut front_max = 0.0f64;
-            let mut front_min = f64::INFINITY;
             for c in 0..n_elim_target {
-                let cm = max_abs_finite_slice(level, &front[c * ld + c..c * ld + ld]);
-                if cm > 0.0 && cm.is_finite() {
-                    norms[len] = cm;
-                    len += 1;
-                    if cm > front_max {
-                        front_max = cm;
-                    }
-                    if cm < front_min {
-                        front_min = cm;
-                    }
-                }
+                norms[c] = max_abs_finite_slice(level, &front[c * ld + c..c * ld + ld]);
             }
-            if len == 0 {
-                return 0.0;
-            }
-            if len <= 2 || front_max <= front_min * 1e4 {
-                return front_max;
-            }
-            let active = &mut norms[..len];
-            let idx = len / 2;
-            let (_, median_ref, _) = active.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
-            let cap = *median_ref * 1e4;
-            if cap.is_finite() && cap > 0.0 {
-                front_max.min(cap)
-            } else {
-                front_max
-            }
+            finish_scale_from_norms(norms)
         }
     };
 
@@ -2406,10 +2412,107 @@ fn argmax_in_range_excl(
     best_idx.map(|idx| (idx, best_val))
 }
 
-/// Checks whether a fully-summed column is decoupled all-zero across ALL remaining rows `k..ld`.
+/// Per-pivot cancellation floor multiplier (`c * eps * gamma_k`) active when `small_pivot_tol > 0`.
+/// Rejects floating-point roundoff pivots created by catastrophic cancellation (`|d_k| <= c * eps * gamma_k`)
+/// without letting unrelated huge barrier columns inflate thresholds on healthy small pivots.
+const CANCEL_EPS_MULT: f64 = 16.0;
+
+#[inline(always)]
+pub(crate) fn cancel_scale_from_tol(small_pivot_tol: f64) -> f64 {
+    if small_pivot_tol > 0.0 {
+        CANCEL_EPS_MULT * f64::EPSILON
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pivot_tol_diag(eff_tol: f64, cancel_scale: f64, gamma_k: f64) -> f64 {
+    let c = cancel_scale * gamma_k;
+    if c > eff_tol && c.is_finite() {
+        c
+    } else {
+        eff_tol
+    }
+}
+
+#[inline(always)]
+fn pivot_tol_pair(eff_tol: f64, cancel_scale: f64, gamma_p: f64, gamma_q: f64) -> f64 {
+    let c = cancel_scale * (gamma_p * gamma_q).sqrt();
+    if c > eff_tol && c.is_finite() {
+        c
+    } else {
+        eff_tol
+    }
+}
+
 #[inline]
-fn is_decoupled_zero_col(a_cc: f64, max_col: f64, eff_tol: f64) -> bool {
-    a_cc.is_finite() && max_col.is_finite() && a_cc.abs() <= eff_tol && max_col <= eff_tol
+fn update_gamma_1x1(gamma: &mut [f64], k: usize, l_tail: &[f64], w_tail: &[f64]) {
+    let g_tail = &mut gamma[k + 1..];
+    debug_assert_eq!(g_tail.len(), l_tail.len());
+    debug_assert_eq!(g_tail.len(), w_tail.len());
+    for i in 0..g_tail.len() {
+        g_tail[i] += (l_tail[i] * w_tail[i]).abs();
+    }
+}
+
+#[inline]
+fn update_gamma_2x2(
+    gamma: &mut [f64],
+    k: usize,
+    l0_tail: &[f64],
+    l1_tail: &[f64],
+    w0_tail: &[f64],
+    w1_tail: &[f64],
+) {
+    let g_tail = &mut gamma[k + 2..];
+    debug_assert_eq!(g_tail.len(), l0_tail.len());
+    debug_assert_eq!(g_tail.len(), l1_tail.len());
+    debug_assert_eq!(g_tail.len(), w0_tail.len());
+    debug_assert_eq!(g_tail.len(), w1_tail.len());
+    for i in 0..g_tail.len() {
+        g_tail[i] += (l0_tail[i] * w0_tail[i]).abs() + (l1_tail[i] * w1_tail[i]).abs();
+    }
+}
+
+/// Checks whether a fully-summed column is decoupled all-zero across ALL remaining rows `k..ld`,
+/// respecting both the global `eff_tol` and per-pivot/Cauchy-Schwarz cancellation floors.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn is_decoupled_zero_col_gamma(
+    col: &[f64],
+    k: usize,
+    ld: usize,
+    cand: usize,
+    a_cc: f64,
+    max_col: f64,
+    eff_tol: f64,
+    cancel_scale: f64,
+    gamma: &[f64],
+) -> bool {
+    if !a_cc.is_finite() || !max_col.is_finite() {
+        return false;
+    }
+    let tol_c = pivot_tol_diag(eff_tol, cancel_scale, gamma[cand]);
+    if a_cc.abs() > tol_c {
+        return false;
+    }
+    if max_col <= eff_tol {
+        return true;
+    }
+    if cancel_scale == 0.0 {
+        return false;
+    }
+    let gc = gamma[cand];
+    for r in k..ld {
+        if r == cand {
+            continue;
+        }
+        if col[r].abs() > pivot_tol_pair(eff_tol, cancel_scale, gamma[r], gc) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks whether a 1x1 pivot `a_kk` passes the threshold test against `max_col`.
@@ -2478,6 +2581,7 @@ fn passes_1x1_for_strategy(
 
 /// Scalar Duff-Reid margin estimator used for O(1) doomed-partner pruning in KKT cached mode.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn dr_margin_scalar(
     d11: f64,
     d21: f64,
@@ -2485,6 +2589,8 @@ fn dr_margin_scalar(
     gamma_p: f64,
     gamma_q: f64,
     eff_tol: f64,
+    tol_p: f64,
+    tol_q: f64,
 ) -> Option<f64> {
     if !d11.is_finite()
         || !d21.is_finite()
@@ -2508,6 +2614,10 @@ fn dr_margin_scalar(
         return None;
     }
     if scale * abs_s_det.sqrt() <= eff_tol {
+        return None;
+    }
+    let det_floor = (tol_p * s22.abs()).max(tol_q * s11.abs());
+    if scale * abs_s_det <= det_floor {
         return None;
     }
     let cancel_ref = (s11 * s22).abs().min(s21 * s21);
@@ -2552,6 +2662,8 @@ fn evaluate_2x2_pivot(
     q: usize,
     u: f64,
     eff_tol: f64,
+    tol_p: f64,
+    tol_q: f64,
     check_threshold: bool,
     verify_aposteriori: bool,
 ) -> Option<Scaled2x2> {
@@ -2581,6 +2693,13 @@ fn evaluate_2x2_pivot(
 
     // Overflow-free equivalent of `|det| > eff_tol^2`: `scale * sqrt(|s_det|) > eff_tol`.
     if scale * abs_s_det.sqrt() <= eff_tol {
+        return None;
+    }
+
+    // Per-pivot cancellation floor for 2x2 blocks: rejects numerically rank-1 blocks whose
+    // smaller eigenvalue lies inside the diagonal cancellation noise floor.
+    let det_floor = (tol_p * s22.abs()).max(tol_q * s11.abs());
+    if scale * abs_s_det <= det_floor {
         return None;
     }
 
@@ -3125,28 +3244,137 @@ fn gather_small_col(front: &[f64], ld: usize, k: usize, c: usize, out: &mut [f64
     out[c..ld].copy_from_slice(&front[c * ld + c..c * ld + ld]);
 }
 
-/// Zero-scratch-allocation, stack-backed right-looking LDL^T micro-factorizer for small fronts
-/// (`front_size <= SMALL_FAST_MAX`). Keeps all pivot metadata and work vectors on the stack,
-/// eliminates TLS `ScratchGuard` and `FrontState` overhead, and uses tight 4-column/2-column
-/// AVX-512F rank-1/rank-2 updates directly in L1D cache.
-#[allow(clippy::too_many_arguments)]
-fn factor_front_small_stack(
+/// Applies a local permutation `col_order` (`col_order[new_pos] = old_pos`) in-place to the
+/// first `k = col_order.len()` rows/columns of lower-triangular `front` and `front_rows` in
+/// `O(k)` symmetric swaps. Silently skips if `col_order` is not a valid permutation of `0..k`.
+#[inline]
+fn apply_local_col_order(
     front: &mut [f64],
     front_rows: &mut [usize],
+    gamma: &mut [f64],
+    ld: usize,
+    col_order: &[u16],
+) {
+    let k = col_order.len();
+    if k <= 1 || k > ld {
+        return;
+    }
+    if k <= SMALL_FAST_MAX {
+        let mut orig_at = [0u16; SMALL_FAST_MAX];
+        let mut pos_of = [0u16; SMALL_FAST_MAX];
+        let mut seen = [false; SMALL_FAST_MAX];
+        for i in 0..k {
+            let v = col_order[i] as usize;
+            if v >= k || seen[v] {
+                return;
+            }
+            seen[v] = true;
+            orig_at[i] = i as u16;
+            pos_of[i] = i as u16;
+        }
+        for i in 0..k {
+            let want = col_order[i] as usize;
+            let cur_pos = pos_of[want] as usize;
+            if cur_pos != i {
+                swap_sym_lower(front, ld, i, cur_pos);
+                front_rows.swap(i, cur_pos);
+                gamma.swap(i, cur_pos);
+                let displaced = orig_at[i] as usize;
+                orig_at.swap(i, cur_pos);
+                pos_of[want] = i as u16;
+                pos_of[displaced] = cur_pos as u16;
+            }
+        }
+    } else {
+        let mut orig_at: Vec<u16> = (0..k as u16).collect();
+        let mut pos_of: Vec<u16> = (0..k as u16).collect();
+        let mut seen = vec![false; k];
+        for &c in col_order {
+            let v = c as usize;
+            if v >= k || seen[v] {
+                return;
+            }
+            seen[v] = true;
+        }
+        for i in 0..k {
+            let want = col_order[i] as usize;
+            let cur_pos = pos_of[want] as usize;
+            if cur_pos != i {
+                swap_sym_lower(front, ld, i, cur_pos);
+                front_rows.swap(i, cur_pos);
+                gamma.swap(i, cur_pos);
+                let displaced = orig_at[i] as usize;
+                orig_at.swap(i, cur_pos);
+                pos_of[want] = i as u16;
+                pos_of[displaced] = cur_pos as u16;
+            }
+        }
+    }
+}
+
+/// Zero-heap-allocation, stack-backed right-looking LDL^T micro-factorizer for small fronts
+/// (`ld <= SMALL_FAST_MAX`), writing `d_diag`, `d_sub`, and `pivot_type` directly into
+/// caller-owned slices. Supports optional speculative `1x1`/`2x2` pivot-sequence replay across
+/// consecutive IPM iterations with exact threshold verification and clean in-place fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn factor_front_small_into(
+    front: &mut [f64],
+    front_rows: &mut [usize],
+    gamma: &mut [f64],
     ld: usize,
     n_elim_target: usize,
     is_root: bool,
     strategy: PivotStrategy,
     u: f64,
-    eff_tol: f64,
+    small_pivot_tol: f64,
     static_reg: f64,
-    simd: SimdLevel,
-) -> FrontFactorResult {
+    pivot_hint: Option<PivotHintRef<'_>>,
+    out_d_diag: &mut [f64],
+    out_d_sub: &mut [f64],
+    out_pivot_type: &mut [i8],
+) -> SmallFrontStats {
     debug_assert!(ld <= SMALL_FAST_MAX && n_elim_target <= ld);
+    debug_assert!(gamma.len() >= ld);
+    debug_assert!(out_d_diag.len() >= n_elim_target);
+    debug_assert!(out_d_sub.len() >= n_elim_target);
+    debug_assert!(out_pivot_type.len() >= n_elim_target);
+    if ld == 0 || n_elim_target == 0 {
+        return SmallFrontStats::default();
+    }
 
-    let mut d_diag = [0.0f64; SMALL_FAST_MAX];
-    let mut d_sub = [0.0f64; SMALL_FAST_MAX];
-    let mut pivot_type = [0i8; SMALL_FAST_MAX];
+    let u = if u.is_finite() {
+        u.clamp(1e-12, 0.5)
+    } else {
+        0.01
+    };
+    let small_pivot_tol = if small_pivot_tol.is_finite() {
+        small_pivot_tol.max(0.0)
+    } else {
+        1e-12
+    };
+    let static_reg = if static_reg.is_finite() {
+        static_reg.max(0.0)
+    } else {
+        0.0
+    };
+    let simd = active_simd_level();
+    let cancel_scale = cancel_scale_from_tol(small_pivot_tol);
+    let eff_tol = if small_pivot_tol > 0.0 {
+        let front_scale = compute_front_scale_small(front, ld, n_elim_target);
+        if front_scale > 0.0 {
+            let scaled = small_pivot_tol * front_scale;
+            if scaled.is_finite() {
+                scaled
+            } else {
+                small_pivot_tol
+            }
+        } else {
+            small_pivot_tol
+        }
+    } else {
+        0.0
+    };
+
     let mut w0 = [0.0f64; SMALL_FAST_MAX];
     let mut w1 = [0.0f64; SMALL_FAST_MAX];
     let mut col_s = [0.0f64; SMALL_FAST_MAX];
@@ -3159,16 +3387,16 @@ fn factor_front_small_stack(
     let mut neg_eigs = 0usize;
     let mut zero_eigs = 0usize;
 
-    // Helper closures implemented as inline nested macros/logic via a small stack state struct
-    // to keep code crisp with zero heap allocation.
     struct SmallCtx<'a> {
         front: &'a mut [f64],
         front_rows: &'a mut [usize],
+        gamma: &'a mut [f64],
         ld: usize,
         simd: SimdLevel,
-        d_diag: &'a mut [f64; SMALL_FAST_MAX],
-        d_sub: &'a mut [f64; SMALL_FAST_MAX],
-        pivot_type: &'a mut [i8; SMALL_FAST_MAX],
+        cancel_scale: f64,
+        d_diag: &'a mut [f64],
+        d_sub: &'a mut [f64],
+        pivot_type: &'a mut [i8],
         w0: &'a mut [f64; SMALL_FAST_MAX],
         w1: &'a mut [f64; SMALL_FAST_MAX],
         col_s: &'a mut [f64; SMALL_FAST_MAX],
@@ -3187,6 +3415,7 @@ fn factor_front_small_stack(
             if i != j {
                 swap_sym_lower(self.front, self.ld, i, j);
                 self.front_rows.swap(i, j);
+                self.gamma.swap(i, j);
             }
         }
 
@@ -3237,6 +3466,12 @@ fn factor_front_small_stack(
                         self.front[f0 + k + 1 + r] = src[r] / d;
                     }
                 }
+                update_gamma_1x1(
+                    &mut self.gamma[..ld],
+                    k,
+                    &self.front[f0 + k + 1..f0 + ld],
+                    src,
+                );
                 let (left, right) = self.front.split_at_mut((k + 1) * ld);
                 small_rank1_lower(
                     m,
@@ -3304,6 +3539,7 @@ fn factor_front_small_stack(
                     l0[i] = blk.d_s22 * sw1 - blk.d_s21 * sw2;
                     l1[i] = -blk.d_s21 * sw1 + blk.d_s11 * sw2;
                 }
+                update_gamma_2x2(&mut self.gamma[..ld], k, l0, l1, s0, s1);
                 let (left, right) = self.front.split_at_mut((k + 2) * ld);
                 small_rank2_lower(
                     m,
@@ -3345,6 +3581,7 @@ fn factor_front_small_stack(
             static_reg: f64,
         ) {
             let ld = self.ld;
+            let cs = self.cancel_scale;
             let max_l = if strategy == PivotStrategy::Aptp {
                 (1.0 / u) * (1.0 + 1e-12)
             } else {
@@ -3359,10 +3596,11 @@ fn factor_front_small_stack(
                     let k = *self.k;
                     let f0 = k * ld;
                     let d = self.front[f0 + k];
+                    let tol_k = pivot_tol_diag(eff_tol, cs, self.gamma[k]);
                     let m = ld - (k + 1);
 
                     // Fast optimistic 1x1 path (fused copy + scale + |L| <= max_l check).
-                    if d.is_finite() && d.abs() > eff_tol {
+                    if d.is_finite() && d.abs() > tol_k {
                         let inv_d = 1.0 / d;
                         if inv_d.is_finite() {
                             if m == 0 {
@@ -3381,6 +3619,12 @@ fn factor_front_small_stack(
                             if ok {
                                 self.front[f0 + k] = 1.0;
                                 self.record_1x1(d);
+                                update_gamma_1x1(
+                                    &mut self.gamma[..ld],
+                                    k,
+                                    &self.front[f0 + k + 1..f0 + ld],
+                                    &self.w0[k + 1..ld],
+                                );
                                 let (left, right) = self.front.split_at_mut((k + 1) * ld);
                                 small_rank1_lower(
                                     m,
@@ -3411,7 +3655,9 @@ fn factor_front_small_stack(
                     };
 
                     // Immediate decoupled zero-column commit.
-                    if is_decoupled_zero_col(a_kk, max_col, eff_tol) {
+                    if is_decoupled_zero_col_gamma(
+                        self.w0, k, ld, k, a_kk, max_col, eff_tol, cs, self.gamma,
+                    ) {
                         if static_reg > 0.0 {
                             let a_val = if a_kk.is_finite() { a_kk } else { 0.0 };
                             self.w0[k] = if a_val < 0.0 {
@@ -3428,9 +3674,8 @@ fn factor_front_small_stack(
                     }
 
                     // Exact 1x1 fallback (covers tiny d where 1/d overflowed or 1-ULP boundary).
-                    if passes_1x1_for_strategy(
-                        self.w0, k, ld, k, a_kk, max_col, strategy, u, eff_tol,
-                    ) {
+                    if passes_1x1_for_strategy(self.w0, k, ld, k, a_kk, max_col, strategy, u, tol_k)
+                    {
                         self.commit_1x1_from_w(k, false);
                         continue;
                     }
@@ -3441,18 +3686,20 @@ fn factor_front_small_stack(
                             PivotStrategy::BunchKaufman => {
                                 if let Some((r, off_kr)) =
                                     argmax_in_range_excl(self.w0, k, active_end, k)
-                                    && off_kr > eff_tol
+                                    && off_kr
+                                        > pivot_tol_pair(eff_tol, cs, self.gamma[k], self.gamma[r])
                                 {
                                     gather_small_col(self.front, ld, k, r, self.w1);
                                     let a_rr = self.w1[r];
                                     let max_r =
                                         max_abs_excluding_level(self.simd, self.w1, k, ld, r);
-                                    if passes_1x1_threshold(a_rr, max_r, u, eff_tol) {
+                                    let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
+                                    if passes_1x1_threshold(a_rr, max_r, u, tol_r) {
                                         self.commit_1x1_from_w(r, true);
                                         true
                                     } else if let Some(blk) = evaluate_2x2_pivot(
-                                        self.simd, self.w0, self.w1, k, ld, k, r, u, eff_tol, true,
-                                        false,
+                                        self.simd, self.w0, self.w1, k, ld, k, r, u, eff_tol,
+                                        tol_k, tol_r, true, false,
                                     ) {
                                         self.commit_2x2_from_w(k, r, blk);
                                         true
@@ -3473,21 +3720,25 @@ fn factor_front_small_stack(
                                     else {
                                         break;
                                     };
-                                    if off_ir <= eff_tol {
+                                    if off_ir
+                                        <= pivot_tol_pair(eff_tol, cs, self.gamma[i], self.gamma[r])
+                                    {
                                         break;
                                     }
                                     gather_small_col(self.front, ld, k, r, self.w1);
                                     let a_rr = self.w1[r];
                                     let max_r =
                                         max_abs_excluding_level(self.simd, self.w1, k, ld, r);
-                                    if passes_1x1_threshold(a_rr, max_r, u, eff_tol) {
+                                    let tol_i = pivot_tol_diag(eff_tol, cs, self.gamma[i]);
+                                    let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
+                                    if passes_1x1_threshold(a_rr, max_r, u, tol_r) {
                                         self.commit_1x1_from_w(r, true);
                                         ok = true;
                                         break;
                                     }
                                     if let Some(blk) = evaluate_2x2_pivot(
-                                        self.simd, self.w0, self.w1, k, ld, i, r, u, eff_tol, true,
-                                        false,
+                                        self.simd, self.w0, self.w1, k, ld, i, r, u, eff_tol,
+                                        tol_i, tol_r, true, false,
                                     ) {
                                         self.commit_2x2_from_w(i, r, blk);
                                         ok = true;
@@ -3505,12 +3756,14 @@ fn factor_front_small_stack(
                             PivotStrategy::Aptp => {
                                 if let Some((r, off_kr)) =
                                     argmax_in_range_excl(self.w0, k, active_end, k)
-                                    && off_kr > eff_tol
+                                    && off_kr
+                                        > pivot_tol_pair(eff_tol, cs, self.gamma[k], self.gamma[r])
                                 {
                                     gather_small_col(self.front, ld, k, r, self.w1);
+                                    let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
                                     if let Some(blk) = evaluate_2x2_pivot(
-                                        self.simd, self.w0, self.w1, k, ld, k, r, u, eff_tol, true,
-                                        true,
+                                        self.simd, self.w0, self.w1, k, ld, k, r, u, eff_tol,
+                                        tol_k, tol_r, true, true,
                                     ) {
                                         self.commit_2x2_from_w(k, r, blk);
                                         true
@@ -3527,7 +3780,7 @@ fn factor_front_small_stack(
                                             max_r,
                                             PivotStrategy::Aptp,
                                             u,
-                                            eff_tol,
+                                            tol_r,
                                         ) {
                                             self.commit_1x1_from_w(r, true);
                                             true
@@ -3535,13 +3788,20 @@ fn factor_front_small_stack(
                                             argmax_in_range_excl(self.w1, k, active_end, r)
                                             && s != k
                                             && off_rs > off_kr
-                                            && off_rs > eff_tol
+                                            && off_rs
+                                                > pivot_tol_pair(
+                                                    eff_tol,
+                                                    cs,
+                                                    self.gamma[r],
+                                                    self.gamma[s],
+                                                )
                                         {
                                             gather_small_col(self.front, ld, k, s, self.col_s);
                                             let a_ss = self.col_s[s];
                                             let max_s = max_abs_excluding_level(
                                                 self.simd, self.col_s, k, ld, s,
                                             );
+                                            let tol_s = pivot_tol_diag(eff_tol, cs, self.gamma[s]);
                                             if passes_1x1_for_strategy(
                                                 self.col_s,
                                                 k,
@@ -3551,14 +3811,14 @@ fn factor_front_small_stack(
                                                 max_s,
                                                 PivotStrategy::Aptp,
                                                 u,
-                                                eff_tol,
+                                                tol_s,
                                             ) {
                                                 std::mem::swap(self.w1, self.col_s);
                                                 self.commit_1x1_from_w(s, true);
                                                 true
                                             } else if let Some(blk) = evaluate_2x2_pivot(
                                                 self.simd, self.w1, self.col_s, k, ld, r, s, u,
-                                                eff_tol, true, true,
+                                                eff_tol, tol_r, tol_s, true, true,
                                             ) {
                                                 std::mem::swap(self.w0, self.w1);
                                                 std::mem::swap(self.w1, self.col_s);
@@ -3592,16 +3852,130 @@ fn factor_front_small_stack(
                 }
             }
         }
+        fn replay_hint(
+            &mut self,
+            n_elim_target: usize,
+            hint: PivotHintRef<'_>,
+            strategy: PivotStrategy,
+            u: f64,
+            eff_tol: f64,
+        ) {
+            if hint.pivot_type.len() != n_elim_target {
+                return;
+            }
+            if !hint.col_order.is_empty() {
+                if hint.col_order.len() != n_elim_target {
+                    return;
+                }
+                apply_local_col_order(
+                    self.front,
+                    self.front_rows,
+                    self.gamma,
+                    self.ld,
+                    hint.col_order,
+                );
+            }
+            let ld = self.ld;
+            let cs = self.cancel_scale;
+            let verify_ap = strategy == PivotStrategy::Aptp;
+            let max_l = if verify_ap {
+                (1.0 / u) * (1.0 + 1e-12)
+            } else {
+                1.0 / u
+            };
+
+            while *self.k < n_elim_target {
+                let k = *self.k;
+                match hint.pivot_type[k] {
+                    1 => {
+                        let f0 = k * ld;
+                        let d = self.front[f0 + k];
+                        let tol_k = pivot_tol_diag(eff_tol, cs, self.gamma[k]);
+                        let m = ld - (k + 1);
+                        if d.is_finite() && d.abs() > tol_k {
+                            let inv_d = 1.0 / d;
+                            if inv_d.is_finite() {
+                                if m == 0 {
+                                    self.front[f0 + k] = 1.0;
+                                    self.record_1x1(d);
+                                    *self.k += 1;
+                                    continue;
+                                }
+                                let ok = fused_scale_copy_check(
+                                    &mut self.front[f0 + k + 1..f0 + ld],
+                                    &mut self.w0[k + 1..ld],
+                                    inv_d,
+                                    max_l,
+                                    self.simd,
+                                );
+                                if ok {
+                                    self.front[f0 + k] = 1.0;
+                                    self.record_1x1(d);
+                                    update_gamma_1x1(
+                                        &mut self.gamma[..ld],
+                                        k,
+                                        &self.front[f0 + k + 1..f0 + ld],
+                                        &self.w0[k + 1..ld],
+                                    );
+                                    let (left, right) = self.front.split_at_mut((k + 1) * ld);
+                                    small_rank1_lower(
+                                        m,
+                                        &left[f0 + k + 1..f0 + ld],
+                                        &self.w0[k + 1..ld],
+                                        &mut right[k + 1..],
+                                        ld,
+                                        self.simd,
+                                    );
+                                    *self.k += 1;
+                                    continue;
+                                }
+                                self.front[f0 + k + 1..f0 + ld]
+                                    .copy_from_slice(&self.w0[k + 1..ld]);
+                            }
+                        }
+                        break;
+                    }
+                    2 if k + 1 < n_elim_target && hint.pivot_type[k + 1] == -2 => {
+                        gather_small_col(self.front, ld, k, k, self.w0);
+                        gather_small_col(self.front, ld, k, k + 1, self.w1);
+                        let tol_k = pivot_tol_diag(eff_tol, cs, self.gamma[k]);
+                        let tol_k1 = pivot_tol_diag(eff_tol, cs, self.gamma[k + 1]);
+                        if let Some(blk) = evaluate_2x2_pivot(
+                            self.simd,
+                            self.w0,
+                            self.w1,
+                            k,
+                            ld,
+                            k,
+                            k + 1,
+                            u,
+                            eff_tol,
+                            tol_k,
+                            tol_k1,
+                            true,
+                            verify_ap,
+                        ) {
+                            self.commit_2x2_from_w(k, k + 1, blk);
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
     }
 
     let mut ctx = SmallCtx {
         front,
         front_rows,
+        gamma,
         ld,
         simd,
-        d_diag: &mut d_diag,
-        d_sub: &mut d_sub,
-        pivot_type: &mut pivot_type,
+        cancel_scale,
+        d_diag: out_d_diag,
+        d_sub: out_d_sub,
+        pivot_type: out_pivot_type,
         w0: &mut w0,
         w1: &mut w1,
         col_s: &mut col_s,
@@ -3614,7 +3988,13 @@ fn factor_front_small_stack(
         zero_eigs: &mut zero_eigs,
     };
 
-    ctx.run_passes(n_elim_target, strategy, u, eff_tol, static_reg);
+    if let Some(hint) = pivot_hint {
+        ctx.replay_hint(n_elim_target, hint, strategy, u, eff_tol);
+    }
+
+    if *ctx.k < n_elim_target {
+        ctx.run_passes(n_elim_target, strategy, u, eff_tol, static_reg);
+    }
 
     // Root Phase 2 & 3 fallback (identical cascade to FrontState::finish_root_remaining).
     if is_root && *ctx.k < n_elim_target {
@@ -3627,7 +4007,8 @@ fn factor_front_small_stack(
             let mut best_diag = -1.0f64;
             for i in cur_k..n_elim_target {
                 let v = ctx.front[i * ld + i].abs();
-                if v.is_finite() && v > best_diag {
+                let tol_i = pivot_tol_diag(eff_tol, cancel_scale, ctx.gamma[i]);
+                if v.is_finite() && v > tol_i && v > best_diag {
                     best_diag = v;
                     best_diag_idx = i;
                 }
@@ -3638,9 +4019,11 @@ fn factor_front_small_stack(
             let mut best_off = -1.0f64;
             for p in cur_k..n_elim_target {
                 let col_off = p * ld;
+                let gp = ctx.gamma[p];
                 for q in (p + 1)..n_elim_target {
                     let v = ctx.front[col_off + q].abs();
-                    if v.is_finite() && v > best_off {
+                    let tol_pq = pivot_tol_pair(eff_tol, cancel_scale, gp, ctx.gamma[q]);
+                    if v.is_finite() && v > tol_pq && v > best_off {
                         best_off = v;
                         best_p = p;
                         best_q = q;
@@ -3648,29 +4031,32 @@ fn factor_front_small_stack(
                 }
             }
 
-            if best_diag > eff_tol && best_diag >= best_off {
+            if best_diag > 0.0 && best_diag >= best_off {
                 gather_small_col(ctx.front, ld, cur_k, best_diag_idx, ctx.w0);
                 ctx.commit_1x1_from_w(best_diag_idx, false);
                 continue;
             }
 
-            if best_off > eff_tol {
+            if best_off > 0.0 {
                 gather_small_col(ctx.front, ld, cur_k, best_p, ctx.w0);
                 gather_small_col(ctx.front, ld, cur_k, best_q, ctx.w1);
+                let tol_p = pivot_tol_diag(eff_tol, cancel_scale, ctx.gamma[best_p]);
+                let tol_q = pivot_tol_diag(eff_tol, cancel_scale, ctx.gamma[best_q]);
                 if let Some(blk) = evaluate_2x2_pivot(
-                    simd, ctx.w0, ctx.w1, cur_k, ld, best_p, best_q, u_loose, eff_tol, false, false,
+                    simd, ctx.w0, ctx.w1, cur_k, ld, best_p, best_q, u_loose, eff_tol, tol_p,
+                    tol_q, false, false,
                 ) {
                     ctx.commit_2x2_from_w(best_p, best_q, blk);
                     continue;
                 }
-                if best_diag > eff_tol {
+                if best_diag > 0.0 {
                     gather_small_col(ctx.front, ld, cur_k, best_diag_idx, ctx.w0);
                     ctx.commit_1x1_from_w(best_diag_idx, false);
                     continue;
                 }
             }
 
-            if best_diag <= eff_tol && best_off <= eff_tol {
+            if best_diag <= 0.0 && best_off <= 0.0 {
                 if static_reg > 0.0 {
                     while *ctx.k < n_elim_target {
                         let c = *ctx.k;
@@ -3720,12 +4106,8 @@ fn factor_front_small_stack(
     debug_assert_eq!(pos_eigs + neg_eigs + zero_eigs, nelim);
     debug_assert!(!is_root || nelim == n_elim_target);
 
-    FrontFactorResult {
+    SmallFrontStats {
         nelim,
-        local_perm: Vec::new(),
-        d_diag: d_diag[..nelim].to_vec(),
-        d_sub: d_sub[..nelim].to_vec(),
-        pivot_type: pivot_type[..nelim].to_vec(),
         num_2x2,
         num_delayed: n_elim_target - nelim,
         num_zero,
@@ -3733,6 +4115,55 @@ fn factor_front_small_stack(
         pos_eigs,
         neg_eigs,
         zero_eigs,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn factor_front_small_stack(
+    front: &mut [f64],
+    front_rows: &mut [usize],
+    gamma: &mut [f64],
+    ld: usize,
+    n_elim_target: usize,
+    is_root: bool,
+    strategy: PivotStrategy,
+    u: f64,
+    small_pivot_tol: f64,
+    static_reg: f64,
+    pivot_hint: Option<PivotHintRef<'_>>,
+) -> FrontFactorResult {
+    let mut d_diag = [0.0f64; SMALL_FAST_MAX];
+    let mut d_sub = [0.0f64; SMALL_FAST_MAX];
+    let mut pivot_type = [0i8; SMALL_FAST_MAX];
+    let st = factor_front_small_into(
+        front,
+        front_rows,
+        gamma,
+        ld,
+        n_elim_target,
+        is_root,
+        strategy,
+        u,
+        small_pivot_tol,
+        static_reg,
+        pivot_hint,
+        &mut d_diag[..n_elim_target],
+        &mut d_sub[..n_elim_target],
+        &mut pivot_type[..n_elim_target],
+    );
+    FrontFactorResult {
+        nelim: st.nelim,
+        local_perm: Vec::new(),
+        d_diag: d_diag[..st.nelim].to_vec(),
+        d_sub: d_sub[..st.nelim].to_vec(),
+        pivot_type: pivot_type[..st.nelim].to_vec(),
+        num_2x2: st.num_2x2,
+        num_delayed: st.num_delayed,
+        num_zero: st.num_zero,
+        num_static_reg: st.num_static_reg,
+        pos_eigs: st.pos_eigs,
+        neg_eigs: st.neg_eigs,
+        zero_eigs: st.zero_eigs,
     }
 }
 
@@ -3744,15 +4175,19 @@ fn factor_front_small_stack(
 /// Covers leaf / 1-column supernodes with stack-backed `W` for `ld <= 65`.
 /// Falls back cleanly to `FrontState` on zero/tiny/NaN/violating pivots.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn try_single_col_fast_path(
     front: &mut [f64],
+    gamma: &mut [f64],
     ld: usize,
     u: f64,
     eff_tol: f64,
+    cancel_scale: f64,
     simd: SimdLevel,
 ) -> Option<FrontFactorResult> {
     let d = front[0];
-    if !d.is_finite() || d.abs() <= eff_tol {
+    let tol_0 = pivot_tol_diag(eff_tol, cancel_scale, gamma[0]);
+    if !d.is_finite() || d.abs() <= tol_0 {
         return None;
     }
     let inv_d = 1.0 / d;
@@ -3791,6 +4226,7 @@ fn try_single_col_fast_path(
             return None;
         }
         front[0] = 1.0;
+        update_gamma_1x1(&mut gamma[..ld], 0, &front[1..ld], w_slice);
         let (left, right) = front.split_at_mut(ld);
         small_rank1_lower(m, &left[1..ld], w_slice, &mut right[1..], ld, simd);
     } else {
@@ -3803,6 +4239,7 @@ fn try_single_col_fast_path(
             return None;
         }
         front[0] = 1.0;
+        update_gamma_1x1(&mut gamma[..ld], 0, &front[1..ld], w_slice);
         let (left, right) = front.split_at_mut(ld);
         rank1_lower_fast(m, &left[1..ld], w_slice, &mut right[1..], ld, simd);
     }
@@ -3829,25 +4266,27 @@ fn try_single_col_fast_path(
 // ============================================================================
 
 /// Checks if all `n_elim_target` initial diagonals in `front` are finite, strictly larger
-/// than `eff_tol`, and share the exact same sign (`+1.0` for SPD, `-1.0` for NSD).
+/// than their per-pivot tolerance, and share the exact same sign (`+1.0` for SPD, `-1.0` for NSD).
 #[inline]
 fn check_all_diag_same_sign(
     front: &[f64],
+    gamma: &[f64],
     ld: usize,
     n_elim_target: usize,
     tol: f64,
+    cancel_scale: f64,
 ) -> Option<f64> {
     if n_elim_target == 0 {
         return None;
     }
     let d0 = front[0];
-    if !d0.is_finite() || d0.abs() <= tol {
+    if !d0.is_finite() || d0.abs() <= pivot_tol_diag(tol, cancel_scale, gamma[0]) {
         return None;
     }
     let sign = if d0 > 0.0 { 1.0 } else { -1.0 };
     for j in 1..n_elim_target {
         let dj = front[j * ld + j];
-        if !dj.is_finite() || dj * sign <= tol {
+        if !dj.is_finite() || dj * sign <= pivot_tol_diag(tol, cancel_scale, gamma[j]) {
             return None;
         }
     }
@@ -3996,12 +4435,14 @@ fn flush_partial_subblock_from(
 #[allow(clippy::too_many_arguments)]
 fn try_pure_definite_no_swap(
     front: &mut [f64],
+    gamma: &mut [f64],
     scratch: &mut PanelScratch,
     ld: usize,
     n_elim_target: usize,
     sign: f64,
     u: f64,
     eff_tol: f64,
+    cancel_scale: f64,
     pool: Option<&DagThreadPool>,
     is_nested: bool,
     simd: SimdLevel,
@@ -4034,7 +4475,8 @@ fn try_pure_definite_no_swap(
 
                 if sub_len == 0 {
                     let d = front[front_col_off + k];
-                    let inv_d = if d.is_finite() && d * sign > eff_tol {
+                    let tol_k = pivot_tol_diag(eff_tol, cancel_scale, gamma[k]);
+                    let inv_d = if d.is_finite() && d * sign > tol_k {
                         1.0 / d
                     } else {
                         f64::NAN
@@ -4115,6 +4557,12 @@ fn try_pure_definite_no_swap(
                     }
                     front[front_col_off + k] = 1.0;
                     scratch.w_buf[w_col_off + k] = 0.0;
+                    update_gamma_1x1(
+                        &mut gamma[..ld],
+                        k,
+                        &front[front_col_off + k + 1..front_col_off + ld],
+                        &scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+                    );
                     d_diag.push(d);
                 } else {
                     let mut d = front[front_col_off + k];
@@ -4132,7 +4580,8 @@ fn try_pure_definite_no_swap(
                         }
                     }
 
-                    let inv_d = if d.is_finite() && d * sign > eff_tol {
+                    let tol_k = pivot_tol_diag(eff_tol, cancel_scale, gamma[k]);
+                    let inv_d = if d.is_finite() && d * sign > tol_k {
                         1.0 / d
                     } else {
                         f64::NAN
@@ -4248,6 +4697,12 @@ fn try_pure_definite_no_swap(
 
                     front[front_col_off + k] = 1.0;
                     scratch.w_buf[w_col_off + k] = 0.0;
+                    update_gamma_1x1(
+                        &mut gamma[..ld],
+                        k,
+                        &front[front_col_off + k + 1..front_col_off + ld],
+                        &scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+                    );
                     d_diag.push(d);
                 }
             }
@@ -4316,6 +4771,8 @@ fn try_pure_definite_no_swap(
 
 struct FrontState<'a> {
     front: &'a mut [f64],
+    gamma: &'a mut [f64],
+    cancel_scale: f64,
     ld: usize,
     w_ld: usize,
     n_elim_target: usize,
@@ -4365,9 +4822,12 @@ impl Drop for FrontState<'_> {
 }
 
 impl<'a> FrontState<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         front: &'a mut [f64],
         local_perm: &'a mut [usize],
+        gamma: &'a mut [f64],
+        cancel_scale: f64,
         mut scratch: PanelScratch,
         ld: usize,
         n_elim_target: usize,
@@ -4391,6 +4851,8 @@ impl<'a> FrontState<'a> {
 
         Self {
             front,
+            gamma,
+            cancel_scale,
             ld,
             w_ld,
             n_elim_target,
@@ -4432,6 +4894,8 @@ impl<'a> FrontState<'a> {
     fn resume_from_definite(
         front: &'a mut [f64],
         local_perm: &'a mut [usize],
+        gamma: &'a mut [f64],
+        cancel_scale: f64,
         mut scratch: PanelScratch,
         ld: usize,
         n_elim_target: usize,
@@ -4466,6 +4930,8 @@ impl<'a> FrontState<'a> {
 
         Self {
             front,
+            gamma,
+            cancel_scale,
             ld,
             w_ld,
             n_elim_target,
@@ -4694,7 +5160,8 @@ impl<'a> FrontState<'a> {
             }
         }
 
-        if !a_kk.is_finite() || a_kk.abs() <= eff_tol {
+        let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
+        if !a_kk.is_finite() || a_kk.abs() <= tol_k {
             return Err(false);
         }
         let inv_d = 1.0 / a_kk;
@@ -4812,6 +5279,12 @@ impl<'a> FrontState<'a> {
         if ok {
             self.scratch.w_buf[w_col_off + k] = 0.0;
             self.scratch.l_inner[li_col_off + k] = 1.0;
+            update_gamma_1x1(
+                &mut self.gamma[..ld],
+                k,
+                &self.scratch.l_inner[li_col_off + k + 1..li_col_off + ld],
+                &self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+            );
             self.record_1x1_meta(a_kk);
             self.k += 1;
             return Ok(());
@@ -5203,6 +5676,7 @@ impl<'a> FrontState<'a> {
             pos,
             cand,
         );
+        self.gamma.swap(pos, cand);
 
         if self.p_end > self.p0 {
             let inner_len = self.k - self.s0;
@@ -5392,6 +5866,14 @@ impl<'a> FrontState<'a> {
             }
         }
 
+        if k + 1 < ld {
+            update_gamma_1x1(
+                &mut self.gamma[..ld],
+                k,
+                &self.front[f0 + k + 1..f0 + ld],
+                &self.scratch.w_buf[w0 + k + 1..w0 + ld],
+            );
+        }
         self.mark_modified_1x1(k, panel_col);
         self.k += 1;
         self.l_synced_to = self.k;
@@ -5469,6 +5951,14 @@ impl<'a> FrontState<'a> {
             }
         }
 
+        if k + 1 < ld {
+            update_gamma_1x1(
+                &mut self.gamma[..ld],
+                k,
+                &self.front[front_col_off + k + 1..front_col_off + ld],
+                &self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+            );
+        }
         self.mark_modified_1x1(k, panel_col);
         self.k += 1;
         self.l_synced_to = self.k;
@@ -5546,6 +6036,14 @@ impl<'a> FrontState<'a> {
                 blk.d_s11,
                 blk.d_s21,
                 blk.d_s22,
+            );
+            update_gamma_2x2(
+                &mut self.gamma[..ld],
+                k,
+                &front_left[f0 + k + 2..f0 + ld],
+                &front_right[k + 2..ld],
+                &w_left[w0 + k + 2..w0 + ld],
+                &w_right[k + 2..ld],
             );
         }
 
@@ -5653,6 +6151,7 @@ impl<'a> FrontState<'a> {
                 k,
                 target,
             );
+            self.gamma.swap(k, target);
             if self.p_end > self.p0 {
                 let inner_len = k - self.s0;
                 for col in 0..inner_len {
@@ -5749,9 +6248,10 @@ impl<'a> FrontState<'a> {
             1.0 / u
         };
 
+        let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
         if sub_len == 0 {
             let d = self.front[front_col_off + k];
-            if d.is_finite() && d.abs() > eff_tol {
+            if d.is_finite() && d.abs() > tol_k {
                 let inv_d = 1.0 / d;
                 if inv_d.is_finite() {
                     let ok = fused_scale_copy_check(
@@ -5764,6 +6264,12 @@ impl<'a> FrontState<'a> {
                     if ok {
                         self.front[front_col_off + k] = 1.0;
                         self.scratch.w_buf[w_col_off + k] = 0.0;
+                        update_gamma_1x1(
+                            &mut self.gamma[..ld],
+                            k,
+                            &self.front[front_col_off + k + 1..front_col_off + ld],
+                            &self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+                        );
                         self.record_1x1_meta(d);
                         self.k += 1;
                         return Ok(());
@@ -5800,7 +6306,7 @@ impl<'a> FrontState<'a> {
             }
         }
 
-        let inv_d = if d.is_finite() && d.abs() > eff_tol {
+        let inv_d = if d.is_finite() && d.abs() > tol_k {
             1.0 / d
         } else {
             f64::NAN
@@ -5853,6 +6359,12 @@ impl<'a> FrontState<'a> {
         if ok {
             self.front[front_col_off + k] = 1.0;
             self.scratch.w_buf[w_col_off + k] = 0.0;
+            update_gamma_1x1(
+                &mut self.gamma[..ld],
+                k,
+                &self.front[front_col_off + k + 1..front_col_off + ld],
+                &self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+            );
             self.record_1x1_meta(d);
             self.k += 1;
             return Ok(());
@@ -5885,9 +6397,10 @@ impl<'a> FrontState<'a> {
             1.0 / u
         };
 
+        let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
         if panel_col == 0 {
             let d = self.front[front_col_off + k];
-            if d.is_finite() && d.abs() > eff_tol {
+            if d.is_finite() && d.abs() > tol_k {
                 let inv_d = 1.0 / d;
                 if inv_d.is_finite() {
                     let ok = fused_scale_copy_check(
@@ -5900,6 +6413,12 @@ impl<'a> FrontState<'a> {
                     if ok {
                         self.front[front_col_off + k] = 1.0;
                         self.scratch.w_buf[w_col_off + k] = 0.0;
+                        update_gamma_1x1(
+                            &mut self.gamma[..ld],
+                            k,
+                            &self.front[front_col_off + k + 1..front_col_off + ld],
+                            &self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+                        );
                         self.record_1x1_meta(d);
                         self.k += 1;
                         return true;
@@ -5935,7 +6454,7 @@ impl<'a> FrontState<'a> {
             }
         }
 
-        let diag_ok = d.is_finite() && d.abs() > eff_tol;
+        let diag_ok = d.is_finite() && d.abs() > tol_k;
         let inv_d = if diag_ok { 1.0 / d } else { f64::NAN };
 
         if active_len == 0 {
@@ -5950,6 +6469,12 @@ impl<'a> FrontState<'a> {
                 if ok {
                     self.front[front_col_off + k] = 1.0;
                     self.scratch.w_buf[w_col_off + k] = 0.0;
+                    update_gamma_1x1(
+                        &mut self.gamma[..ld],
+                        k,
+                        &self.front[front_col_off + k + 1..front_col_off + ld],
+                        &self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+                    );
                     self.record_1x1_meta(d);
                     self.k += 1;
                     return true;
@@ -5979,7 +6504,7 @@ impl<'a> FrontState<'a> {
             )
         };
 
-        if diag_ok && all_ok && passes_1x1_threshold(d, max_abs_w, u, eff_tol) {
+        if diag_ok && all_ok && passes_1x1_threshold(d, max_abs_w, u, tol_k) {
             let aptp_ok = if strategy == PivotStrategy::Aptp {
                 if inv_d.is_finite() {
                     let prod = max_abs_w * inv_d.abs();
@@ -6007,6 +6532,12 @@ impl<'a> FrontState<'a> {
                 }
                 self.front[front_col_off + k] = 1.0;
                 self.scratch.w_buf[w_col_off + k] = 0.0;
+                update_gamma_1x1(
+                    &mut self.gamma[..ld],
+                    k,
+                    &self.front[front_col_off + k + 1..front_col_off + ld],
+                    &self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld],
+                );
                 self.record_1x1_meta(d);
                 self.k += 1;
                 return true;
@@ -6018,6 +6549,98 @@ impl<'a> FrontState<'a> {
         self.scratch.col_k[k + 1..ld]
             .copy_from_slice(&self.scratch.w_buf[w_col_off + k + 1..w_col_off + ld]);
         false
+    }
+
+    // ------------------------------------------------------------------------
+    // Speculative 1x1 / 2x2 Pivot-Sequence Replay Across IPM Iterations
+    // ------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_pivot_hint(
+        &mut self,
+        n_elim_target: usize,
+        hint_piv: &[i8],
+        strategy: PivotStrategy,
+        u: f64,
+        eff_tol: f64,
+        pool: Option<&DagThreadPool>,
+    ) {
+        if hint_piv.len() != n_elim_target {
+            return;
+        }
+        let ld = self.ld;
+        let verify_ap = strategy == PivotStrategy::Aptp;
+
+        while self.k < n_elim_target {
+            let k = self.k;
+            match hint_piv[k] {
+                1 => {
+                    if self.use_two_level {
+                        if self.k >= self.p_end {
+                            if self.k > self.p0 {
+                                self.flush_outer_panel(pool);
+                            }
+                            self.open_outer_panel(n_elim_target, pool);
+                        } else if self.k - self.s0 >= self.nb_inner {
+                            self.flush_inner_panel(pool);
+                        }
+                        if self
+                            .try_optimistic_1x1_two_level(strategy, u, eff_tol, pool)
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                        break;
+                    } else {
+                        if self.k - self.p0 >= PANEL_NB {
+                            self.flush_outer_panel(pool);
+                        }
+                        if self.try_optimistic_1x1_col(strategy, u, eff_tol) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                2 if k + 1 < n_elim_target && hint_piv[k + 1] == -2 => {
+                    if self.use_two_level {
+                        if self.k + 2 > self.p_end {
+                            if self.k > self.p0 {
+                                self.flush_outer_panel(pool);
+                            }
+                            self.open_outer_panel(n_elim_target, pool);
+                        } else if self.k - self.s0 + 2 > self.nb_inner {
+                            self.flush_inner_panel(pool);
+                        }
+                    } else if self.k - self.p0 + 2 > PANEL_NB {
+                        self.flush_outer_panel(pool);
+                    }
+                    self.compute_col_k(k);
+                    self.compute_col_r(k + 1);
+                    let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
+                    let tol_k1 = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k + 1]);
+                    if let Some(blk) = evaluate_2x2_pivot(
+                        self.simd,
+                        &self.scratch.col_k,
+                        &self.scratch.col_r,
+                        k,
+                        ld,
+                        k,
+                        k + 1,
+                        u,
+                        eff_tol,
+                        tol_k,
+                        tol_k1,
+                        true,
+                        verify_ap,
+                    ) {
+                        self.commit_2x2_kr(k, k + 1, blk);
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -6116,9 +6739,20 @@ impl<'a> FrontState<'a> {
                             };
 
                         let k = self.k;
+                        let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
 
                         // Fix #1: Immediate local commit for decoupled all-zero columns!
-                        if is_decoupled_zero_col(a_kk, max_col, eff_tol) {
+                        if is_decoupled_zero_col_gamma(
+                            &self.scratch.col_k,
+                            k,
+                            ld,
+                            k,
+                            a_kk,
+                            max_col,
+                            eff_tol,
+                            self.cancel_scale,
+                            self.gamma,
+                        ) {
                             self.commit_decoupled_zero_col(k, true, static_reg);
                             consec_delays = 0;
                             continue;
@@ -6133,7 +6767,7 @@ impl<'a> FrontState<'a> {
                             max_col,
                             strategy,
                             u,
-                            eff_tol,
+                            tol_k,
                         ) {
                             self.commit_1x1_from(k, false);
                             consec_delays = 0;
@@ -6221,11 +6855,22 @@ impl<'a> FrontState<'a> {
                         }
 
                         let k = self.k;
+                        let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
                         let a_kk = self.scratch.col_k[k];
                         let max_col =
                             max_abs_excluding_level(self.simd, &self.scratch.col_k, k, ld, k);
                         // Fix #1: Immediate local commit for decoupled all-zero columns!
-                        if is_decoupled_zero_col(a_kk, max_col, eff_tol) {
+                        if is_decoupled_zero_col_gamma(
+                            &self.scratch.col_k,
+                            k,
+                            ld,
+                            k,
+                            a_kk,
+                            max_col,
+                            eff_tol,
+                            self.cancel_scale,
+                            self.gamma,
+                        ) {
                             self.commit_decoupled_zero_col(k, true, static_reg);
                             consec_delays = 0;
                             continue;
@@ -6240,7 +6885,7 @@ impl<'a> FrontState<'a> {
                             max_col,
                             strategy,
                             u,
-                            eff_tol,
+                            tol_k,
                         ) {
                             self.commit_1x1_from(k, false);
                             consec_delays = 0;
@@ -6259,10 +6904,21 @@ impl<'a> FrontState<'a> {
                     }
 
                     let k = self.k;
+                    let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
                     let a_kk = self.scratch.col_k[k];
                     let max_col = max_abs_excluding_level(self.simd, &self.scratch.col_k, k, ld, k);
                     // Fix #1: Immediate local commit for decoupled all-zero columns!
-                    if is_decoupled_zero_col(a_kk, max_col, eff_tol) {
+                    if is_decoupled_zero_col_gamma(
+                        &self.scratch.col_k,
+                        k,
+                        ld,
+                        k,
+                        a_kk,
+                        max_col,
+                        eff_tol,
+                        self.cancel_scale,
+                        self.gamma,
+                    ) {
                         self.commit_decoupled_zero_col(k, true, static_reg);
                         consec_delays = 0;
                         continue;
@@ -6278,7 +6934,7 @@ impl<'a> FrontState<'a> {
                         max_col,
                         strategy,
                         u,
-                        eff_tol,
+                        tol_k,
                     ) {
                         self.commit_1x1_from(k, false);
                         consec_delays = 0;
@@ -6348,9 +7004,11 @@ impl<'a> FrontState<'a> {
                     let cm_c = self.col_max[cand];
                     let cm_act = self.col_max_act[cand];
                     let cm_upd = self.col_max_upd[cand];
+                    let tol_c = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[cand]);
 
                     // Case 0 (Fix #1): Decoupled all-zero column -> commit immediately in-place!
-                    if is_decoupled_zero_col(d_c, cm_c, eff_tol) {
+                    if d_c.is_finite() && cm_c.is_finite() && d_c.abs() <= tol_c && cm_c <= eff_tol
+                    {
                         self.commit_decoupled_zero_col(cand, false, static_reg);
                         consec_dirty_fails = 0;
                         cand += 1;
@@ -6360,7 +7018,7 @@ impl<'a> FrontState<'a> {
                     // Case 1: Guaranteed 1x1 pivot (with finiteness guard for APTP).
                     let inv_ok =
                         !verify_ap || (1.0 / d_c).is_finite() || (cm_c == 0.0 && d_c.is_finite());
-                    if inv_ok && passes_1x1_threshold(d_c, cm_c, u, eff_tol) {
+                    if inv_ok && passes_1x1_threshold(d_c, cm_c, u, tol_c) {
                         let k = self.k;
                         if cand != k {
                             self.swap_for_commit(k, cand);
@@ -6377,12 +7035,15 @@ impl<'a> FrontState<'a> {
                     }
 
                     // Case 2 (B07 O(1) Necessary-Condition Theorem):
-                    // If `d_c` and `cm_*` are finite and `cm_act <= eff_tol` or
-                    // `|d_c| + cm_act < u_thm * cm_upd`, NO 1x1 or 2x2 pivot can pass -> skip in O(1)!
-                    if !d_c.is_finite()
-                        || !cm_c.is_finite()
-                        || cm_act <= eff_tol
-                        || d_c.abs() + cm_act < u_thm * cm_upd
+                    // Skip O(1) prune when `|d_c| <= tol_c && cm_c > eff_tol` so refresh can test
+                    // per-entry Cauchy-Schwarz cancellation zero-column detection.
+                    let may_be_cancel_zero =
+                        self.cancel_scale > 0.0 && d_c.is_finite() && d_c.abs() <= tol_c;
+                    if !may_be_cancel_zero
+                        && (!d_c.is_finite()
+                            || !cm_c.is_finite()
+                            || cm_act <= eff_tol
+                            || d_c.abs() + cm_act < u_thm * cm_upd)
                     {
                         self.tried_pass[cand] = pass_id;
                         self.col_touched[cand] = false;
@@ -6444,9 +7105,37 @@ impl<'a> FrontState<'a> {
                 let max_col = self.col_max[cand];
                 let max_act = self.col_max_act[cand];
                 let max_upd = self.col_max_upd[cand];
+                let tol_c = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[cand]);
 
                 // Fix #1 after refresh: immediate decoupled zero-column commit!
-                if is_decoupled_zero_col(a_cc, max_col, eff_tol) {
+                let is_zero_col = if col_k_in_buf {
+                    is_decoupled_zero_col_gamma(
+                        &self.scratch.col_k,
+                        k,
+                        ld,
+                        cand,
+                        a_cc,
+                        max_col,
+                        eff_tol,
+                        self.cancel_scale,
+                        self.gamma,
+                    )
+                } else {
+                    // cand == k && panel_empty => lower triangle column is front[k*ld + k .. k*ld + ld]
+                    let f0 = k * ld;
+                    is_decoupled_zero_col_gamma(
+                        &self.front[f0..f0 + ld],
+                        k,
+                        ld,
+                        k,
+                        a_cc,
+                        max_col,
+                        eff_tol,
+                        self.cancel_scale,
+                        self.gamma,
+                    )
+                };
+                if is_zero_col {
                     self.commit_decoupled_zero_col(cand, col_k_in_buf, static_reg);
                     consec_dirty_fails = 0;
                     cand += 1;
@@ -6456,7 +7145,7 @@ impl<'a> FrontState<'a> {
                 // 1x1 check after refresh.
                 let inv_ok =
                     !verify_ap || (1.0 / a_cc).is_finite() || (max_col == 0.0 && a_cc.is_finite());
-                if inv_ok && passes_1x1_threshold(a_cc, max_col, u, eff_tol) {
+                if inv_ok && passes_1x1_threshold(a_cc, max_col, u, tol_c) {
                     if !col_k_in_buf {
                         self.commit_1x1_direct_k();
                     } else {
@@ -6547,19 +7236,22 @@ impl<'a> FrontState<'a> {
     fn try_bunch_kaufman_step(&mut self, active_end: usize, u: f64, eff_tol: f64) -> bool {
         let k = self.k;
         let ld = self.ld;
+        let cs = self.cancel_scale;
 
         let Some((r, off_kr)) = argmax_in_range_excl(&self.scratch.col_k, k, active_end, k) else {
             return false;
         };
-        if off_kr <= eff_tol {
+        if off_kr <= pivot_tol_pair(eff_tol, cs, self.gamma[k], self.gamma[r]) {
             return false;
         }
 
         self.compute_col_r(r);
         let a_rr = self.scratch.col_r[r];
         let max_r = max_abs_excluding_level(self.simd, &self.scratch.col_r, k, ld, r);
+        let tol_k = pivot_tol_diag(eff_tol, cs, self.gamma[k]);
+        let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
 
-        if passes_1x1_threshold(a_rr, max_r, u, eff_tol) {
+        if passes_1x1_threshold(a_rr, max_r, u, tol_r) {
             self.commit_1x1_from(r, true);
             return true;
         }
@@ -6574,6 +7266,8 @@ impl<'a> FrontState<'a> {
             r,
             u,
             eff_tol,
+            tol_k,
+            tol_r,
             true,
             false,
         ) {
@@ -6587,6 +7281,7 @@ impl<'a> FrontState<'a> {
     fn try_rook_step(&mut self, active_end: usize, u: f64, eff_tol: f64) -> bool {
         let k = self.k;
         let ld = self.ld;
+        let cs = self.cancel_scale;
 
         let mut i = k;
         let max_steps = (active_end - k).min(ROOK_MAX_STEPS);
@@ -6596,15 +7291,17 @@ impl<'a> FrontState<'a> {
             else {
                 return false;
             };
-            if off_ir <= eff_tol {
+            if off_ir <= pivot_tol_pair(eff_tol, cs, self.gamma[i], self.gamma[r]) {
                 return false;
             }
 
             self.compute_col_r(r);
             let a_rr = self.scratch.col_r[r];
             let max_r = max_abs_excluding_level(self.simd, &self.scratch.col_r, k, ld, r);
+            let tol_i = pivot_tol_diag(eff_tol, cs, self.gamma[i]);
+            let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
 
-            if passes_1x1_threshold(a_rr, max_r, u, eff_tol) {
+            if passes_1x1_threshold(a_rr, max_r, u, tol_r) {
                 self.commit_1x1_from(r, true);
                 return true;
             }
@@ -6619,6 +7316,8 @@ impl<'a> FrontState<'a> {
                 r,
                 u,
                 eff_tol,
+                tol_i,
+                tol_r,
                 true,
                 false,
             ) {
@@ -6640,15 +7339,18 @@ impl<'a> FrontState<'a> {
     fn try_aptp_step(&mut self, active_end: usize, u: f64, eff_tol: f64) -> bool {
         let k = self.k;
         let ld = self.ld;
+        let cs = self.cancel_scale;
 
         let Some((r, off_kr)) = argmax_in_range_excl(&self.scratch.col_k, k, active_end, k) else {
             return false;
         };
-        if off_kr <= eff_tol {
+        if off_kr <= pivot_tol_pair(eff_tol, cs, self.gamma[k], self.gamma[r]) {
             return false;
         }
 
         self.compute_col_r(r);
+        let tol_k = pivot_tol_diag(eff_tol, cs, self.gamma[k]);
+        let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
 
         // 1. Test 2x2 (k, r) with Duff-Reid + true APTP rescue.
         if let Some(blk) = evaluate_2x2_pivot(
@@ -6661,6 +7363,8 @@ impl<'a> FrontState<'a> {
             r,
             u,
             eff_tol,
+            tol_k,
+            tol_r,
             true,
             true,
         ) {
@@ -6680,7 +7384,7 @@ impl<'a> FrontState<'a> {
             max_r,
             PivotStrategy::Aptp,
             u,
-            eff_tol,
+            tol_r,
         ) {
             self.commit_1x1_from(r, true);
             return true;
@@ -6690,11 +7394,12 @@ impl<'a> FrontState<'a> {
         if let Some((s, off_rs)) = argmax_in_range_excl(&self.scratch.col_r, k, active_end, r)
             && s != k
             && off_rs > off_kr
-            && off_rs > eff_tol
+            && off_rs > pivot_tol_pair(eff_tol, cs, self.gamma[r], self.gamma[s])
         {
             self.compute_col_s(s);
             let a_ss = self.scratch.col_s[s];
             let max_s = max_abs_excluding_level(self.simd, &self.scratch.col_s, k, ld, s);
+            let tol_s = pivot_tol_diag(eff_tol, cs, self.gamma[s]);
             if passes_1x1_for_strategy(
                 &self.scratch.col_s,
                 k,
@@ -6704,7 +7409,7 @@ impl<'a> FrontState<'a> {
                 max_s,
                 PivotStrategy::Aptp,
                 u,
-                eff_tol,
+                tol_s,
             ) {
                 std::mem::swap(&mut self.scratch.col_r, &mut self.scratch.col_s);
                 self.commit_1x1_from(s, true);
@@ -6720,6 +7425,8 @@ impl<'a> FrontState<'a> {
                 s,
                 u,
                 eff_tol,
+                tol_r,
+                tol_s,
                 true,
                 true,
             ) {
@@ -6754,7 +7461,9 @@ impl<'a> FrontState<'a> {
     ) -> bool {
         let k = self.k;
         let ld = self.ld;
+        let cs = self.cancel_scale;
         let f0 = cand * ld;
+        let tol_c = pivot_tol_diag(eff_tol, cs, self.gamma[cand]);
         const TOP_K: usize = 2;
 
         let mut cands = [(0usize, 0.0f64, false); TOP_K];
@@ -6771,7 +7480,9 @@ impl<'a> FrontState<'a> {
                 self.front[f0 + r]
             };
             let abs_d21 = val.abs();
-            if !abs_d21.is_finite() || abs_d21 <= eff_tol {
+            if !abs_d21.is_finite()
+                || abs_d21 <= pivot_tol_pair(eff_tol, cs, self.gamma[cand], self.gamma[r])
+            {
                 continue;
             }
 
@@ -6783,8 +7494,9 @@ impl<'a> FrontState<'a> {
                 if !d22.is_finite() || !cm_r.is_finite() {
                     continue;
                 }
+                let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
                 let inv_ok = !verify_ap || (1.0 / d22).is_finite() || cm_r == 0.0;
-                r_known_1x1 = inv_ok && passes_1x1_threshold(d22, cm_r, u, eff_tol);
+                r_known_1x1 = inv_ok && passes_1x1_threshold(d22, cm_r, u, tol_r);
                 if !r_known_1x1 {
                     let gk_lb = if abs_d21 < max_col_c {
                         max_col_c
@@ -6796,10 +7508,12 @@ impl<'a> FrontState<'a> {
                     } else {
                         self.col_max_upd[r]
                     };
-                    let ok_2x2 = match dr_margin_scalar(a_cc, val, d22, gk_lb, gr_lb, eff_tol) {
-                        Some(margin) => margin >= u_prune,
-                        None => false,
-                    };
+                    let ok_2x2 =
+                        match dr_margin_scalar(a_cc, val, d22, gk_lb, gr_lb, eff_tol, tol_c, tol_r)
+                        {
+                            Some(margin) => margin >= u_prune,
+                            None => false,
+                        };
                     if !ok_2x2 {
                         continue;
                     }
@@ -6860,6 +7574,7 @@ impl<'a> FrontState<'a> {
             self.col_max[r] = max_r;
             self.col_dirty[r] = false;
 
+            let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
             if !prefer_2x2_first
                 && (r_known_1x1
                     || passes_1x1_for_strategy(
@@ -6871,7 +7586,7 @@ impl<'a> FrontState<'a> {
                         max_r,
                         strategy,
                         u,
-                        eff_tol,
+                        tol_r,
                     ))
             {
                 self.commit_1x1_from(r, true);
@@ -6894,6 +7609,8 @@ impl<'a> FrontState<'a> {
                 r,
                 u,
                 eff_tol,
+                tol_c,
+                tol_r,
                 true,
                 verify_ap,
             ) {
@@ -6912,7 +7629,7 @@ impl<'a> FrontState<'a> {
                         max_r,
                         strategy,
                         u,
-                        eff_tol,
+                        tol_r,
                     ))
             {
                 self.commit_1x1_from(r, true);
@@ -6932,15 +7649,17 @@ impl<'a> FrontState<'a> {
                 argmax_in_range_excl(&self.scratch.col_r, k, n_elim_target, r)
                 && s != cand
                 && off_rs > off_kr
-                && off_rs > eff_tol
+                && off_rs > pivot_tol_pair(eff_tol, cs, self.gamma[r], self.gamma[s])
             {
+                let tol_r = pivot_tol_diag(eff_tol, cs, self.gamma[r]);
+                let tol_s = pivot_tol_diag(eff_tol, cs, self.gamma[s]);
                 let mut skip_s = false;
                 if !self.col_dirty[s] {
                     let d_ss = self.diag[s];
                     let cm_s = self.col_max[s];
                     if !d_ss.is_finite() || !cm_s.is_finite() {
                         skip_s = true;
-                    } else if !passes_1x1_threshold(d_ss, cm_s, u, eff_tol) {
+                    } else if !passes_1x1_threshold(d_ss, cm_s, u, tol_s) {
                         let gr_lb = if off_rs < self.col_max[r] {
                             self.col_max[r]
                         } else {
@@ -6958,6 +7677,8 @@ impl<'a> FrontState<'a> {
                             gr_lb,
                             gs_lb,
                             eff_tol,
+                            tol_r,
+                            tol_s,
                         ) {
                             Some(m) => m >= u_prune,
                             None => false,
@@ -6980,7 +7701,7 @@ impl<'a> FrontState<'a> {
                         max_s,
                         PivotStrategy::Aptp,
                         u,
-                        eff_tol,
+                        tol_s,
                     ) {
                         std::mem::swap(&mut self.scratch.col_r, &mut self.scratch.col_s);
                         self.commit_1x1_from(s, true);
@@ -6996,6 +7717,8 @@ impl<'a> FrontState<'a> {
                         s,
                         u,
                         eff_tol,
+                        tol_r,
+                        tol_s,
                         true,
                         verify_ap,
                     ) {
@@ -7057,6 +7780,7 @@ impl<'a> FrontState<'a> {
 
         // Phase 3: force remaining root columns via largest diagonal / 2x2 pair / batch reg / batch zero.
         let ld = self.ld;
+        let cs = self.cancel_scale;
         self.flush_outer_panel(pool);
         self.cache_ready = false;
 
@@ -7068,7 +7792,8 @@ impl<'a> FrontState<'a> {
             let mut best_diag = -1.0f64;
             for i in k..n_elim_target {
                 let v = self.front[i * ld + i].abs();
-                if v.is_finite() && v > best_diag {
+                let tol_i = pivot_tol_diag(eff_tol, cs, self.gamma[i]);
+                if v.is_finite() && v > tol_i && v > best_diag {
                     best_diag = v;
                     best_diag_idx = i;
                 }
@@ -7079,9 +7804,11 @@ impl<'a> FrontState<'a> {
             let mut best_off = -1.0f64;
             for p in k..n_elim_target {
                 let col_off = p * ld;
+                let gp = self.gamma[p];
                 for q in (p + 1)..n_elim_target {
                     let v = self.front[col_off + q].abs();
-                    if v.is_finite() && v > best_off {
+                    let tol_pq = pivot_tol_pair(eff_tol, cs, gp, self.gamma[q]);
+                    if v.is_finite() && v > tol_pq && v > best_off {
                         best_off = v;
                         best_p = p;
                         best_q = q;
@@ -7089,16 +7816,18 @@ impl<'a> FrontState<'a> {
                 }
             }
 
-            if best_diag > eff_tol && best_diag >= best_off {
+            if best_diag > 0.0 && best_diag >= best_off {
                 self.compute_col_k(best_diag_idx);
                 self.commit_1x1_from(best_diag_idx, false);
                 self.flush_outer_panel(pool);
                 continue;
             }
 
-            if best_off > eff_tol {
+            if best_off > 0.0 {
                 self.compute_col_k(best_p);
                 self.compute_col_r(best_q);
+                let tol_p = pivot_tol_diag(eff_tol, cs, self.gamma[best_p]);
+                let tol_q = pivot_tol_diag(eff_tol, cs, self.gamma[best_q]);
                 if let Some(blk) = evaluate_2x2_pivot(
                     self.simd,
                     &self.scratch.col_k,
@@ -7109,6 +7838,8 @@ impl<'a> FrontState<'a> {
                     best_q,
                     u_loose,
                     eff_tol,
+                    tol_p,
+                    tol_q,
                     false,
                     false,
                 ) {
@@ -7116,7 +7847,7 @@ impl<'a> FrontState<'a> {
                     self.flush_outer_panel(pool);
                     continue;
                 }
-                if best_diag > eff_tol {
+                if best_diag > 0.0 {
                     self.compute_col_k(best_diag_idx);
                     self.commit_1x1_from(best_diag_idx, false);
                     self.flush_outer_panel(pool);
@@ -7125,9 +7856,9 @@ impl<'a> FrontState<'a> {
             }
 
             // Fix #2: Once all remaining entries in `(k..n_elim_target) x (k..n_elim_target)` are
-            // `<= eff_tol` (or non-finite), batch-commit ALL remaining columns in ONE loop instead
-            // of rescanning the O(m^2) triangle per zero pivot (`O(z^3) -> O(z * ld)`!).
-            if best_diag <= eff_tol && best_off <= eff_tol {
+            // `<= per-pivot tol` (or non-finite), batch-commit ALL remaining columns in ONE loop
+            // instead of rescanning the O(m^2) triangle per zero pivot (`O(z^3) -> O(z * ld)`!).
+            if best_diag <= 0.0 && best_off <= 0.0 {
                 if static_reg > 0.0 {
                     while self.k < n_elim_target {
                         if self.k - self.p0 >= PANEL_NB {
@@ -7274,6 +8005,78 @@ pub(crate) fn factor_front_partial_in_place(
     pool: Option<&DagThreadPool>,
     is_nested: bool,
 ) -> FrontFactorResult {
+    factor_front_partial_in_place_with_hint(
+        front,
+        front_rows,
+        front_size,
+        n_elim_target,
+        is_root,
+        strategy,
+        u,
+        small_pivot_tol,
+        static_reg,
+        pool,
+        is_nested,
+        None,
+    )
+}
+
+/// Same as [`factor_front_partial_in_place`] with an optional speculative `1x1`/`2x2` pivot-sequence
+/// hint from the previous IPM iteration (initializes per-pivot `gamma` from the front diagonal).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn factor_front_partial_in_place_with_hint(
+    front: &mut [f64],
+    front_rows: &mut [usize],
+    front_size: usize,
+    n_elim_target: usize,
+    is_root: bool,
+    strategy: PivotStrategy,
+    u: f64,
+    small_pivot_tol: f64,
+    static_reg: f64,
+    pool: Option<&DagThreadPool>,
+    is_nested: bool,
+    pivot_hint: Option<PivotHintRef<'_>>,
+) -> FrontFactorResult {
+    let mut gamma = vec![0.0f64; front_size];
+    for i in 0..front_size {
+        gamma[i] = front[i * front_size + i].abs();
+    }
+    factor_front_partial_in_place_with_gamma(
+        front,
+        front_rows,
+        &mut gamma,
+        front_size,
+        n_elim_target,
+        is_root,
+        strategy,
+        u,
+        small_pivot_tol,
+        static_reg,
+        pool,
+        is_nested,
+        pivot_hint,
+    )
+}
+
+/// Same as [`factor_front_partial_in_place_with_hint`], accepting caller-supplied per-row
+/// cancellation accumulators `gamma` (`len >= front_size`) carried across contribution blocks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn factor_front_partial_in_place_with_gamma(
+    front: &mut [f64],
+    front_rows: &mut [usize],
+    gamma: &mut [f64],
+    front_size: usize,
+    n_elim_target: usize,
+    is_root: bool,
+    strategy: PivotStrategy,
+    u: f64,
+    small_pivot_tol: f64,
+    static_reg: f64,
+    pool: Option<&DagThreadPool>,
+    is_nested: bool,
+    pivot_hint: Option<PivotHintRef<'_>>,
+) -> FrontFactorResult {
     let min_len = front_size
         .checked_mul(front_size)
         .expect("front_size overflow");
@@ -7283,6 +8086,7 @@ pub(crate) fn factor_front_partial_in_place(
         front.len(),
     );
     debug_assert_eq!(front_rows.len(), front_size);
+    debug_assert!(gamma.len() >= front_size);
     let n_elim_target = n_elim_target.min(front_size);
     if front_size == 0 || n_elim_target == 0 {
         return FrontFactorResult {
@@ -7318,6 +8122,7 @@ pub(crate) fn factor_front_partial_in_place(
     };
 
     let simd = active_simd_level();
+    let cancel_scale = cancel_scale_from_tol(small_pivot_tol);
 
     // Fix #3: Scale `small_pivot_tol` relative to the front's max finite entry norm for full
     // scale invariance across tiny (`bcsstm38`, `1e-35`) and huge (`hi2010`, `1e6`) matrices.
@@ -7344,7 +8149,9 @@ pub(crate) fn factor_front_partial_in_place(
 
     // Speed Win #2 (B12): Stack-backed single-column fast path (`n_elim_target == 1`).
     if n_elim_target == 1 {
-        if let Some(res) = try_single_col_fast_path(front, front_size, u, eff_tol, simd) {
+        if let Some(res) =
+            try_single_col_fast_path(front, gamma, front_size, u, eff_tol, cancel_scale, simd)
+        {
             return res;
         }
     }
@@ -7354,76 +8161,104 @@ pub(crate) fn factor_front_partial_in_place(
         return factor_front_small_stack(
             front,
             front_rows,
+            gamma,
             front_size,
             n_elim_target,
             is_root,
             strategy,
             u,
-            eff_tol,
+            small_pivot_tol,
             static_reg,
-            simd,
+            pivot_hint,
         );
     }
 
     let mut guard = ScratchGuard::take();
 
     // Speed Win #2 + #1 (B12 PureDefinite + B01 NB_OUTER): Zero-swap definite fast path when
-    // all initial diagonals in `0..n_elim_target` are finite, > eff_tol, and same-sign.
-    let mut st =
-        if let Some(sign) = check_all_diag_same_sign(front, front_size, n_elim_target, eff_tol) {
-            match try_pure_definite_no_swap(
-                front,
-                &mut guard.0,
-                front_size,
-                n_elim_target,
-                sign,
-                u,
-                eff_tol,
-                pool,
-                is_nested,
-                simd,
-            ) {
-                Ok(res) => return res,
-                Err((k_done, d_diag_done)) => {
-                    let scratch = guard.into_inner();
-                    FrontState::resume_from_definite(
-                        front,
-                        front_rows,
-                        scratch,
-                        front_size,
-                        n_elim_target,
-                        k_done,
-                        d_diag_done,
-                        sign,
-                        simd,
-                        is_nested,
-                    )
-                }
+    // all initial diagonals in `0..n_elim_target` are finite, > per-pivot tol, and same-sign.
+    let mut used_replay = false;
+    let mut st = if let Some(sign) = check_all_diag_same_sign(
+        front,
+        gamma,
+        front_size,
+        n_elim_target,
+        eff_tol,
+        cancel_scale,
+    ) {
+        match try_pure_definite_no_swap(
+            front,
+            gamma,
+            &mut guard.0,
+            front_size,
+            n_elim_target,
+            sign,
+            u,
+            eff_tol,
+            cancel_scale,
+            pool,
+            is_nested,
+            simd,
+        ) {
+            Ok(res) => return res,
+            Err((k_done, d_diag_done)) => {
+                let scratch = guard.into_inner();
+                FrontState::resume_from_definite(
+                    front,
+                    front_rows,
+                    gamma,
+                    cancel_scale,
+                    scratch,
+                    front_size,
+                    n_elim_target,
+                    k_done,
+                    d_diag_done,
+                    sign,
+                    simd,
+                    is_nested,
+                )
             }
-        } else {
-            let scratch = guard.into_inner();
-            FrontState::new(
-                front,
-                front_rows,
-                scratch,
-                front_size,
-                n_elim_target,
-                simd,
-                is_nested,
-            )
-        };
+        }
+    } else {
+        if let Some(hint) = pivot_hint
+            && hint.pivot_type.len() == n_elim_target
+        {
+            if !hint.col_order.is_empty() && hint.col_order.len() == n_elim_target {
+                apply_local_col_order(front, front_rows, gamma, front_size, hint.col_order);
+            }
+            used_replay = true;
+        }
+        let scratch = guard.into_inner();
+        FrontState::new(
+            front,
+            front_rows,
+            gamma,
+            cancel_scale,
+            scratch,
+            front_size,
+            n_elim_target,
+            simd,
+            is_nested,
+        )
+    };
+
+    if used_replay && let Some(hint) = pivot_hint {
+        st.replay_pivot_hint(n_elim_target, hint.pivot_type, strategy, u, eff_tol, pool);
+    }
 
     // Phase 1: threshold pivoting over `st.k..n_elim_target` (B01 2-level / B12 SubBlockedSqd / B07 KKT V3).
-    let allow_subblocked = !st.use_two_level;
-    st.run_threshold_passes(
-        n_elim_target,
-        strategy,
-        u,
-        eff_tol,
-        static_reg,
-        pool,
-        allow_subblocked,
-    );
+    if st.k < n_elim_target {
+        let allow_subblocked = !st.use_two_level;
+        st.run_threshold_passes(
+            n_elim_target,
+            strategy,
+            u,
+            eff_tol,
+            static_reg,
+            pool,
+            allow_subblocked,
+        );
+    }
 
     // Phase 2 & 3 (root only): eliminate any remaining columns via looser threshold / batch fallback.
     if is_root && st.k < n_elim_target {

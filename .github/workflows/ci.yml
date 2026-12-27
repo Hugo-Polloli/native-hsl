@@ -235,6 +235,7 @@ jobs:
         if: steps.cpu.outputs.can_exec == 'true' && runner.os != 'Windows'
         shell: bash
         run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           cat <<'EOF' > /tmp/native_hsl_c_smoke.c
           #include <math.h>
           #include <stdio.h>
@@ -243,7 +244,7 @@ jobs:
           #include "native_hsl.h"
 
           int main(void) {
-              if (strcmp(native_hsl_version_string(), "1.0.0") != 0) return 9;
+              if (strcmp(native_hsl_version_string(), EXPECTED_VERSION) != 0) return 9;
 
               NativeHslOptions opts;
               if (native_hsl_default_options(&opts) != NATIVE_HSL_OK) return 10;
@@ -299,7 +300,7 @@ jobs:
           }
           EOF
 
-          cc -O2 -Wall -Wextra -Werror -Iinclude /tmp/native_hsl_c_smoke.c \
+          cc -O2 -Wall -Wextra -Werror -DEXPECTED_VERSION="\"${VERSION}\"" -Iinclude /tmp/native_hsl_c_smoke.c \
             -Ltarget/release -lnative_hsl -lm -Wl,-rpath,"$(pwd)/target/release" \
             -o /tmp/native_hsl_c_smoke
           /tmp/native_hsl_c_smoke
@@ -308,6 +309,7 @@ jobs:
         if: steps.cpu.outputs.can_exec == 'true' && runner.os == 'Windows'
         shell: pwsh
         run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $cFile = Join-Path $env:RUNNER_TEMP 'native_hsl_c_smoke.c'
           $exeFile = Join-Path $env:RUNNER_TEMP 'native_hsl_c_smoke.exe'
           @'
@@ -317,7 +319,7 @@ jobs:
           #include "native_hsl.h"
 
           int main(void) {
-              if (strcmp(native_hsl_version_string(), "1.0.0") != 0) return 9;
+              if (strcmp(native_hsl_version_string(), EXPECTED_VERSION) != 0) return 9;
 
               NativeHslOptions opts;
               if (native_hsl_default_options(&opts) != NATIVE_HSL_OK) return 10;
@@ -363,7 +365,7 @@ jobs:
           }
           '@ | Set-Content -Path $cFile -Encoding ASCII
 
-          cl /nologo /O2 /W4 /WX /Iinclude $cFile target\release\native_hsl.dll.lib /Fe:$exeFile
+          cl /nologo /O2 /W4 /WX "/DEXPECTED_VERSION=\"$version\"" /Iinclude $cFile target\release\native_hsl.dll.lib /Fe:$exeFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$(Join-Path (Get-Location) 'target\release');$env:PATH"
           & $exeFile

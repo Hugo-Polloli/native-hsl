@@ -1974,3 +1974,230 @@ fn test_c_abi_smoke_valid_null_and_nan() {
 
     assert_eq!(native_hsl_destroy(handle), NATIVE_HSL_OK);
 }
+
+// ============================================================================
+// 10. Per-Pivot Cancellation Floor & Soundness Regression Tests (v1.0.1)
+// ============================================================================
+
+#[test]
+fn test_per_pivot_cancellation_floor_3x3_and_171_block_compact() {
+    let t = (2.0f64).powi(-13);
+    // Rank-2 3x3 block: [[9, 3, 3t], [3, 1, t], [3t, t, 2t^2]]
+    // Exact inertia: (2, 0, 1). A global front_min guard drops eff_tol below 1e-16 roundoff;
+    // the per-pivot cancellation floor gamma_k cleanly flags the cancelled pivot as zero.
+    let single = SymCscMatrix::from_triplets(
+        3,
+        &[0, 1, 2, 1, 2, 2],
+        &[0, 0, 0, 1, 1, 2],
+        &[9.0, 3.0, 3.0 * t, 1.0, t, 2.0 * t * t],
+    )
+    .unwrap();
+
+    for scaling in [false, true] {
+        for ord in [OrderingStrategy::Natural, OrderingStrategy::Auto] {
+            let mut solver = NativeHslSolver::new(SolverOptions {
+                small_pivot_tol: 1e-15,
+                scaling,
+                ordering: ord,
+                num_threads: 1,
+                max_ir_steps: 0,
+                ..Default::default()
+            });
+            let st = solver.factor(&single).unwrap();
+            assert_eq!(
+                st.inertia,
+                Inertia {
+                    positive: 2,
+                    negative: 0,
+                    zero: 1,
+                },
+                "3x3 cancellation block failed (scaling={scaling}, ord={ord:?})"
+            );
+            let st_ref = solver.refactor_values(&single.values).unwrap();
+            assert_eq!(
+                st_ref.inertia,
+                Inertia {
+                    positive: 2,
+                    negative: 0,
+                    zero: 1,
+                },
+                "3x3 refactor failed (scaling={scaling}, ord={ord:?})"
+            );
+        }
+    }
+
+    // 171 independent 3x3 blocks (n = 513) exercises the compact narrow-band path + refactor replay.
+    let nblocks = 171usize;
+    let n = 3 * nblocks;
+    let mut rows = Vec::with_capacity(6 * nblocks);
+    let mut cols = Vec::with_capacity(6 * nblocks);
+    let mut vals = Vec::with_capacity(6 * nblocks);
+    for b in 0..nblocks {
+        let o = 3 * b;
+        rows.extend_from_slice(&[o, o + 1, o + 2, o + 1, o + 2, o + 2]);
+        cols.extend_from_slice(&[o, o, o, o + 1, o + 1, o + 2]);
+        vals.extend_from_slice(&[9.0, 3.0, 3.0 * t, 1.0, t, 2.0 * t * t]);
+    }
+    let big = SymCscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap();
+
+    for scaling in [false, true] {
+        let mut solver = NativeHslSolver::new(SolverOptions {
+            small_pivot_tol: 1e-15,
+            scaling,
+            ordering: OrderingStrategy::Natural,
+            num_threads: 1,
+            max_ir_steps: 0,
+            ..Default::default()
+        });
+        let st = solver.factor(&big).unwrap();
+        assert_eq!(
+            st.inertia,
+            Inertia {
+                positive: 2 * nblocks,
+                negative: 0,
+                zero: nblocks,
+            },
+            "171-block compact factor failed (scaling={scaling})"
+        );
+        let st_ref = solver.refactor_values(&big.values).unwrap();
+        assert_eq!(
+            st_ref.inertia,
+            Inertia {
+                positive: 2 * nblocks,
+                negative: 0,
+                zero: nblocks,
+            },
+            "171-block compact refactor failed (scaling={scaling})"
+        );
+    }
+}
+
+#[test]
+fn test_licq_duplicate_constraint_kkt_rank_deficiency_suite() {
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn u(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn s(&mut self) -> f64 {
+            2.0 * self.u() - 1.0
+        }
+        fn i(&mut self, n: usize) -> usize {
+            (self.u() * n as f64) as usize % n
+        }
+    }
+
+    let make_licq =
+        |r: &mut XorShift64, n: usize, m: usize, small: f64, big: f64| -> SymCscMatrix {
+            let (mut ri, mut ci, mut v) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..n {
+                ri.push(i);
+                ci.push(i);
+                v.push(if i == 0 { big } else { 1.0 + r.u() });
+            }
+            let mut j = vec![vec![0.0; n]; m];
+            for a in 0..m - 1 {
+                for b in 0..n {
+                    j[a][b] = r.s();
+                }
+            }
+            j[m - 1] = j[0].clone();
+            for a in 0..m {
+                for b in 0..n {
+                    ri.push(n + a);
+                    ci.push(b);
+                    v.push(j[a][b]);
+                }
+            }
+            let s = n + m;
+            ri.push(s);
+            ci.push(s);
+            v.push(small);
+            ri.push(s);
+            ci.push(n + 1);
+            v.push(-1.0);
+            SymCscMatrix::from_triplets(s + 1, &ri, &ci, &v).unwrap()
+        };
+
+    let mut total = 0usize;
+    let mut detected = 0usize;
+    for ord in [OrderingStrategy::Natural, OrderingStrategy::Auto] {
+        for scaling in [false, true] {
+            for big in [1.0, 1e10] {
+                for small in [1.0, 1e-6, 1e-9, 1e-10, 1e-12] {
+                    let mut r = XorShift64(88172645463325252);
+                    for _ in 0..50 {
+                        let n = 6 + r.i(10);
+                        let m = 3 + r.i(3);
+                        let a = make_licq(&mut r, n, m, small, big);
+                        let mut solver = NativeHslSolver::new(SolverOptions {
+                            small_pivot_tol: 1e-15,
+                            scaling,
+                            ordering: ord,
+                            num_threads: 1,
+                            max_ir_steps: 0,
+                            ..Default::default()
+                        });
+                        let st = solver.factor(&a).unwrap();
+                        total += 1;
+                        if st.inertia.zero == 1
+                            && st.inertia.positive == n + 1
+                            && st.inertia.negative == m - 1
+                        {
+                            detected += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rate = detected as f64 / total as f64;
+    assert!(
+        rate >= 0.98,
+        "LICQ rank-deficiency detection rate {detected}/{total} ({:.2}%) < 98%",
+        rate * 100.0
+    );
+}
+
+#[test]
+fn test_solve_plan_factor_id_mismatch_safe_fallback() {
+    use native_hsl::numeric::multifrontal::factor_multifrontal;
+    use native_hsl::numeric::solve::{SolvePlan, SolveWorkspace, solve_in_place_par_ws};
+    use native_hsl::parallel::dag_pool::DagThreadPool;
+    use native_hsl::symbolic::analyze;
+
+    let mat_a = build_kkt_matrix(20, 10, false, false, 9101);
+    let mat_b = build_kkt_matrix(40, 20, false, false, 9102);
+    let opts = SolverOptions {
+        num_threads: 2,
+        ..Default::default()
+    };
+
+    let pool = DagThreadPool::new(2);
+    let sym_a = analyze(&mat_a, &opts).unwrap();
+    let fac_a = factor_multifrontal(&mat_a, &sym_a, &opts, &pool).unwrap();
+    let sym_b = analyze(&mat_b, &opts).unwrap();
+    let fac_b = factor_multifrontal(&mat_b, &sym_b, &opts, &pool).unwrap();
+
+    // Build a SolvePlan for `fac_b` (n=60) and pass it with `fac_a` (n=30).
+    let wrong_plan = SolvePlan::build(&fac_b, &sym_b, 2);
+    let mut ws = SolveWorkspace::for_factor(&fac_a);
+
+    let x_true: Vec<f64> = (0..mat_a.n).map(|i| (i as f64 * 0.17).sin()).collect();
+    let mut rhs = vec![0.0; mat_a.n];
+    mat_a.spmv(&x_true, &mut rhs);
+
+    solve_in_place_par_ws(&fac_a, &sym_a, &mut rhs, &pool, Some(&wrong_plan), &mut ws);
+    let berr = scaled_backward_error(&mat_a, &rhs, &{
+        let mut b = vec![0.0; mat_a.n];
+        mat_a.spmv(&x_true, &mut b);
+        b
+    });
+    assert!(
+        berr < 1e-12,
+        "mismatched SolvePlan fallback failed: berr={berr:.3e}"
+    );
+}

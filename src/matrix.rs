@@ -740,6 +740,125 @@ impl SymCscMatrix {
         self.compute_equilibrate_scale_impl(max_iters, tol, Some(pool))
     }
 
+    /// Fast zero-allocation verification (and definite-diagonal Ruiz polish) of a cached
+    /// symmetric scaling vector from a previous IPM iteration on the same sparsity pattern.
+    ///
+    /// Returns `true` if `scale` is already well-equilibrated on `self` (every active row's
+    /// scaled infinity norm lies in `[0.25, 4.0]`), or on definite-diagonal matrices becomes
+    /// well-equilibrated after up to 2 power-of-2 Ruiz polish sweeps. On indefinite /
+    /// zero-diagonal KKT saddle-point systems where active-set barrier terms shift sharply,
+    /// unguarded Ruiz polish is never applied; if `sweep == 0` drifts outside `[0.25, 4.0]`,
+    /// this returns `false` so the caller runs full MC64 / guarded KKT equilibration.
+    pub(crate) fn verify_or_polish_cached_scale(
+        &self,
+        scale: &mut [f64],
+        row_inf: &mut Vec<f64>,
+    ) -> bool {
+        let n = self.n;
+        if n == 0 || scale.len() != n || self.values.is_empty() {
+            return false;
+        }
+        if row_inf.len() < n {
+            row_inf.resize(n, 0.0);
+        }
+        let rinf = &mut row_inf[..n];
+        let col_ptr = &self.col_ptr;
+        let row_idx = &self.row_idx;
+        let values = &self.values;
+
+        let mut pos_diag = 0usize;
+        let mut neg_diag = 0usize;
+        let mut zero_diag = 0usize;
+        for j in 0..n {
+            let start = unsafe { *col_ptr.get_unchecked(j) };
+            let end = unsafe { *col_ptr.get_unchecked(j + 1) };
+            if start < end && unsafe { *row_idx.get_unchecked(start) } == j {
+                let d = unsafe { *values.get_unchecked(start) };
+                if d > SCALE_MIN_NORM && d.is_finite() {
+                    pos_diag += 1;
+                } else if d < -SCALE_MIN_NORM && d.is_finite() {
+                    neg_diag += 1;
+                } else {
+                    zero_diag += 1;
+                }
+            } else {
+                zero_diag += 1;
+            }
+        }
+        let is_definite_diag = zero_diag == 0 && !(pos_diag > 0 && neg_diag > 0);
+        let max_sweeps = if is_definite_diag { 3usize } else { 1usize };
+
+        for sweep in 0..max_sweeps {
+            rinf.fill(0.0);
+            for j in 0..n {
+                let sj = unsafe { *scale.get_unchecked(j) };
+                if !sj.is_finite() || sj <= 0.0 {
+                    return false;
+                }
+                let start = unsafe { *col_ptr.get_unchecked(j) };
+                let end = unsafe { *col_ptr.get_unchecked(j + 1) };
+                let mut col_max = unsafe { *rinf.get_unchecked(j) };
+                for k in start..end {
+                    let i = unsafe { *row_idx.get_unchecked(k) };
+                    let si = unsafe { *scale.get_unchecked(i) };
+                    let v = (unsafe { *values.get_unchecked(k) } * (si * sj)).abs();
+                    if !v.is_finite() {
+                        return false;
+                    }
+                    if v > col_max {
+                        col_max = v;
+                    }
+                    if i != j {
+                        let ri = unsafe { *rinf.get_unchecked(i) };
+                        if v > ri {
+                            unsafe {
+                                *rinf.get_unchecked_mut(i) = v;
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    *rinf.get_unchecked_mut(j) = col_max;
+                }
+            }
+
+            let mut min_r = f64::INFINITY;
+            let mut max_r = 0.0f64;
+            for &r in rinf.iter() {
+                if r > SCALE_MIN_NORM {
+                    if r < min_r {
+                        min_r = r;
+                    }
+                    if r > max_r {
+                        max_r = r;
+                    }
+                }
+            }
+            if max_r == 0.0 {
+                return true;
+            }
+            if min_r >= 0.25 && max_r <= 4.0 {
+                return true;
+            }
+            if sweep + 1 >= max_sweeps || (sweep == 0 && (min_r < 1e-12 || max_r > 1e12)) {
+                return false;
+            }
+            for i in 0..n {
+                let r = rinf[i];
+                if r > SCALE_MIN_NORM && r.is_finite() {
+                    let s_new =
+                        round_pow2_scale((scale[i] / r.sqrt()).clamp(SCALE_MIN_VAL, SCALE_MAX_VAL));
+                    scale[i] = if s_new.is_finite() && s_new > 0.0 {
+                        s_new
+                    } else {
+                        1.0
+                    };
+                }
+            }
+        }
+        false
+    }
+
     /// Parallel value-only variant of [`Self::ruiz_equilibrate`] returning `(scale, scaled_values)`
     /// without cloning `col_ptr` or `row_idx`.
     ///

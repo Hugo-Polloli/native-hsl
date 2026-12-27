@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(NativeHSL
-    VERSION 1.0.0
+    VERSION 1.0.1
     DESCRIPTION "C++20 RAII wrapper and Eigen3 SparseSolverBase adapter for native-hsl"
     LANGUAGES CXX
 )

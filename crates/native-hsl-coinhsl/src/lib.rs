@@ -74,8 +74,12 @@ pub mod ma27 {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use native_hsl::numeric::multifrontal::{NumericFactor, factor_multifrontal};
-    use native_hsl::numeric::solve::{solve_in_place, solve_with_ir};
+    use native_hsl::numeric::multifrontal::{
+        FactorBufferRecycle, NumericFactor, factor_multifrontal_reuse,
+    };
+    use native_hsl::numeric::solve::{
+        SolvePlan, SolveWorkspace, solve_in_place_par_ws, solve_with_ir_par_ws,
+    };
     use native_hsl::symbolic::analyze;
     use native_hsl::{SolverOptions, SymCscMatrix, SymbolicAnalysis};
 
@@ -88,7 +92,7 @@ pub mod ma27 {
     pub(crate) const FAC_HANDLE_MAGIC: i32 = 0x4E48_27BD_u32 as i32;
 
     /// Maximum number of simultaneously live MA27 symbolic/numeric handles before LRU eviction.
-    const MAX_LIVE_SESSIONS: usize = 1024;
+    const MAX_LIVE_SESSIONS: usize = 4096;
 
     /// Exact CoinHSL MA27ID default `ICNTL(1..30)` values.
     const DEFAULT_ICNTL: [i32; 30] = [
@@ -130,11 +134,24 @@ pub mod ma27 {
     /// Status code written to `INFO(1)` if a Rust panic is ever caught at the FFI boundary.
     const MA27_ERR_PANIC: i32 = -99;
 
+    #[derive(Default)]
+    struct Ma27RecycleBundle {
+        factor_recycle: FactorBufferRecycle,
+        solve_ws: SolveWorkspace,
+        cached_matrix: Option<SymCscMatrix>,
+        cached_solve_plan: Option<SolvePlan>,
+    }
+
     struct Ma27SymbolicState {
         pattern_n: usize,
+        saved_irn: Vec<i32>,
+        saved_icn: Vec<i32>,
         pattern_col_ptr: Vec<usize>,
         pattern_row_idx: Vec<usize>,
+        triplet_to_csc: Vec<u32>,
+        out_of_range: usize,
         symbolic: SymbolicAnalysis,
+        recycle: Mutex<Ma27RecycleBundle>,
     }
 
     struct Ma27NumericState {
@@ -142,11 +159,13 @@ pub mod ma27 {
         numeric: NumericFactor,
         cached_matrix: SymCscMatrix,
         opts: SolverOptions,
+        solve_plan: OnceLock<SolvePlan>,
     }
 
     struct RegistrySlot<T> {
         generation: u16,
         owner_addr: usize,
+        owner_end: usize,
         last_used: u64,
         value: Option<Arc<T>>,
     }
@@ -197,6 +216,11 @@ pub mod ma27 {
             if g == 0 { 1 } else { g }
         }
 
+        #[inline]
+        fn ranges_overlap(a0: usize, a1: usize, b0: usize, b1: usize) -> bool {
+            a0 < b1 && b0 < a1
+        }
+
         fn get(&mut self, pair: [i32; 2]) -> Option<Arc<T>> {
             let (idx, epoch) = self.decode_pair(pair)?;
             let tick = self.next_tick();
@@ -209,13 +233,65 @@ pub mod ma27 {
             Some(val)
         }
 
+        /// Remove and return the first live entry whose caller buffer range overlaps
+        /// `[owner_addr, owner_addr + byte_len)` (invalidating all overlapping dead entries).
+        fn take_overlapping(&mut self, owner_addr: usize, byte_len: usize) -> Option<Arc<T>> {
+            let owner_end = owner_addr.saturating_add(byte_len.max(1));
+            let mut first = None;
+            for slot in &mut self.slots {
+                if slot.value.is_some()
+                    && Self::ranges_overlap(slot.owner_addr, slot.owner_end, owner_addr, owner_end)
+                {
+                    slot.generation = Self::next_generation(slot.generation);
+                    slot.owner_addr = 0;
+                    slot.owner_end = 0;
+                    let old = slot.value.take();
+                    if first.is_none() {
+                        first = old;
+                    }
+                }
+            }
+            first
+        }
+
         fn insert_or_replace(
             &mut self,
             reuse_hint: Option<[i32; 2]>,
             owner_addr: usize,
+            byte_len: usize,
             value: Arc<T>,
         ) -> [i32; 2] {
             let tick = self.next_tick();
+            let owner_end = owner_addr.saturating_add(byte_len.max(1));
+
+            // Reclaim any live slots whose backing memory range overlaps this caller buffer
+            // (same buffer being re-analyzed/re-factored or OS-reused heap memory from a prior
+            // destroyed IPOPT instance whose buffer was zero-initialized).
+            let mut reclaimed_idx: Option<usize> = None;
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                if slot.value.is_some()
+                    && Self::ranges_overlap(slot.owner_addr, slot.owner_end, owner_addr, owner_end)
+                {
+                    slot.generation = Self::next_generation(slot.generation);
+                    slot.owner_addr = 0;
+                    slot.owner_end = 0;
+                    slot.value = None;
+                    if reclaimed_idx.is_none() {
+                        reclaimed_idx = Some(idx);
+                    }
+                }
+            }
+
+            if let Some(idx) = reclaimed_idx {
+                let slot = &mut self.slots[idx];
+                let g = Self::next_generation(slot.generation);
+                slot.generation = g;
+                slot.owner_addr = owner_addr;
+                slot.owner_end = owner_end;
+                slot.last_used = tick;
+                slot.value = Some(value);
+                return self.encode_pair(idx, g);
+            }
 
             if let Some(hint) = reuse_hint
                 && let Some((idx, epoch)) = self.decode_pair(hint)
@@ -226,6 +302,7 @@ pub mod ma27 {
             {
                 let g = Self::next_generation(slot.generation);
                 slot.generation = g;
+                slot.owner_end = owner_end;
                 slot.value = Some(value);
                 slot.last_used = tick;
                 return self.encode_pair(idx, g);
@@ -236,6 +313,7 @@ pub mod ma27 {
                 let g = Self::next_generation(slot.generation);
                 slot.generation = g;
                 slot.owner_addr = owner_addr;
+                slot.owner_end = owner_end;
                 slot.last_used = tick;
                 slot.value = Some(value);
                 return self.encode_pair(idx, g);
@@ -246,6 +324,7 @@ pub mod ma27 {
                 self.slots.push(RegistrySlot {
                     generation: 1,
                     owner_addr,
+                    owner_end,
                     last_used: tick,
                     value: Some(value),
                 });
@@ -263,6 +342,7 @@ pub mod ma27 {
             let g = Self::next_generation(slot.generation);
             slot.generation = g;
             slot.owner_addr = owner_addr;
+            slot.owner_end = owner_end;
             slot.last_used = tick;
             slot.value = Some(value);
             self.encode_pair(lru_idx, g)
@@ -305,8 +385,24 @@ pub mod ma27 {
         }
     }
 
+    #[inline]
+    fn set_info_err_keep_tail(info: *mut i32, code: i32, detail: i32) {
+        if !info.is_null() {
+            unsafe {
+                let s = slice::from_raw_parts_mut(info, 2);
+                s[0] = code;
+                s[1] = detail;
+            }
+        }
+    }
+
     fn options_from_cntl(cntl: Option<&[f64]>) -> (SolverOptions, bool) {
-        let mut opts = SolverOptions::default();
+        let mut opts = SolverOptions {
+            small_pivot_tol: 1e-15,
+            max_ir_steps: 0,
+            num_threads: global_pool().num_threads(),
+            ..SolverOptions::default()
+        };
         let mut definite_mode = false;
         if let Some(c) = cntl {
             if !c.is_empty() && c[0].is_finite() {
@@ -325,41 +421,119 @@ pub mod ma27 {
         (opts, definite_mode)
     }
 
+    fn build_pattern_from_fortran_triplets(
+        n: usize,
+        irn: &[i32],
+        icn: &[i32],
+    ) -> (Vec<usize>, Vec<usize>, Vec<u32>, usize) {
+        let nz = irn.len();
+        let mut triplet_to_csc = vec![u32::MAX; nz];
+        if n == 0 || nz == 0 {
+            let out_of_range = if n == 0 { nz } else { 0 };
+            return (vec![0; n + 1], Vec::new(), triplet_to_csc, out_of_range);
+        }
+
+        let n_i64 = n as i64;
+        let mut counts = vec![0usize; n];
+        let mut out_of_range = 0usize;
+        let mut valid_count = 0usize;
+
+        for k in 0..nz {
+            let r1 = irn[k] as i64;
+            let c1 = icn[k] as i64;
+            if r1 < 1 || r1 > n_i64 || c1 < 1 || c1 > n_i64 {
+                out_of_range += 1;
+                continue;
+            }
+            let r0 = (r1 - 1) as usize;
+            let c0 = (c1 - 1) as usize;
+            counts[r0.min(c0)] += 1;
+            valid_count += 1;
+        }
+
+        if valid_count == 0 {
+            return (vec![0; n + 1], Vec::new(), triplet_to_csc, out_of_range);
+        }
+
+        let mut raw_ptr = vec![0usize; n + 1];
+        for j in 0..n {
+            raw_ptr[j + 1] = raw_ptr[j] + counts[j];
+        }
+
+        let mut cursor = raw_ptr[..n].to_vec();
+        let mut buckets: Vec<(usize, usize)> = vec![(0, 0); valid_count];
+        for k in 0..nz {
+            let r1 = irn[k] as i64;
+            let c1 = icn[k] as i64;
+            if r1 < 1 || r1 > n_i64 || c1 < 1 || c1 > n_i64 {
+                continue;
+            }
+            let r0 = (r1 - 1) as usize;
+            let c0 = (c1 - 1) as usize;
+            let (row, col) = if r0 >= c0 { (r0, c0) } else { (c0, r0) };
+            let dst = cursor[col];
+            buckets[dst] = (row, k);
+            cursor[col] = dst + 1;
+        }
+
+        let mut col_ptr = vec![0usize; n + 1];
+        let mut row_idx = Vec::with_capacity(valid_count);
+
+        for j in 0..n {
+            let start = raw_ptr[j];
+            let end = raw_ptr[j + 1];
+            let slice = &mut buckets[start..end];
+            if slice.len() > 1 {
+                slice.sort_unstable_by_key(|&(r, _)| r);
+            }
+            let mut idx = 0;
+            while idx < slice.len() {
+                let r = slice[idx].0;
+                let csc_pos = row_idx.len() as u32;
+                row_idx.push(r);
+                triplet_to_csc[slice[idx].1] = csc_pos;
+                idx += 1;
+                while idx < slice.len() && slice[idx].0 == r {
+                    triplet_to_csc[slice[idx].1] = csc_pos;
+                    idx += 1;
+                }
+            }
+            col_ptr[j + 1] = row_idx.len();
+        }
+
+        row_idx.shrink_to_fit();
+        (col_ptr, row_idx, triplet_to_csc, out_of_range)
+    }
+
     fn build_matrix_from_fortran_triplets(
         n: usize,
         irn: &[i32],
         icn: &[i32],
         vals: Option<&[f64]>,
     ) -> Result<(SymCscMatrix, usize), i32> {
-        let nz = irn.len();
-        let mut rows = Vec::with_capacity(nz);
-        let mut cols = Vec::with_capacity(nz);
-        let mut clean_vals = Vec::with_capacity(nz);
-        let mut out_of_range = 0usize;
-
-        for k in 0..nz {
-            let r = irn[k];
-            let c = icn[k];
-            if r < 1 || c < 1 || (r as usize) > n || (c as usize) > n {
-                out_of_range += 1;
-                continue;
-            }
-            let v = match vals {
-                Some(vs) => {
+        let (col_ptr, row_idx, triplet_to_csc, out_of_range) =
+            build_pattern_from_fortran_triplets(n, irn, icn);
+        let nnz_lower = row_idx.len();
+        let mut clean_vals = if vals.is_some() {
+            vec![0.0f64; nnz_lower]
+        } else {
+            vec![1.0f64; nnz_lower]
+        };
+        if let Some(vs) = vals {
+            for (k, &dst) in triplet_to_csc.iter().enumerate() {
+                if dst != u32::MAX {
                     let x = vs[k];
                     if !x.is_finite() {
                         return Err(-7);
                     }
-                    x
+                    clean_vals[dst as usize] += x;
                 }
-                None => 1.0,
-            };
-            rows.push((r - 1) as usize);
-            cols.push((c - 1) as usize);
-            clean_vals.push(v);
+            }
+            if clean_vals.iter().any(|v| !v.is_finite()) {
+                return Err(-7);
+            }
         }
-
-        let mat = SymCscMatrix::from_triplets(n, &rows, &cols, &clean_vals).map_err(|_| -7)?;
+        let mat = SymCscMatrix::from_lower_csc(n, col_ptr, row_idx, clean_vals).map_err(|_| -7)?;
         Ok((mat, out_of_range))
     }
 
@@ -452,10 +626,18 @@ pub mod ma27 {
             };
 
             let (opts, _) = options_from_cntl(cntl);
-            let (mat, out_of_range) = match build_matrix_from_fortran_triplets(n, irn, icn, None) {
-                Ok(res) => res,
-                Err(code) => {
-                    set_info_err(info_ptr, code, 0);
+            let (col_ptr, row_idx, triplet_to_csc, out_of_range) =
+                build_pattern_from_fortran_triplets(n, irn, icn);
+            let nnz_lower = row_idx.len();
+            let mat = match SymCscMatrix::from_lower_csc(
+                n,
+                col_ptr.clone(),
+                row_idx.clone(),
+                vec![1.0; nnz_lower],
+            ) {
+                Ok(m) => m,
+                Err(_) => {
+                    set_info_err(info_ptr, -7, 0);
                     return;
                 }
             };
@@ -479,9 +661,14 @@ pub mod ma27 {
 
             let sym_state = Arc::new(Ma27SymbolicState {
                 pattern_n: mat.n,
-                pattern_col_ptr: mat.col_ptr,
-                pattern_row_idx: mat.row_idx,
+                saved_irn: irn.to_vec(),
+                saved_icn: icn.to_vec(),
+                pattern_col_ptr: col_ptr,
+                pattern_row_idx: row_idx,
+                triplet_to_csc,
+                out_of_range,
                 symbolic: sym,
+                recycle: Mutex::new(Ma27RecycleBundle::default()),
             });
 
             let ikeep = unsafe { slice::from_raw_parts_mut(ikeep_ptr, 3 * n) };
@@ -490,10 +677,11 @@ pub mod ma27 {
             } else {
                 None
             };
+            let ikeep_bytes = (3 * n).saturating_mul(std::mem::size_of::<i32>());
 
             let token = {
                 let mut reg = sym_registry().lock().unwrap_or_else(|e| e.into_inner());
-                reg.insert_or_replace(reuse_hint, ikeep_ptr as usize, sym_state)
+                reg.insert_or_replace(reuse_hint, ikeep_ptr as usize, ikeep_bytes, sym_state)
             };
 
             ikeep[0] = token[0];
@@ -608,15 +796,6 @@ pub mod ma27 {
             };
             let (opts, definite_mode) = options_from_cntl(cntl);
 
-            let (mat, out_of_range) =
-                match build_matrix_from_fortran_triplets(n, irn, icn, Some(a_vals)) {
-                    Ok(res) => res,
-                    Err(code) => {
-                        set_info_err(info_ptr, code, 0);
-                        return;
-                    }
-                };
-
             let ikeep_head = unsafe {
                 let s = slice::from_raw_parts(ikeep_ptr, 2);
                 [s[0], s[1]]
@@ -625,6 +804,14 @@ pub mod ma27 {
                 let s = slice::from_raw_parts(iw_ptr, 2);
                 [s[0], s[1]]
             };
+            let iw_bytes = (liw_i32 as usize).saturating_mul(std::mem::size_of::<i32>());
+
+            // Reclaim any prior numeric factor stored at this `iw` range BEFORE factoring so
+            // `Arc::try_unwrap` can recycle its factor buffers & CSC storage with zero allocations.
+            let prev_num = {
+                let mut reg = fac_registry().lock().unwrap_or_else(|e| e.into_inner());
+                reg.take_overlapping(iw_ptr as usize, iw_bytes)
+            };
 
             // Look up symbolic analysis from the symbolic registry without mutating it.
             let cached_sym = {
@@ -632,55 +819,150 @@ pub mod ma27 {
                 reg.get(ikeep_head)
             };
 
-            let sym_state = match cached_sym {
-                Some(sym)
-                    if sym.pattern_n == mat.n
-                        && sym.pattern_col_ptr == mat.col_ptr
-                        && sym.pattern_row_idx == mat.row_idx =>
-                {
-                    sym
+            let mut prev_zero_delays = false;
+            if let Some(prev_arc) = prev_num
+                && let Ok(prev) = Arc::try_unwrap(prev_arc)
+            {
+                prev_zero_delays = prev.numeric.stats.num_delayed_pivots == 0;
+                if let Ok(mut bundle) = prev.sym.recycle.lock() {
+                    bundle.factor_recycle.stash_numeric(prev.numeric);
+                    if prev.cached_matrix.n == prev.sym.pattern_n {
+                        bundle.cached_matrix = Some(prev.cached_matrix);
+                    }
+                    if prev_zero_delays {
+                        bundle.cached_solve_plan = prev.solve_plan.into_inner();
+                    } else {
+                        bundle.cached_solve_plan = None;
+                    }
                 }
-                _ => match analyze(&mat, &opts) {
+            }
+
+            // Fast O(nz) pattern match against cached symbolic triplet-to-CSC map (avoids O(nz log nz)
+            // sort/dedup on every IPOPT iteration when `(irn, icn)` is unchanged).
+            let (sym_state, mat, out_of_range, pattern_verified) = if let Some(sym) = cached_sym
+                && sym.pattern_n == n
+                && sym.saved_irn.len() == nz
+                && sym.saved_irn.as_slice() == irn
+                && sym.saved_icn.as_slice() == icn
+            {
+                let nnz_lower = sym.pattern_row_idx.len();
+                let mut mat = {
+                    let mut bundle = sym.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                    bundle.cached_matrix.take()
+                }
+                .filter(|m| m.n == n && m.values.len() == nnz_lower)
+                .unwrap_or_else(|| {
+                    SymCscMatrix::from_lower_csc(
+                        n,
+                        sym.pattern_col_ptr.clone(),
+                        sym.pattern_row_idx.clone(),
+                        vec![0.0f64; nnz_lower],
+                    )
+                    .expect("cached MA27 CSC pattern is valid")
+                });
+                mat.values.fill(0.0);
+                for (k, &dst) in sym.triplet_to_csc.iter().enumerate() {
+                    if dst != u32::MAX {
+                        let x = a_vals[k];
+                        if !x.is_finite() {
+                            set_info_err(info_ptr, -7, 0);
+                            return;
+                        }
+                        mat.values[dst as usize] += x;
+                    }
+                }
+                if mat.values.iter().any(|v| !v.is_finite()) {
+                    set_info_err(info_ptr, -7, 0);
+                    return;
+                }
+                let oor = sym.out_of_range;
+                (sym, mat, oor, true)
+            } else {
+                let (mat, out_of_range) =
+                    match build_matrix_from_fortran_triplets(n, irn, icn, Some(a_vals)) {
+                        Ok(res) => res,
+                        Err(code) => {
+                            set_info_err(info_ptr, code, 0);
+                            return;
+                        }
+                    };
+                let sym_state = match analyze(&mat, &opts) {
                     Ok(sym) => Arc::new(Ma27SymbolicState {
                         pattern_n: mat.n,
+                        saved_irn: irn.to_vec(),
+                        saved_icn: icn.to_vec(),
                         pattern_col_ptr: mat.col_ptr.clone(),
                         pattern_row_idx: mat.row_idx.clone(),
+                        triplet_to_csc: Vec::new(),
+                        out_of_range,
                         symbolic: sym,
+                        recycle: Mutex::new(Ma27RecycleBundle::default()),
                     }),
                     Err(_) => {
                         set_info_err(info_ptr, -7, 0);
                         return;
                     }
-                },
+                };
+                (sym_state, mat, out_of_range, false)
             };
 
             let pool = global_pool();
-            let num = match factor_multifrontal(&mat, &sym_state.symbolic, &opts, pool) {
-                Ok(nf) => nf,
-                Err(_) => {
-                    unsafe {
-                        let iw = slice::from_raw_parts_mut(iw_ptr, liw_i32 as usize);
-                        iw[0] = 0;
-                        iw[1] = 0;
+            let (num, recycled_plan) = {
+                let mut bundle = sym_state.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                let res = factor_multifrontal_reuse(
+                    &mat,
+                    &sym_state.symbolic,
+                    &opts,
+                    pool,
+                    &mut bundle.factor_recycle,
+                    pattern_verified,
+                    true,
+                );
+                match res {
+                    Ok(nf) => {
+                        let plan = if prev_zero_delays && nf.stats.num_delayed_pivots == 0 {
+                            bundle.cached_solve_plan.take()
+                        } else {
+                            bundle.cached_solve_plan = None;
+                            None
+                        };
+                        (nf, plan)
                     }
-                    set_info_err(info_ptr, -7, 0);
-                    return;
+                    Err(_) => {
+                        bundle.cached_solve_plan = None;
+                        unsafe {
+                            let iw = slice::from_raw_parts_mut(iw_ptr, liw_i32 as usize);
+                            iw[0] = 0;
+                            iw[1] = 0;
+                        }
+                        set_info_err(info_ptr, -7, 0);
+                        return;
+                    }
                 }
             };
 
             let stats = num.stats.clone();
+            let solve_plan = match recycled_plan {
+                Some(p) => {
+                    let cell = OnceLock::new();
+                    let _ = cell.set(p);
+                    cell
+                }
+                None => OnceLock::new(),
+            };
             let num_state = Arc::new(Ma27NumericState {
                 sym: sym_state,
                 numeric: num,
                 cached_matrix: mat,
                 opts,
+                solve_plan,
             });
 
-            // Store numeric factor in the separate factor registry keyed by `iw` buffer address,
+            // Store numeric factor in the separate factor registry keyed by `iw` buffer range,
             // so factoring A1 into iw1 and A2 into iw2 using the same ikeep never overwrites iw1.
             let fac_token = {
                 let mut reg = fac_registry().lock().unwrap_or_else(|e| e.into_inner());
-                reg.insert_or_replace(Some(iw_head), iw_ptr as usize, num_state)
+                reg.insert_or_replace(Some(iw_head), iw_ptr as usize, iw_bytes, num_state)
             };
 
             unsafe {
@@ -743,20 +1025,21 @@ pub mod ma27 {
         info_ptr: *mut i32,
     ) {
         ma27_guard(info_ptr, || {
-            zero_info(info_ptr);
+            // Preserve caller's INFO(3..20) (e.g. INFO(15) = NEGEV from ma27bd_): only update
+            // INFO(1) (and INFO(2) on error), matching CoinHSL MA27CD semantics.
             if n_ptr.is_null() || iw_ptr.is_null() || liw_ptr.is_null() || rhs_ptr.is_null() {
-                set_info_err(info_ptr, -1, 0);
+                set_info_err_keep_tail(info_ptr, -1, 0);
                 return;
             }
 
             let n_i32 = unsafe { *n_ptr };
             let liw_i32 = unsafe { *liw_ptr };
             if n_i32 < 1 {
-                set_info_err(info_ptr, -1, n_i32);
+                set_info_err_keep_tail(info_ptr, -1, n_i32);
                 return;
             }
             if liw_i32 < 2 {
-                set_info_err(info_ptr, -3, 2);
+                set_info_err_keep_tail(info_ptr, -3, 2);
                 return;
             }
 
@@ -771,42 +1054,59 @@ pub mod ma27 {
                 reg.get(iw_head)
             };
             let Some(num_state) = num_state else {
-                set_info_err(info_ptr, -1, 0);
+                set_info_err_keep_tail(info_ptr, -1, 0);
                 return;
             };
 
             let sym = &num_state.sym.symbolic;
             let num = &num_state.numeric;
             if sym.n != n || num.n != n {
-                set_info_err(info_ptr, -1, n_i32);
+                set_info_err_keep_tail(info_ptr, -1, n_i32);
                 return;
             }
 
             let rhs = unsafe { slice::from_raw_parts_mut(rhs_ptr, n) };
             if rhs.iter().any(|v| !v.is_finite()) {
-                set_info_err(info_ptr, -7, 0);
+                set_info_err_keep_tail(info_ptr, -7, 0);
                 return;
             }
 
+            let pool = global_pool();
+            let plan = num_state
+                .solve_plan
+                .get_or_init(|| SolvePlan::build(num, sym, pool.num_threads()));
+
+            let mut local_ws;
+            let mut locked_bundle = num_state.sym.recycle.try_lock().ok();
+            let ws: &mut SolveWorkspace = match locked_bundle.as_mut() {
+                Some(b) => &mut b.solve_ws,
+                None => {
+                    local_ws = SolveWorkspace::new();
+                    &mut local_ws
+                }
+            };
+
             if num_state.opts.max_ir_steps > 0 {
                 let mut x = vec![0.0f64; n];
-                let _ = solve_with_ir(
+                let _ = solve_with_ir_par_ws(
                     &num_state.cached_matrix,
                     num,
                     sym,
                     rhs,
                     &mut x,
                     &num_state.opts,
+                    pool,
+                    Some(plan),
+                    ws,
                 );
                 rhs.copy_from_slice(&x);
             } else {
-                solve_in_place(num, sym, rhs);
+                solve_in_place_par_ws(num, sym, rhs, pool, Some(plan), ws);
             }
 
             if !info_ptr.is_null() {
                 unsafe {
-                    let info = slice::from_raw_parts_mut(info_ptr, 20);
-                    info[0] = 0;
+                    *info_ptr = 0;
                 }
             }
         });
@@ -1253,18 +1553,34 @@ pub mod ma57 {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use native_hsl::numeric::multifrontal::{NumericFactor, factor_multifrontal};
-    use native_hsl::numeric::solve::{compute_backward_error, solve_in_place, solve_with_ir};
+    use native_hsl::numeric::compact::{
+        backward_sub_compact, diag_sub_compact, forward_sub_compact,
+    };
+    use native_hsl::numeric::multifrontal::{
+        FactorBufferRecycle, NumericFactor, factor_multifrontal_reuse,
+    };
+    use native_hsl::numeric::solve::{
+        SolvePlan, SolveWorkspace, compute_backward_error, solve_batch_in_place_with_plan,
+        solve_in_place_par_ws, solve_with_ir_par_ws,
+    };
     use native_hsl::symbolic;
     use native_hsl::symbolic::assembly::SymbolicAnalysis;
     use native_hsl::{OrderingStrategy, PivotStrategy, SolverOptions, SymCscMatrix};
 
     use crate::global_pool;
 
-    const MAX_REGISTRY_SLOTS: usize = 256;
+    const MAX_REGISTRY_SLOTS: usize = 4096;
     const SYM_MAGIC: i32 = 0x4E48_5359; // "NHSY"
     const FAC_MAGIC: i32 = 0x4E48_4641; // "NHFA"
     const CHECKSUM_MIX: u32 = 0x9E37_79B9;
+
+    #[derive(Default)]
+    struct Ma57RecycleBundle {
+        factor_recycle: FactorBufferRecycle,
+        solve_ws: SolveWorkspace,
+        cached_matrix: Option<SymCscMatrix>,
+        cached_solve_plan: Option<SolvePlan>,
+    }
 
     struct SymbolicState {
         n: usize,
@@ -1275,6 +1591,7 @@ pub mod ma57 {
         analysis: SymbolicAnalysis,
         nemin: usize,
         est_flops: f64,
+        recycle: Mutex<Ma57RecycleBundle>,
     }
 
     struct NumericState {
@@ -1282,11 +1599,13 @@ pub mod ma57 {
         factor: NumericFactor,
         matrix: SymCscMatrix,
         opts: SolverOptions,
+        solve_plan: OnceLock<SolvePlan>,
     }
 
     struct RegistrySlot<T> {
         generation: u32,
         owner_addr: usize,
+        owner_end: usize,
         last_used: u64,
         value: Option<Arc<T>>,
     }
@@ -1300,21 +1619,17 @@ pub mod ma57 {
 
     impl<T> HandleRegistry<T> {
         fn new(magic: i32) -> Self {
-            let mut slots = Vec::with_capacity(MAX_REGISTRY_SLOTS);
-            for _ in 0..MAX_REGISTRY_SLOTS {
-                slots.push(RegistrySlot {
-                    generation: 0,
-                    owner_addr: 0,
-                    last_used: 0,
-                    value: None,
-                });
-            }
             Self {
                 magic,
                 next_gen: 1,
                 tick: 1,
-                slots,
+                slots: Vec::with_capacity(64),
             }
+        }
+
+        #[inline]
+        fn ranges_overlap(a0: usize, a1: usize, b0: usize, b1: usize) -> bool {
+            a0 < b1 && b0 < a1
         }
 
         #[inline]
@@ -1360,41 +1675,101 @@ pub mod ma57 {
             g
         }
 
-        fn insert(&mut self, buf: &mut [i32], owner_addr: usize, value: Arc<T>) {
+        fn take_overlapping(&mut self, owner_addr: usize, byte_len: usize) -> Option<Arc<T>> {
+            let owner_end = owner_addr.saturating_add(byte_len.max(1));
+            let mut first = None;
+            for slot in &mut self.slots {
+                if slot.value.is_some()
+                    && Self::ranges_overlap(slot.owner_addr, slot.owner_end, owner_addr, owner_end)
+                {
+                    slot.generation = 0;
+                    slot.owner_addr = 0;
+                    slot.owner_end = 0;
+                    let old = slot.value.take();
+                    if first.is_none() {
+                        first = old;
+                    }
+                }
+            }
+            first
+        }
+
+        fn update_owner(&mut self, buf: &[i32], new_addr: usize, new_byte_len: usize) {
+            if let Some((idx, gen_val)) = self.decode_handle(buf) {
+                let slot = &mut self.slots[idx];
+                if slot.value.is_some() && slot.generation == gen_val {
+                    slot.owner_addr = new_addr;
+                    slot.owner_end = new_addr.saturating_add(new_byte_len.max(1));
+                }
+            }
+        }
+
+        fn insert(&mut self, buf: &mut [i32], owner_addr: usize, byte_len: usize, value: Arc<T>) {
             self.tick = self.tick.wrapping_add(1);
             let now = self.tick;
+            let owner_end = owner_addr.saturating_add(byte_len.max(1));
 
-            let target_slot = if let Some((idx, gen_val)) = self.decode_handle(buf) {
-                let slot = &self.slots[idx];
+            // Reclaim any live slots whose backing memory overlaps this caller buffer
+            // (re-analysis/re-factorization or OS-reused heap memory after a prior IPOPT solve).
+            let mut reclaimed_idx: Option<usize> = None;
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
                 if slot.value.is_some()
-                    && slot.generation == gen_val
-                    && slot.owner_addr == owner_addr
+                    && Self::ranges_overlap(slot.owner_addr, slot.owner_end, owner_addr, owner_end)
                 {
-                    Some(idx)
-                } else {
-                    None
+                    slot.generation = 0;
+                    slot.owner_addr = 0;
+                    slot.owner_end = 0;
+                    slot.value = None;
+                    if reclaimed_idx.is_none() {
+                        reclaimed_idx = Some(idx);
+                    }
                 }
-            } else {
-                None
-            };
+            }
 
-            let slot_idx = target_slot.unwrap_or_else(|| {
-                if let Some(free_idx) = self.slots.iter().position(|s| s.value.is_none()) {
-                    free_idx
-                } else {
-                    self.slots
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, s)| s.last_used)
-                        .map(|(i, _)| i)
-                        .unwrap_or(0)
+            let target_slot = reclaimed_idx.or_else(|| {
+                if let Some((idx, gen_val)) = self.decode_handle(buf) {
+                    let slot = &self.slots[idx];
+                    if slot.value.is_some()
+                        && slot.generation == gen_val
+                        && slot.owner_addr == owner_addr
+                    {
+                        return Some(idx);
+                    }
                 }
+                None
             });
+
+            let slot_idx = match target_slot {
+                Some(idx) => idx,
+                None => {
+                    if let Some(free_idx) = self.slots.iter().position(|s| s.value.is_none()) {
+                        free_idx
+                    } else if self.slots.len() < MAX_REGISTRY_SLOTS {
+                        let idx = self.slots.len();
+                        self.slots.push(RegistrySlot {
+                            generation: 0,
+                            owner_addr: 0,
+                            owner_end: 0,
+                            last_used: 0,
+                            value: None,
+                        });
+                        idx
+                    } else {
+                        self.slots
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, s)| s.last_used)
+                            .map(|(i, _)| i)
+                            .unwrap_or(0)
+                    }
+                }
+            };
 
             let gen_val = self.alloc_generation();
             self.slots[slot_idx] = RegistrySlot {
                 generation: gen_val,
                 owner_addr,
+                owner_end,
                 last_used: now,
                 value: Some(value),
             };
@@ -1513,6 +1888,10 @@ pub mod ma57 {
     }
 
     fn forward_sub(factor: &NumericFactor, y: &mut [f64], front_buf: &mut [f64]) {
+        if let Some(ref compact) = factor.compact {
+            forward_sub_compact(compact, y, front_buf);
+            return;
+        }
         for f in &factor.fronts {
             let nelim = f.nelim;
             if nelim == 0 {
@@ -1562,6 +1941,10 @@ pub mod ma57 {
     }
 
     fn diag_sub(factor: &NumericFactor, y: &mut [f64]) {
+        if let Some(ref compact) = factor.compact {
+            diag_sub_compact(compact, y);
+            return;
+        }
         for f in &factor.fronts {
             let nelim = f.nelim;
             if nelim == 0 {
@@ -1596,6 +1979,10 @@ pub mod ma57 {
     }
 
     fn backward_sub(factor: &NumericFactor, y: &mut [f64], front_buf: &mut [f64]) {
+        if let Some(ref compact) = factor.compact {
+            backward_sub_compact(compact, y, front_buf);
+            return;
+        }
         for f in factor.fronts.iter().rev() {
             let nelim = f.nelim;
             if nelim == 0 {
@@ -1892,7 +2279,7 @@ pub mod ma57 {
                 n_usize,
                 col_ptr.clone(),
                 row_idx.clone(),
-                vec![0.0; nnz_lower],
+                vec![1.0; nnz_lower],
             ) {
                 Ok(m) => m,
                 Err(_) => {
@@ -1911,6 +2298,7 @@ pub mod ma57 {
             let opts = SolverOptions {
                 ordering,
                 nemin,
+                num_threads: global_pool().num_threads(),
                 ..Default::default()
             };
 
@@ -1945,12 +2333,14 @@ pub mod ma57 {
                 analysis,
                 nemin,
                 est_flops,
+                recycle: Mutex::new(Ma57RecycleBundle::default()),
             });
 
             let keep_slice = unsafe { std::slice::from_raw_parts_mut(keep, lkeep_val as usize) };
+            let keep_bytes = (lkeep_val as usize).saturating_mul(std::mem::size_of::<c_int>());
             {
                 let mut reg = sym_registry().lock().unwrap_or_else(|e| e.into_inner());
-                reg.insert(keep_slice, keep as usize, sym_state);
+                reg.insert(keep_slice, keep as usize, keep_bytes, sym_state);
             }
 
             if !info.is_null() {
@@ -2092,8 +2482,47 @@ pub mod ma57 {
                 return;
             }
 
+            let ifact_bytes = (lifact_val as usize).saturating_mul(std::mem::size_of::<c_int>());
+            // Reclaim any prior numeric factor stored at this `ifact` range BEFORE factoring so
+            // `Arc::try_unwrap` can recycle its factor buffers & CSC storage with zero allocations.
+            let prev_num = {
+                let mut reg = fac_registry().lock().unwrap_or_else(|e| e.into_inner());
+                reg.take_overlapping(ifact as usize, ifact_bytes)
+            };
+            let mut prev_zero_delays = false;
+            if let Some(prev_arc) = prev_num
+                && let Ok(prev) = Arc::try_unwrap(prev_arc)
+            {
+                prev_zero_delays = prev.factor.stats.num_delayed_pivots == 0;
+                if let Ok(mut bundle) = prev.sym.recycle.lock() {
+                    bundle.factor_recycle.stash_numeric(prev.factor);
+                    if prev.matrix.n == prev.sym.n {
+                        bundle.cached_matrix = Some(prev.matrix);
+                    }
+                    if prev_zero_delays {
+                        bundle.cached_solve_plan = prev.solve_plan.into_inner();
+                    } else {
+                        bundle.cached_solve_plan = None;
+                    }
+                }
+            }
+
             let nnz_lower = sym_state.row_idx.len();
-            let mut values = vec![0.0f64; nnz_lower];
+            let mut mat = {
+                let mut bundle = sym_state.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                bundle.cached_matrix.take()
+            }
+            .filter(|m| m.n == sym_state.n && m.values.len() == nnz_lower)
+            .unwrap_or_else(|| {
+                SymCscMatrix::from_lower_csc(
+                    sym_state.n,
+                    sym_state.col_ptr.clone(),
+                    sym_state.row_idx.clone(),
+                    vec![0.0f64; nnz_lower],
+                )
+                .expect("cached MA57 CSC pattern is valid")
+            });
+            mat.values.fill(0.0);
             if ne_val > 0 {
                 let a_slice = unsafe { std::slice::from_raw_parts(a, ne_val as usize) };
                 for (k, &dst) in sym_state.triplet_to_csc.iter().enumerate() {
@@ -2103,27 +2532,14 @@ pub mod ma57 {
                             unsafe { set_info_err(info, -15, (k + 1) as c_int) };
                             return;
                         }
-                        values[dst as usize] += v;
+                        mat.values[dst as usize] += v;
                     }
                 }
-                if values.iter().any(|v| !v.is_finite()) {
+                if mat.values.iter().any(|v| !v.is_finite()) {
                     unsafe { set_info_err(info, -15, 0) };
                     return;
                 }
             }
-
-            let mat = match SymCscMatrix::from_lower_csc(
-                sym_state.n,
-                sym_state.col_ptr.clone(),
-                sym_state.row_idx.clone(),
-                values,
-            ) {
-                Ok(m) => m,
-                Err(_) => {
-                    unsafe { set_info_err(info, -15, 0) };
-                    return;
-                }
-            };
 
             let pivot_threshold = if cntl_slice[0].is_finite() && cntl_slice[0] >= 0.0 {
                 cntl_slice[0].min(0.5)
@@ -2151,6 +2567,7 @@ pub mod ma57 {
                 0
             };
 
+            let pool = global_pool();
             let opts = SolverOptions {
                 ordering: ordering_from_icntl6(icntl_slice[5]),
                 pivot_strategy: PivotStrategy::Aptp,
@@ -2159,19 +2576,59 @@ pub mod ma57 {
                 static_reg,
                 scaling,
                 nemin: sym_state.nemin,
-                num_threads: 0,
+                num_threads: pool.num_threads(),
                 max_ir_steps,
                 ir_tol: 1e-12,
                 ..Default::default()
             };
 
-            let factor = match factor_multifrontal(&mat, &sym_state.analysis, &opts, global_pool())
-            {
-                Ok(f) => f,
-                Err(_) => {
-                    unsafe { set_info_err(info, -15, 0) };
-                    return;
+            let (factor, recycled_plan, a_inf) = {
+                let mut bundle = sym_state.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                let fac = match factor_multifrontal_reuse(
+                    &mat,
+                    &sym_state.analysis,
+                    &opts,
+                    pool,
+                    &mut bundle.factor_recycle,
+                    true,
+                    true,
+                ) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        bundle.cached_solve_plan = None;
+                        unsafe { set_info_err(info, -15, 0) };
+                        return;
+                    }
+                };
+                let plan = if prev_zero_delays && fac.stats.num_delayed_pivots == 0 {
+                    bundle.cached_solve_plan.take()
+                } else {
+                    bundle.cached_solve_plan = None;
+                    None
+                };
+                // Compute ||A||_inf reusing `bundle.solve_ws.row_sums` with zero heap allocation.
+                if bundle.solve_ws.row_sums.len() < mat.n {
+                    bundle.solve_ws.row_sums.resize(mat.n, 0.0);
                 }
+                let rs = &mut bundle.solve_ws.row_sums[..mat.n];
+                rs.fill(0.0);
+                for j in 0..mat.n {
+                    let mut k = mat.col_ptr[j];
+                    let end = mat.col_ptr[j + 1];
+                    let mut col_sum = 0.0f64;
+                    if k < end && mat.row_idx[k] == j {
+                        col_sum += mat.values[k].abs();
+                        k += 1;
+                    }
+                    for idx in k..end {
+                        let av = mat.values[idx].abs();
+                        col_sum += av;
+                        rs[mat.row_idx[idx]] += av;
+                    }
+                    rs[j] += col_sum;
+                }
+                let a_inf = rs.iter().copied().fold(0.0f64, f64::max);
+                (fac, plan, a_inf)
             };
 
             let st = &factor.stats;
@@ -2184,20 +2641,28 @@ pub mod ma57 {
             let num_2x2 = st.num_2x2_pivots;
             let num_delayed = st.num_delayed_pivots;
             let num_static_reg = st.num_static_reg;
-            let a_inf = mat.inf_norm();
             let est_flops = sym_state.est_flops;
 
+            let solve_plan = match recycled_plan {
+                Some(p) => {
+                    let cell = OnceLock::new();
+                    let _ = cell.set(p);
+                    cell
+                }
+                None => OnceLock::new(),
+            };
             let num_state = Arc::new(NumericState {
                 sym: Arc::clone(&sym_state),
                 factor,
                 matrix: mat,
                 opts,
+                solve_plan,
             });
 
             let ifact_slice = unsafe { std::slice::from_raw_parts_mut(ifact, lifact_val as usize) };
             {
                 let mut reg = fac_registry().lock().unwrap_or_else(|e| e.into_inner());
-                reg.insert(ifact_slice, ifact as usize, num_state);
+                reg.insert(ifact_slice, ifact as usize, ifact_bytes, num_state);
             }
             if lfact_val >= 1 && !fact.is_null() {
                 unsafe { *fact = a_inf };
@@ -2354,22 +2819,53 @@ pub mod ma57 {
                 }
             }
 
+            let pool = global_pool();
+            let mut local_ws;
+            let mut locked_bundle = num_state.sym.recycle.try_lock().ok();
+            let ws: &mut SolveWorkspace = match locked_bundle.as_mut() {
+                Some(b) => &mut b.solve_ws,
+                None => {
+                    local_ws = SolveWorkspace::new();
+                    &mut local_ws
+                }
+            };
+
             if nrhs_usize == 1 && job_val <= 1 {
-                solve_in_place(
+                let plan = num_state.solve_plan.get_or_init(|| {
+                    SolvePlan::build(
+                        &num_state.factor,
+                        &num_state.sym.analysis,
+                        pool.num_threads(),
+                    )
+                });
+                solve_in_place_par_ws(
                     &num_state.factor,
                     &num_state.sym.analysis,
                     &mut rhs_all[..n_usize],
+                    pool,
+                    Some(plan),
+                    ws,
+                );
+            } else if nrhs_usize > 1 && job_val <= 1 && lrhs_usize == n_usize {
+                let plan = num_state.solve_plan.get_or_init(|| {
+                    SolvePlan::build(
+                        &num_state.factor,
+                        &num_state.sym.analysis,
+                        pool.num_threads(),
+                    )
+                });
+                solve_batch_in_place_with_plan(
+                    &num_state.factor,
+                    &num_state.sym.analysis,
+                    rhs_all,
+                    nrhs_usize,
+                    Some(pool),
+                    Some(plan),
+                    ws,
                 );
             } else {
-                let max_front = num_state
-                    .factor
-                    .fronts
-                    .iter()
-                    .map(|f| f.front_size)
-                    .max()
-                    .unwrap_or(0);
-                let mut y_ws = vec![0.0f64; n_usize];
-                let mut front_ws = vec![0.0f64; max_front];
+                let max_front = num_state.factor.stats.max_front_size.max(1);
+                ws.ensure_single(n_usize, max_front);
                 for col in 0..nrhs_usize {
                     let offset = col * lrhs_usize;
                     let col_slice = &mut rhs_all[offset..offset + n_usize];
@@ -2378,8 +2874,8 @@ pub mod ma57 {
                         &num_state.factor,
                         &num_state.sym.analysis,
                         col_slice,
-                        &mut y_ws,
-                        &mut front_ws,
+                        &mut ws.y[..n_usize],
+                        &mut ws.front_buf[..max_front],
                     );
                 }
             }
@@ -2483,21 +2979,47 @@ pub mod ma57 {
                 1
             };
 
-            let (ir_steps, berr) = solve_with_ir(
+            let pool = global_pool();
+            let plan = num_state.solve_plan.get_or_init(|| {
+                SolvePlan::build(
+                    &num_state.factor,
+                    &num_state.sym.analysis,
+                    pool.num_threads(),
+                )
+            });
+            let mut local_ws;
+            let mut locked_bundle = num_state.sym.recycle.try_lock().ok();
+            let ws: &mut SolveWorkspace = match locked_bundle.as_mut() {
+                Some(b) => &mut b.solve_ws,
+                None => {
+                    local_ws = SolveWorkspace::new();
+                    &mut local_ws
+                }
+            };
+
+            let (ir_steps, berr) = solve_with_ir_par_ws(
                 &num_state.matrix,
                 &num_state.factor,
                 &num_state.sym.analysis,
                 b_slice,
                 x_slice,
                 &ir_opts,
+                pool,
+                Some(plan),
+                ws,
             );
 
-            let mut ax = vec![0.0f64; n_usize];
+            ws.ensure_ir(n_usize, num_state.factor.stats.max_front_size.max(1));
             let a_inf = num_state.matrix.inf_norm();
-            let final_berr =
-                compute_backward_error(&num_state.matrix, x_slice, b_slice, &mut ax, a_inf);
+            let final_berr = compute_backward_error(
+                &num_state.matrix,
+                x_slice,
+                b_slice,
+                &mut ws.ax_buf[..n_usize],
+                a_inf,
+            );
             for i in 0..n_usize {
-                resid_slice[i] = b_slice[i] - ax[i];
+                resid_slice[i] = b_slice[i] - ws.ax_buf[i];
             }
 
             if !info.is_null() {
@@ -2579,6 +3101,11 @@ pub mod ma57 {
                     let src = unsafe { std::slice::from_raw_parts(ifact, lif as usize) };
                     let dst = unsafe { std::slice::from_raw_parts_mut(newifc, lin as usize) };
                     dst[..lif as usize].copy_from_slice(src);
+                    if lif >= 4 {
+                        let new_bytes = (lin as usize).saturating_mul(std::mem::size_of::<c_int>());
+                        let mut reg = fac_registry().lock().unwrap_or_else(|e| e.into_inner());
+                        reg.update_owner(&dst[..4], newifc as usize, new_bytes);
+                    }
                 }
             }
         }));
@@ -3547,5 +4074,336 @@ mod tests {
             assert!((x_dd[i] - x_true[2][i]).abs() < 1e-13);
             assert!(resid_dd[i].abs() < 1e-13);
         }
+    }
+
+    #[test]
+    fn test_bug1_and_bug2_unscaled_active_set_barrier_bomb_and_small_u() {
+        // Strictly nonsingular 7x7 coupled active-set KKT matrix (exact inertia: 5 pos, 2 neg, rank=7)
+        // tested unscaled (ICNTL(15)=0) across Sigma in {1e10, 1e14, 1e16} and u in {0.01, 1e-8}.
+        for &sigma in &[1e10_f64, 1e14_f64, 1e16_f64] {
+            let mut k = [[0.0f64; 7]; 7];
+            for i in 0..5 {
+                for j in 0..5 {
+                    k[i][j] = 0.1;
+                }
+                k[i][i] += if i < 4 { sigma } else { 1.0 };
+            }
+            let j_mat = [[1.0, 0.5, 0.25, 0.1, 1.0], [0.2, 1.0, -0.5, 0.5, 1.0]];
+            for r in 0..2 {
+                for c in 0..5 {
+                    k[5 + r][c] = j_mat[r][c];
+                    k[c][5 + r] = j_mat[r][c];
+                }
+                k[5 + r][5 + r] = -1e-8;
+            }
+            let mut irn = Vec::new();
+            let mut jcn = Vec::new();
+            let mut vals = Vec::new();
+            for c in 0..7 {
+                for r in c..7 {
+                    if k[r][c] != 0.0 {
+                        irn.push((r + 1) as c_int);
+                        jcn.push((c + 1) as c_int);
+                        vals.push(k[r][c]);
+                    }
+                }
+            }
+            let n: c_int = 7;
+            let ne: c_int = vals.len() as c_int;
+            for &u in &[0.01_f64, 1e-8_f64] {
+                let mut cntl = [0.0f64; 5];
+                let mut icntl = [0 as c_int; 20];
+                unsafe { ma57id_(cntl.as_mut_ptr(), icntl.as_mut_ptr()) };
+                cntl[0] = u;
+                assert_eq!(icntl[14], 0, "default MA57 must test unscaled path");
+
+                let lkeep: c_int = 256;
+                let mut keep = vec![0 as c_int; 256];
+                let mut iw_ad = vec![0 as c_int; 64];
+                let mut info = [0 as c_int; 40];
+                let mut rinfo = [0.0f64; 20];
+                unsafe {
+                    ma57ad_(
+                        &n,
+                        &ne,
+                        irn.as_ptr(),
+                        jcn.as_ptr(),
+                        &lkeep,
+                        keep.as_mut_ptr(),
+                        iw_ad.as_mut_ptr(),
+                        icntl.as_ptr(),
+                        info.as_mut_ptr(),
+                        rinfo.as_mut_ptr(),
+                    );
+                }
+                assert_eq!(info[0], 0);
+
+                let lf: c_int = 256;
+                let lif: c_int = 256;
+                let mut fact = vec![0.0f64; 256];
+                let mut ifact = vec![0 as c_int; 256];
+                unsafe {
+                    ma57bd_(
+                        &n,
+                        &ne,
+                        vals.as_ptr(),
+                        fact.as_mut_ptr(),
+                        &lf,
+                        ifact.as_mut_ptr(),
+                        &lif,
+                        &lkeep,
+                        keep.as_ptr(),
+                        iw_ad.as_mut_ptr(),
+                        icntl.as_ptr(),
+                        cntl.as_ptr(),
+                        info.as_mut_ptr(),
+                        rinfo.as_mut_ptr(),
+                    );
+                }
+                assert_eq!(info[0], 0, "sigma={sigma:e} u={u:e} false singularity");
+                assert_eq!(info[23], 2, "sigma={sigma:e} u={u:e} wrong negev");
+                assert_eq!(info[24], 7, "sigma={sigma:e} u={u:e} wrong rank");
+            }
+        }
+    }
+
+    #[test]
+    fn test_bug4_ma57_260_live_handles_no_eviction_and_overlap_reclaim() {
+        let n: c_int = 2;
+        let ne: c_int = 2;
+        let irn: [c_int; 2] = [1, 2];
+        let jcn: [c_int; 2] = [1, 2];
+        let vals: [f64; 2] = [2.0, -3.0];
+        let mut cntl = [0.0f64; 5];
+        let mut icntl = [0 as c_int; 20];
+        unsafe { ma57id_(cntl.as_mut_ptr(), icntl.as_mut_ptr()) };
+
+        let lkeep: c_int = 64;
+        let lf: c_int = 64;
+        let lif: c_int = 64;
+        let mut iwork = vec![0 as c_int; 16];
+        let mut info = [0 as c_int; 40];
+        let mut rinfo = [0.0f64; 20];
+
+        let mut live: Vec<(Vec<c_int>, Vec<f64>, Vec<c_int>)> = Vec::with_capacity(260);
+        for _ in 0..260 {
+            let mut keep = vec![0 as c_int; 64];
+            let mut fact = vec![0.0f64; 64];
+            let mut ifact = vec![0 as c_int; 64];
+            unsafe {
+                ma57ad_(
+                    &n,
+                    &ne,
+                    irn.as_ptr(),
+                    jcn.as_ptr(),
+                    &lkeep,
+                    keep.as_mut_ptr(),
+                    iwork.as_mut_ptr(),
+                    icntl.as_ptr(),
+                    info.as_mut_ptr(),
+                    rinfo.as_mut_ptr(),
+                );
+                assert_eq!(info[0], 0);
+                ma57bd_(
+                    &n,
+                    &ne,
+                    vals.as_ptr(),
+                    fact.as_mut_ptr(),
+                    &lf,
+                    ifact.as_mut_ptr(),
+                    &lif,
+                    &lkeep,
+                    keep.as_ptr(),
+                    iwork.as_mut_ptr(),
+                    icntl.as_ptr(),
+                    cntl.as_ptr(),
+                    info.as_mut_ptr(),
+                    rinfo.as_mut_ptr(),
+                );
+                assert_eq!(info[0], 0);
+            }
+            live.push((keep, fact, ifact));
+        }
+
+        // Handle #0 must STILL be alive (not LRU-evicted at 256).
+        let (_, ref fact0, ref ifact0) = live[0];
+        let mut rhs = [4.0f64, -9.0f64];
+        let mut work = [0.0f64; 4];
+        let (job, nrhs, lrhs, lwork): (c_int, c_int, c_int, c_int) = (1, 1, 2, 2);
+        unsafe {
+            ma57cd_(
+                &job,
+                &n,
+                fact0.as_ptr(),
+                &lf,
+                ifact0.as_ptr(),
+                &lif,
+                &nrhs,
+                rhs.as_mut_ptr(),
+                &lrhs,
+                work.as_mut_ptr(),
+                &lwork,
+                iwork.as_mut_ptr(),
+                icntl.as_ptr(),
+                info.as_mut_ptr(),
+            );
+        }
+        assert_eq!(info[0], 0);
+        assert!((rhs[0] - 2.0).abs() < 1e-13);
+        assert!((rhs[1] - 3.0).abs() < 1e-13);
+
+        // Zeroing a reused buffer and re-analyzing/re-factoring at the same address must reclaim
+        // the prior slot cleanly without leaking active MA27 handles.
+        let mut icntl27 = [0i32; 30];
+        let mut cntl27 = [0.0f64; 5];
+        unsafe { ma27id_(icntl27.as_mut_ptr(), cntl27.as_mut_ptr()) };
+        let liw: i32 = 64;
+        let la: i32 = 64;
+        let mut ikeep = vec![0i32; 6];
+        let mut iw = vec![0i32; 64];
+        let mut iw1 = vec![0i32; 4];
+        let mut a_work = vec![0.0f64; 64];
+        let mut nsteps = 0i32;
+        let iflag = 0i32;
+        let mut maxfrt = 0i32;
+        let mut ops = 0.0f64;
+        let mut info27 = [0i32; 20];
+        let h_start = native_hsl_ma27_active_handles();
+        for _ in 0..20 {
+            ikeep.fill(0);
+            iw.fill(0);
+            a_work[..2].copy_from_slice(&vals);
+            unsafe {
+                ma27ad_(
+                    &n,
+                    &ne,
+                    irn.as_ptr(),
+                    jcn.as_ptr(),
+                    iw.as_mut_ptr(),
+                    &liw,
+                    ikeep.as_mut_ptr(),
+                    iw1.as_mut_ptr(),
+                    &mut nsteps,
+                    &iflag,
+                    icntl27.as_ptr(),
+                    cntl27.as_ptr(),
+                    info27.as_mut_ptr(),
+                    &mut ops,
+                );
+                ma27bd_(
+                    &n,
+                    &ne,
+                    irn.as_ptr(),
+                    jcn.as_ptr(),
+                    a_work.as_mut_ptr(),
+                    &la,
+                    iw.as_mut_ptr(),
+                    &liw,
+                    ikeep.as_ptr(),
+                    &nsteps,
+                    &mut maxfrt,
+                    iw1.as_mut_ptr(),
+                    icntl27.as_ptr(),
+                    cntl27.as_ptr(),
+                    info27.as_mut_ptr(),
+                );
+            }
+            assert_eq!(info27[0], 0);
+        }
+        let h_end = native_hsl_ma27_active_handles();
+        assert!(
+            h_end <= h_start + 2,
+            "reused zeroed MA27 buffers leaked handles: {h_start} -> {h_end}"
+        );
+    }
+
+    #[test]
+    fn test_bug5_ma27cd_preserves_info15_negev() {
+        let mut icntl = [0i32; 30];
+        let mut cntl = [0.0f64; 5];
+        unsafe { ma27id_(icntl.as_mut_ptr(), cntl.as_mut_ptr()) };
+
+        let n = 2i32;
+        let nz = 2i32;
+        let irn = [1i32, 2];
+        let icn = [1i32, 2];
+        let vals = [4.0f64, -5.0];
+        let liw = 64i32;
+        let la = 64i32;
+        let mut iw = vec![0i32; 64];
+        let mut ikeep = vec![0i32; 6];
+        let mut iw1 = vec![0i32; 4];
+        let mut nsteps = 0i32;
+        let iflag = 0i32;
+        let mut maxfrt = 0i32;
+        let mut ops = 0.0f64;
+        let mut info = [0i32; 20];
+
+        unsafe {
+            ma27ad_(
+                &n,
+                &nz,
+                irn.as_ptr(),
+                icn.as_ptr(),
+                iw.as_mut_ptr(),
+                &liw,
+                ikeep.as_mut_ptr(),
+                iw1.as_mut_ptr(),
+                &mut nsteps,
+                &iflag,
+                icntl.as_ptr(),
+                cntl.as_ptr(),
+                info.as_mut_ptr(),
+                &mut ops,
+            );
+        }
+        assert_eq!(info[0], 0);
+
+        let mut a_work = vec![0.0f64; 64];
+        a_work[..2].copy_from_slice(&vals);
+        unsafe {
+            ma27bd_(
+                &n,
+                &nz,
+                irn.as_ptr(),
+                icn.as_ptr(),
+                a_work.as_mut_ptr(),
+                &la,
+                iw.as_mut_ptr(),
+                &liw,
+                ikeep.as_ptr(),
+                &nsteps,
+                &mut maxfrt,
+                iw1.as_mut_ptr(),
+                icntl.as_ptr(),
+                cntl.as_ptr(),
+                info.as_mut_ptr(),
+            );
+        }
+        assert_eq!(info[0], 0);
+        assert_eq!(info[14], 1);
+
+        let mut rhs = [8.0f64, -10.0];
+        let mut w = vec![0.0f64; 16];
+        unsafe {
+            ma27cd_(
+                &n,
+                a_work.as_ptr(),
+                &la,
+                iw.as_ptr(),
+                &liw,
+                w.as_mut_ptr(),
+                &maxfrt,
+                rhs.as_mut_ptr(),
+                iw1.as_mut_ptr(),
+                &nsteps,
+                icntl.as_ptr(),
+                info.as_mut_ptr(),
+            );
+        }
+        assert_eq!(info[0], 0);
+        assert_eq!(info[14], 1, "ma27cd_ must not clobber INFO(15) [NEGEV]");
+        assert!((rhs[0] - 2.0).abs() < 1e-13);
+        assert!((rhs[1] - 2.0).abs() < 1e-13);
     }
 }

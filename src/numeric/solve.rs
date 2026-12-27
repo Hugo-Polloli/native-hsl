@@ -31,8 +31,9 @@ use crate::SolverOptions;
 use crate::kernel::gemm_avx512::gemm_nt_rect_sub;
 use crate::kernel::{SimdLevel, active_simd_level};
 use crate::matrix::SymCscMatrix;
+use crate::numeric::compact::solve_compact_permuted_in_place;
 use crate::numeric::multifrontal::{FrontFactorData, NumericFactor};
-use crate::parallel::dag_pool::DagThreadPool;
+use crate::parallel::dag_pool::{DagThreadPool, current_worker_id};
 use crate::symbolic::assembly::SymbolicAnalysis;
 
 // ============================================================================
@@ -230,6 +231,9 @@ pub struct SolveWorkspace {
     r_trial_lo: Vec<f64>,
     x_best: Vec<f64>,
     gmres: Option<GmresWorkspace>,
+    // Preallocated per-worker scratch buffers for zero-allocation two-level parallel solves.
+    par_p_acc: Vec<f64>,
+    par_front_buf: Vec<f64>,
 }
 
 impl SolveWorkspace {
@@ -345,7 +349,9 @@ impl SolveWorkspace {
             + self.r_lo.capacity()
             + self.r_trial_hi.capacity()
             + self.r_trial_lo.capacity()
-            + self.x_best.capacity();
+            + self.x_best.capacity()
+            + self.par_p_acc.capacity()
+            + self.par_front_buf.capacity();
         let gmres = self.gmres.as_ref().map_or(0, GmresWorkspace::capacity_f64);
         (base + gmres) * std::mem::size_of::<f64>()
     }
@@ -2814,11 +2820,155 @@ struct TaskGroup {
 /// Precomputed two-level parallel execution plan (disjoint subtree groups + top trunk).
 ///
 /// Computing a plan is `O(num_supernodes)` and can be reused across repeated solves.
+/// Zero-allocation forward `L` + fused `D^{-1}` for parallel leaf subtrees and top-tree
+/// depth-level waves: updates disjoint local rows in `y` directly and accumulates ancestor
+/// top-tree updates into thread-private dense `my_p_acc` (indexed by `p_row_id[r]`, zero atomics).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn forward_front_single_pacc(
+    level: SimdLevel,
+    f: &FrontFactorData,
+    y_ptr: *mut f64,
+    front_buf: &mut [f64],
+    p_row_id: &[u32],
+    my_p_acc: *mut f64,
+) {
+    let nelim = f.nelim;
+    if nelim == 0 {
+        return;
+    }
+    let m = f.front_size;
+    let rows = &f.front_rows[..m];
+    let l_panel = &f.l_panel[..nelim * m];
+
+    if nelim == 1 {
+        let r0 = unsafe { *rows.get_unchecked(0) };
+        let x0 = unsafe { *y_ptr.add(r0) };
+        if x0 != 0.0 {
+            for k in 1..m {
+                let r = unsafe { *rows.get_unchecked(k) };
+                let delta = unsafe { *l_panel.get_unchecked(k) } * x0;
+                let pid = unsafe { *p_row_id.get_unchecked(r) };
+                if pid == u32::MAX {
+                    unsafe {
+                        *y_ptr.add(r) -= delta;
+                    }
+                } else {
+                    unsafe {
+                        *my_p_acc.add(pid as usize) += delta;
+                    }
+                }
+            }
+            unsafe {
+                *y_ptr.add(r0) = if f.pivot_type[0] == 1 {
+                    let d = f.d_diag[0];
+                    if d == 0.0 { 0.0 } else { x0 / d }
+                } else {
+                    0.0
+                };
+            }
+        } else if f.pivot_type[0] != 1 {
+            unsafe {
+                *y_ptr.add(r0) = 0.0;
+            }
+        }
+        return;
+    }
+
+    if nelim == 2 {
+        let r0 = unsafe { *rows.get_unchecked(0) };
+        let r1 = unsafe { *rows.get_unchecked(1) };
+        let x0 = unsafe { *y_ptr.add(r0) };
+        let x1 = unsafe { *y_ptr.add(r1) } - unsafe { *l_panel.get_unchecked(1) } * x0;
+        if x0 != 0.0 || x1 != 0.0 {
+            let c0 = &l_panel[..m];
+            let c1 = &l_panel[m..2 * m];
+            for k in 2..m {
+                let r = unsafe { *rows.get_unchecked(k) };
+                let delta =
+                    unsafe { *c0.get_unchecked(k) } * x0 + unsafe { *c1.get_unchecked(k) } * x1;
+                let pid = unsafe { *p_row_id.get_unchecked(r) };
+                if pid == u32::MAX {
+                    unsafe {
+                        *y_ptr.add(r) -= delta;
+                    }
+                } else {
+                    unsafe {
+                        *my_p_acc.add(pid as usize) += delta;
+                    }
+                }
+            }
+        }
+        let mut x_pair = [x0, x1];
+        apply_diag_in_place(f, &mut x_pair);
+        unsafe {
+            *y_ptr.add(r0) = x_pair[0];
+            *y_ptr.add(r1) = x_pair[1];
+        }
+        return;
+    }
+
+    let (x1, upd) = front_buf[..m].split_at_mut(nelim);
+    for j in 0..nelim {
+        x1[j] = unsafe { *y_ptr.add(*rows.get_unchecked(j)) };
+    }
+    solve_l11_forward_single(level, nelim, m, l_panel, x1, None);
+    let rem = m - nelim;
+    if rem > 0 {
+        unsafe {
+            gemv_n_dispatch::<false, true>(
+                level,
+                rem,
+                nelim,
+                l_panel.as_ptr().add(nelim),
+                m,
+                x1.as_ptr(),
+                upd.as_mut_ptr(),
+            );
+        }
+        for k in 0..rem {
+            let r = unsafe { *rows.get_unchecked(nelim + k) };
+            let delta = unsafe { *upd.get_unchecked(k) };
+            let pid = unsafe { *p_row_id.get_unchecked(r) };
+            if pid == u32::MAX {
+                unsafe {
+                    *y_ptr.add(r) -= delta;
+                }
+            } else {
+                unsafe {
+                    *my_p_acc.add(pid as usize) += delta;
+                }
+            }
+        }
+    }
+    apply_diag_in_place(f, x1);
+    for j in 0..nelim {
+        unsafe {
+            *y_ptr.add(*rows.get_unchecked(j)) = x1[j];
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SolvePlan {
+    factor_id: u64,
     groups: Vec<TaskGroup>,
     sched_order: Vec<usize>,
     trunk: Vec<usize>,
+    /// Top-tree (`trunk`) nodes grouped by tree depth (`0` = roots, `1` = children of roots, ...).
+    /// All sibling nodes in `top_levels[d]` belong to strictly disjoint subtrees.
+    top_levels: Vec<Vec<usize>>,
+    /// Total panel work (`sum(front_size * nelim)`) per depth level in `top_levels`.
+    top_level_work: Vec<u64>,
+    /// Number of `p_orig_row` entries strictly shallower than depth `d` (`p_row_prefix[0] == 0`).
+    p_row_prefix: Vec<usize>,
+    /// Maps global permuted row index `r` to dense top-tree accumulator slot (`u32::MAX` for
+    /// rows owned exclusively by one leaf subtree).
+    p_row_id: Vec<u32>,
+    /// Dense list of top-tree eliminated row indices ordered by increasing tree depth.
+    p_orig_row: Vec<usize>,
+    /// True when dense `par_p_acc` + `top_levels` wavefront path is valid and within L3 cap.
+    use_pacc_waves: bool,
     max_front: usize,
     use_tree_par: bool,
 }
@@ -2826,13 +2976,37 @@ pub struct SolvePlan {
 impl SolvePlan {
     /// Builds a balanced two-level parallel solve plan for `(factor, sym, num_threads)`.
     pub fn build(factor: &NumericFactor, sym: &SymbolicAnalysis, num_threads: usize) -> Self {
+        let factor_id = factor.factor_id;
+        if factor.compact.is_some() {
+            return Self {
+                factor_id,
+                groups: Vec::new(),
+                sched_order: Vec::new(),
+                trunk: Vec::new(),
+                top_levels: Vec::new(),
+                top_level_work: Vec::new(),
+                p_row_prefix: Vec::new(),
+                p_row_id: Vec::new(),
+                p_orig_row: Vec::new(),
+                use_pacc_waves: false,
+                max_front: factor_max_front(factor),
+                use_tree_par: false,
+            };
+        }
         let num_sn = factor.fronts.len();
         if num_threads <= 1 || num_sn <= 1 || sym.sn_parent.len() != num_sn {
             let max_front = factor_max_front(factor);
             return Self {
+                factor_id,
                 groups: Vec::new(),
                 sched_order: Vec::new(),
                 trunk: (0..num_sn).collect(),
+                top_levels: Vec::new(),
+                top_level_work: Vec::new(),
+                p_row_prefix: Vec::new(),
+                p_row_id: Vec::new(),
+                p_orig_row: Vec::new(),
+                use_pacc_waves: false,
                 max_front,
                 use_tree_par: false,
             };
@@ -2916,9 +3090,16 @@ impl SolvePlan {
 
         if !valid_postorder || (total_work as usize) < TREE_PAR_MIN_WORK {
             return Self {
+                factor_id,
                 groups: Vec::new(),
                 sched_order: Vec::new(),
                 trunk: (0..num_sn).collect(),
+                top_levels: Vec::new(),
+                top_level_work: Vec::new(),
+                p_row_prefix: Vec::new(),
+                p_row_id: Vec::new(),
+                p_orig_row: Vec::new(),
+                use_pacc_waves: false,
                 max_front,
                 use_tree_par: false,
             };
@@ -2970,9 +3151,16 @@ impl SolvePlan {
 
         if num_raw_subtrees < 2 || subtree_work_sum * 5 < total_work {
             return Self {
+                factor_id,
                 groups: Vec::new(),
                 sched_order: Vec::new(),
                 trunk: (0..num_sn).collect(),
+                top_levels: Vec::new(),
+                top_level_work: Vec::new(),
+                p_row_prefix: Vec::new(),
+                p_row_id: Vec::new(),
+                p_orig_row: Vec::new(),
+                use_pacc_waves: false,
                 max_front,
                 use_tree_par: false,
             };
@@ -2996,9 +3184,16 @@ impl SolvePlan {
             let col_hi = sym.sn_ptr[s + 1];
             if col_lo < prev_col_hi || col_hi > sym.n {
                 return Self {
+                    factor_id,
                     groups: Vec::new(),
                     sched_order: Vec::new(),
                     trunk: (0..num_sn).collect(),
+                    top_levels: Vec::new(),
+                    top_level_work: Vec::new(),
+                    p_row_prefix: Vec::new(),
+                    p_row_id: Vec::new(),
+                    p_orig_row: Vec::new(),
+                    use_pacc_waves: false,
                     max_front,
                     use_tree_par: false,
                 };
@@ -3007,9 +3202,16 @@ impl SolvePlan {
                 && ((ms.min_elim_row as usize) < col_lo || (ms.max_elim_row as usize) >= col_hi)
             {
                 return Self {
+                    factor_id,
                     groups: Vec::new(),
                     sched_order: Vec::new(),
                     trunk: (0..num_sn).collect(),
+                    top_levels: Vec::new(),
+                    top_level_work: Vec::new(),
+                    p_row_prefix: Vec::new(),
+                    p_row_id: Vec::new(),
+                    p_orig_row: Vec::new(),
+                    use_pacc_waves: false,
                     max_front,
                     use_tree_par: false,
                 };
@@ -3073,13 +3275,114 @@ impl SolvePlan {
 
         let trunk: Vec<usize> = (0..num_sn).filter(|&s| is_trunk[s]).collect();
 
+        // Build depth-grouped `top_levels` wavefronts + dense depth-ordered `p_orig_row` / `p_row_id`
+        // so sibling trunk separators execute concurrently across cores with zero heap allocation
+        // and bounded L3 reduction.
+        let mut depth = vec![0usize; num_sn];
+        let mut max_depth = 0usize;
+        for &s in trunk.iter().rev() {
+            let p = sym.sn_parent[s];
+            let d = if p < 0 { 0 } else { depth[p as usize] + 1 };
+            depth[s] = d;
+            if d > max_depth {
+                max_depth = d;
+            }
+        }
+        let mut top_levels: Vec<Vec<usize>> = if trunk.is_empty() {
+            Vec::new()
+        } else {
+            vec![Vec::new(); max_depth + 1]
+        };
+        let mut top_level_work: Vec<u64> = vec![0; top_levels.len()];
+        for &s in &trunk {
+            let d = depth[s];
+            top_levels[d].push(s);
+            top_level_work[d] += meta[s].local_work;
+        }
+        // Order each level's fronts largest-work-first for optimal dynamic load balancing.
+        for level in &mut top_levels {
+            level.sort_by_key(|&s| Reverse(meta[s].local_work));
+        }
+
+        let mut p_orig_row = Vec::new();
+        let mut p_row_prefix = Vec::with_capacity(top_levels.len());
+        for level in &top_levels {
+            p_row_prefix.push(p_orig_row.len());
+            for &s in level {
+                let f = &factor.fronts[s];
+                p_orig_row.extend_from_slice(&f.front_rows[..f.nelim]);
+            }
+        }
+
+        let has_par_top_wave = top_levels
+            .iter()
+            .enumerate()
+            .any(|(d, lv)| lv.len() >= 2 && top_level_work[d] >= 98_304);
+        // Keep dense per-thread `par_p_acc` strictly L2-hot (`<= 4096` rows => <= 256 KiB at 8T).
+        // Larger top-trees use sparse `ext_slots` forward + zero-reduction `top_levels` backward!
+        let mut use_pacc_waves =
+            !top_levels.is_empty() && has_par_top_wave && p_orig_row.len() <= 4_096;
+        let mut p_row_id = Vec::new();
+        if use_pacc_waves {
+            p_row_id.resize(sym.n, u32::MAX);
+            for (pid, &r) in p_orig_row.iter().enumerate() {
+                p_row_id[r] = pid as u32;
+            }
+            // Verify strict ancestor-shallower invariant for every trunk node and leaf update row.
+            'verify: for (d, level) in top_levels.iter().enumerate() {
+                let prefix = p_row_prefix[d];
+                for &s in level {
+                    let f = &factor.fronts[s];
+                    for &r in &f.front_rows[f.nelim..f.front_size] {
+                        let pid = p_row_id[r];
+                        if pid == u32::MAX || (pid as usize) >= prefix {
+                            use_pacc_waves = false;
+                            break 'verify;
+                        }
+                    }
+                }
+            }
+            if use_pacc_waves {
+                'verify_leaves: for grp in &groups {
+                    for st in &grp.subtrees {
+                        for s in st.front_lo..=st.front_hi {
+                            let f = &factor.fronts[s];
+                            for &r in &f.front_rows[f.nelim..f.front_size] {
+                                if (r < st.col_lo || r >= st.col_hi) && p_row_id[r] == u32::MAX {
+                                    use_pacc_waves = false;
+                                    break 'verify_leaves;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !use_pacc_waves {
+            p_row_prefix.clear();
+            p_row_id.clear();
+            p_orig_row.clear();
+        }
+
         Self {
+            factor_id,
             groups,
             sched_order,
             trunk,
+            top_levels,
+            top_level_work,
+            p_row_prefix,
+            p_row_id,
+            p_orig_row,
+            use_pacc_waves,
             max_front,
             use_tree_par: true,
         }
+    }
+
+    #[inline]
+    pub(crate) fn matches_factor(&self, factor: &NumericFactor) -> bool {
+        self.factor_id != 0 && self.factor_id == factor.factor_id
     }
 
     /// Diagnostic summary `(use_tree_par, num_groups, trunk_len)`.
@@ -3102,6 +3405,8 @@ fn solve_in_place_slices(
     rhs: &mut [f64],
     y: &mut [f64],
     front_buf: &mut [f64],
+    par_p_acc: &mut Vec<f64>,
+    par_front_buf: &mut Vec<f64>,
     scale_input: bool,
     pool: Option<&DagThreadPool>,
     plan: Option<&SolvePlan>,
@@ -3160,121 +3465,385 @@ fn solve_in_place_slices(
         }
     }
 
-    let owned_plan;
-    let active_plan: Option<&SolvePlan> = if let Some(pl) = plan {
-        Some(pl)
-    } else if let Some(p) = par_pool {
-        owned_plan = SolvePlan::build(factor, sym, p.num_threads());
-        Some(&owned_plan)
+    if let Some(ref compact) = factor.compact {
+        solve_compact_permuted_in_place(compact, y, front_buf);
     } else {
-        None
-    };
+        let owned_plan;
+        let active_plan: Option<&SolvePlan> =
+            if let Some(pl) = plan.filter(|pl| pl.matches_factor(factor)) {
+                Some(pl)
+            } else if let Some(p) = par_pool {
+                owned_plan = SolvePlan::build(factor, sym, p.num_threads());
+                Some(&owned_plan)
+            } else {
+                None
+            };
 
-    if let (Some(p), Some(pl)) = (par_pool, active_plan)
-        && pl.use_tree_par
-    {
-        // ---- Two-Level Parallel Forward + Fused Diagonal ----
-        let ng = pl.groups.len();
-        let ext_slots: Vec<Slot<Vec<(u32, f64)>>> =
-            (0..ng).map(|_| Slot(UnsafeCell::new(Vec::new()))).collect();
-
-        let y_raw = SyncMutPtr(y.as_mut_ptr());
-        p.parallel_for(ng, |si| {
-            let gi = pl.sched_order[si];
-            let grp = &pl.groups[gi];
-            let mut local_buf = vec![0.0f64; grp.max_front];
-            let mut ext_upd = Vec::<(u32, f64)>::with_capacity(1024);
-
-            for st in &grp.subtrees {
-                let col_len = st.col_hi - st.col_lo;
-                let y_sub =
-                    unsafe { std::slice::from_raw_parts_mut(y_raw.ptr().add(st.col_lo), col_len) };
-                for s in st.front_lo..=st.front_hi {
-                    forward_front_single_subtree(
-                        level,
-                        &factor.fronts[s],
-                        st.col_lo,
-                        col_len,
-                        y_sub,
-                        &mut local_buf,
-                        &mut ext_upd,
-                    );
+        if let (Some(p), Some(pl)) = (par_pool, active_plan)
+            && pl.use_tree_par
+        {
+            if pl.use_pacc_waves {
+                // ---- Zero-Allocation Two-Level Parallel Solve (dense top-tree accumulator) ----
+                let n_threads = p.num_threads();
+                let num_p = pl.p_orig_row.len();
+                let max_f = pl.max_front.max(1);
+                let p_need = n_threads.saturating_mul(num_p);
+                if par_p_acc.len() < p_need {
+                    par_p_acc.resize(p_need, 0.0);
                 }
-            }
-            unsafe {
-                *ext_slots[gi].0.get() = ext_upd;
-            }
-        });
+                let f_need = n_threads.saturating_mul(max_f);
+                if par_front_buf.len() < f_need {
+                    par_front_buf.resize(f_need, 0.0);
+                }
 
-        for slot in &ext_slots {
-            let updates = unsafe { &*slot.0.get() };
-            for &(r, v) in updates {
-                y[r as usize] -= v;
-            }
-        }
+                // Phase F1: Parallel leaf subtrees (forward L + fused D^{-1}, dense per-thread p_acc).
+                let ng = pl.groups.len();
+                if ng > 0 {
+                    par_p_acc[..p_need].fill(0.0);
+                    let y_raw = SyncMutPtr(y.as_mut_ptr());
+                    let p_acc_raw = SyncMutPtr(par_p_acc.as_mut_ptr());
+                    let fb_raw = SyncMutPtr(par_front_buf.as_mut_ptr());
+                    let p_row_id = &pl.p_row_id;
 
-        for &s in &pl.trunk {
-            forward_front_single(
-                level,
-                &factor.fronts[s],
-                y,
-                front_buf,
-                Some(p),
-                TRUNK_INTRA_PAR_THRESHOLD,
-            );
-        }
+                    p.parallel_for(ng, |si| {
+                        let tid = current_worker_id().min(n_threads - 1);
+                        let gi = pl.sched_order[si];
+                        let grp = &pl.groups[gi];
+                        let my_p_acc = unsafe { p_acc_raw.ptr().add(tid * num_p) };
+                        let my_fb = unsafe {
+                            std::slice::from_raw_parts_mut(fb_raw.ptr().add(tid * max_f), max_f)
+                        };
+                        for st in &grp.subtrees {
+                            for s in st.front_lo..=st.front_hi {
+                                unsafe {
+                                    forward_front_single_pacc(
+                                        level,
+                                        &factor.fronts[s],
+                                        y_raw.ptr(),
+                                        my_fb,
+                                        p_row_id,
+                                        my_p_acc,
+                                    );
+                                }
+                            }
+                        }
+                    });
 
-        // ---- Two-Level Parallel Backward ----
-        let y_ptr = y.as_mut_ptr();
-        for &s in pl.trunk.iter().rev() {
-            unsafe {
-                backward_front_single_raw(
-                    level,
-                    &factor.fronts[s],
-                    y_ptr,
-                    front_buf,
-                    Some(p),
-                    TRUNK_INTRA_PAR_THRESHOLD,
-                );
-            }
-        }
-
-        let y_raw = SyncMutPtr(y.as_mut_ptr());
-        p.parallel_for(ng, |si| {
-            let gi = pl.sched_order[si];
-            let grp = &pl.groups[gi];
-            let mut local_buf = vec![0.0f64; grp.max_front];
-            for st in grp.subtrees.iter().rev() {
-                for s in (st.front_lo..=st.front_hi).rev() {
-                    unsafe {
-                        backward_front_single_raw(
-                            level,
-                            &factor.fronts[s],
-                            y_raw.ptr(),
-                            &mut local_buf,
-                            None,
-                            INTRA_FRONT_PAR_THRESHOLD,
-                        );
+                    for t in 0..n_threads {
+                        let acc = &par_p_acc[t * num_p..(t + 1) * num_p];
+                        for pid in 0..num_p {
+                            let v = unsafe { *acc.get_unchecked(pid) };
+                            if v != 0.0 {
+                                let r = unsafe { *pl.p_orig_row.get_unchecked(pid) };
+                                unsafe {
+                                    *y.get_unchecked_mut(r) -= v;
+                                }
+                            }
+                        }
                     }
                 }
+
+                // Phase F2: Depth-grouped top-tree forward waves (parallel siblings + intra-front root).
+                for d in (0..pl.top_levels.len()).rev() {
+                    let lv = &pl.top_levels[d];
+                    if lv.is_empty() {
+                        continue;
+                    }
+                    let prefix_d = pl.p_row_prefix[d];
+                    if lv.len() >= 2 && pl.top_level_work[d] >= 98_304 {
+                        if prefix_d > 0 {
+                            par_p_acc[..n_threads * prefix_d].fill(0.0);
+                        }
+                        let y_raw = SyncMutPtr(y.as_mut_ptr());
+                        let p_acc_raw = SyncMutPtr(par_p_acc.as_mut_ptr());
+                        let fb_raw = SyncMutPtr(par_front_buf.as_mut_ptr());
+                        let p_row_id = &pl.p_row_id;
+
+                        p.parallel_for(lv.len(), |li| {
+                            let s = lv[li];
+                            let tid = current_worker_id().min(n_threads - 1);
+                            let my_p_acc = unsafe { p_acc_raw.ptr().add(tid * prefix_d) };
+                            let my_fb = unsafe {
+                                std::slice::from_raw_parts_mut(fb_raw.ptr().add(tid * max_f), max_f)
+                            };
+                            unsafe {
+                                forward_front_single_pacc(
+                                    level,
+                                    &factor.fronts[s],
+                                    y_raw.ptr(),
+                                    my_fb,
+                                    p_row_id,
+                                    my_p_acc,
+                                );
+                            }
+                        });
+
+                        if prefix_d > 0 {
+                            for t in 0..n_threads {
+                                let acc = &par_p_acc[t * prefix_d..(t + 1) * prefix_d];
+                                for pid in 0..prefix_d {
+                                    let v = unsafe { *acc.get_unchecked(pid) };
+                                    if v != 0.0 {
+                                        let r = unsafe { *pl.p_orig_row.get_unchecked(pid) };
+                                        unsafe {
+                                            *y.get_unchecked_mut(r) -= v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for &s in lv {
+                            forward_front_single(
+                                level,
+                                &factor.fronts[s],
+                                y,
+                                front_buf,
+                                Some(p),
+                                TRUNK_INTRA_PAR_THRESHOLD,
+                            );
+                        }
+                    }
+                }
+
+                // Phase B1: Depth-grouped top-tree backward waves (ZERO reduction!).
+                for d in 0..pl.top_levels.len() {
+                    let lv = &pl.top_levels[d];
+                    if lv.is_empty() {
+                        continue;
+                    }
+                    if lv.len() >= 2 && pl.top_level_work[d] >= 98_304 {
+                        let y_raw = SyncMutPtr(y.as_mut_ptr());
+                        let fb_raw = SyncMutPtr(par_front_buf.as_mut_ptr());
+                        p.parallel_for(lv.len(), |li| {
+                            let s = lv[li];
+                            let tid = current_worker_id().min(n_threads - 1);
+                            let my_fb = unsafe {
+                                std::slice::from_raw_parts_mut(fb_raw.ptr().add(tid * max_f), max_f)
+                            };
+                            unsafe {
+                                backward_front_single_raw(
+                                    level,
+                                    &factor.fronts[s],
+                                    y_raw.ptr(),
+                                    my_fb,
+                                    None,
+                                    INTRA_FRONT_PAR_THRESHOLD,
+                                );
+                            }
+                        });
+                    } else {
+                        let y_ptr = y.as_mut_ptr();
+                        for &s in lv {
+                            unsafe {
+                                backward_front_single_raw(
+                                    level,
+                                    &factor.fronts[s],
+                                    y_ptr,
+                                    front_buf,
+                                    Some(p),
+                                    TRUNK_INTRA_PAR_THRESHOLD,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Phase B2: Parallel leaf subtrees backward (ZERO allocation, ZERO reduction!).
+                if ng > 0 {
+                    let y_raw = SyncMutPtr(y.as_mut_ptr());
+                    let fb_raw = SyncMutPtr(par_front_buf.as_mut_ptr());
+                    p.parallel_for(ng, |si| {
+                        let tid = current_worker_id().min(n_threads - 1);
+                        let gi = pl.sched_order[si];
+                        let grp = &pl.groups[gi];
+                        let my_fb = unsafe {
+                            std::slice::from_raw_parts_mut(fb_raw.ptr().add(tid * max_f), max_f)
+                        };
+                        for st in grp.subtrees.iter().rev() {
+                            for s in (st.front_lo..=st.front_hi).rev() {
+                                unsafe {
+                                    backward_front_single_raw(
+                                        level,
+                                        &factor.fronts[s],
+                                        y_raw.ptr(),
+                                        my_fb,
+                                        None,
+                                        INTRA_FRONT_PAR_THRESHOLD,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            } else {
+                // ---- Sparse-Accumulator Two-Level Parallel Forward + Depth-Grouped Backward ----
+                let n_threads = p.num_threads();
+                let max_f = pl.max_front.max(1);
+                let f_need = n_threads.saturating_mul(max_f);
+                if par_front_buf.len() < f_need {
+                    par_front_buf.resize(f_need, 0.0);
+                }
+                let ng = pl.groups.len();
+                let ext_slots: Vec<Slot<Vec<(u32, f64)>>> =
+                    (0..ng).map(|_| Slot(UnsafeCell::new(Vec::new()))).collect();
+
+                let y_raw = SyncMutPtr(y.as_mut_ptr());
+                let fb_raw = SyncMutPtr(par_front_buf.as_mut_ptr());
+                p.parallel_for(ng, |si| {
+                    let tid = current_worker_id().min(n_threads - 1);
+                    let gi = pl.sched_order[si];
+                    let grp = &pl.groups[gi];
+                    let my_fb = unsafe {
+                        std::slice::from_raw_parts_mut(fb_raw.ptr().add(tid * max_f), max_f)
+                    };
+                    let mut ext_upd = Vec::<(u32, f64)>::with_capacity(1024);
+
+                    for st in &grp.subtrees {
+                        let col_len = st.col_hi - st.col_lo;
+                        let y_sub = unsafe {
+                            std::slice::from_raw_parts_mut(y_raw.ptr().add(st.col_lo), col_len)
+                        };
+                        for s in st.front_lo..=st.front_hi {
+                            forward_front_single_subtree(
+                                level,
+                                &factor.fronts[s],
+                                st.col_lo,
+                                col_len,
+                                y_sub,
+                                my_fb,
+                                &mut ext_upd,
+                            );
+                        }
+                    }
+                    unsafe {
+                        *ext_slots[gi].0.get() = ext_upd;
+                    }
+                });
+
+                for slot in &ext_slots {
+                    let updates = unsafe { &*slot.0.get() };
+                    for &(r, v) in updates {
+                        y[r as usize] -= v;
+                    }
+                }
+
+                for &s in &pl.trunk {
+                    forward_front_single(
+                        level,
+                        &factor.fronts[s],
+                        y,
+                        front_buf,
+                        Some(p),
+                        TRUNK_INTRA_PAR_THRESHOLD,
+                    );
+                }
+
+                // Phase B1: Depth-grouped top-tree backward waves (ZERO allocation, ZERO reduction!).
+                if !pl.top_levels.is_empty() {
+                    for d in 0..pl.top_levels.len() {
+                        let lv = &pl.top_levels[d];
+                        if lv.is_empty() {
+                            continue;
+                        }
+                        if lv.len() >= 2 && pl.top_level_work[d] >= 98_304 {
+                            let y_raw = SyncMutPtr(y.as_mut_ptr());
+                            let fb_raw = SyncMutPtr(par_front_buf.as_mut_ptr());
+                            p.parallel_for(lv.len(), |li| {
+                                let s = lv[li];
+                                let tid = current_worker_id().min(n_threads - 1);
+                                let my_fb = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        fb_raw.ptr().add(tid * max_f),
+                                        max_f,
+                                    )
+                                };
+                                unsafe {
+                                    backward_front_single_raw(
+                                        level,
+                                        &factor.fronts[s],
+                                        y_raw.ptr(),
+                                        my_fb,
+                                        None,
+                                        INTRA_FRONT_PAR_THRESHOLD,
+                                    );
+                                }
+                            });
+                        } else {
+                            let y_ptr = y.as_mut_ptr();
+                            for &s in lv {
+                                unsafe {
+                                    backward_front_single_raw(
+                                        level,
+                                        &factor.fronts[s],
+                                        y_ptr,
+                                        front_buf,
+                                        Some(p),
+                                        TRUNK_INTRA_PAR_THRESHOLD,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let y_ptr = y.as_mut_ptr();
+                    for &s in pl.trunk.iter().rev() {
+                        unsafe {
+                            backward_front_single_raw(
+                                level,
+                                &factor.fronts[s],
+                                y_ptr,
+                                front_buf,
+                                Some(p),
+                                TRUNK_INTRA_PAR_THRESHOLD,
+                            );
+                        }
+                    }
+                }
+
+                // Phase B2: Parallel leaf subtrees backward (ZERO per-group allocation!).
+                let y_raw = SyncMutPtr(y.as_mut_ptr());
+                let fb_raw = SyncMutPtr(par_front_buf.as_mut_ptr());
+                p.parallel_for(ng, |si| {
+                    let tid = current_worker_id().min(n_threads - 1);
+                    let gi = pl.sched_order[si];
+                    let grp = &pl.groups[gi];
+                    let my_fb = unsafe {
+                        std::slice::from_raw_parts_mut(fb_raw.ptr().add(tid * max_f), max_f)
+                    };
+                    for st in grp.subtrees.iter().rev() {
+                        for s in (st.front_lo..=st.front_hi).rev() {
+                            unsafe {
+                                backward_front_single_raw(
+                                    level,
+                                    &factor.fronts[s],
+                                    y_raw.ptr(),
+                                    my_fb,
+                                    None,
+                                    INTRA_FRONT_PAR_THRESHOLD,
+                                );
+                            }
+                        }
+                    }
+                });
             }
-        });
-    } else {
-        // ---- Sequential Postorder + Optional Intra-Front Parallelism ----
-        for f in &factor.fronts {
-            forward_front_single(level, f, y, front_buf, par_pool, INTRA_FRONT_PAR_THRESHOLD);
-        }
-        let y_ptr = y.as_mut_ptr();
-        for f in factor.fronts.iter().rev() {
-            unsafe {
-                backward_front_single_raw(
-                    level,
-                    f,
-                    y_ptr,
-                    front_buf,
-                    par_pool,
-                    INTRA_FRONT_PAR_THRESHOLD,
-                );
+        } else {
+            // ---- Sequential Postorder + Optional Intra-Front Parallelism ----
+            for f in &factor.fronts {
+                forward_front_single(level, f, y, front_buf, par_pool, INTRA_FRONT_PAR_THRESHOLD);
+            }
+            let y_ptr = y.as_mut_ptr();
+            for f in factor.fronts.iter().rev() {
+                unsafe {
+                    backward_front_single_raw(
+                        level,
+                        f,
+                        y_ptr,
+                        front_buf,
+                        par_pool,
+                        INTRA_FRONT_PAR_THRESHOLD,
+                    );
+                }
             }
         }
     }
@@ -3358,6 +3927,8 @@ pub fn solve_in_place_ws(
         rhs,
         &mut ws.y[..n],
         &mut ws.front_buf[..max_front],
+        &mut ws.par_p_acc,
+        &mut ws.par_front_buf,
         true,
         None,
         None,
@@ -3379,7 +3950,8 @@ pub fn solve_in_place_par_ws(
     if n == 0 {
         return;
     }
-    let max_front = plan.map_or_else(|| factor_max_front(factor), |p| p.max_front);
+    let valid_plan = plan.filter(|p| p.matches_factor(factor));
+    let max_front = valid_plan.map_or_else(|| factor_max_front(factor), |p| p.max_front);
     ws.ensure_single(n, max_front);
     solve_in_place_slices(
         factor,
@@ -3387,9 +3959,11 @@ pub fn solve_in_place_par_ws(
         rhs,
         &mut ws.y[..n],
         &mut ws.front_buf[..max_front],
+        &mut ws.par_p_acc,
+        &mut ws.par_front_buf,
         true,
         Some(pool),
-        plan,
+        valid_plan,
     );
 }
 
@@ -4087,19 +4661,24 @@ fn solve_batch_in_place_impl(
     if n == 0 || nrhs == 0 {
         return;
     }
-    if nrhs == 1 {
-        let max_front = plan.map_or_else(|| factor_max_front(factor), |p| p.max_front);
+    let valid_plan = plan.filter(|p| p.matches_factor(factor));
+    if nrhs == 1 || factor.compact.is_some() {
+        let max_front = valid_plan.map_or_else(|| factor_max_front(factor), |p| p.max_front);
         ws.ensure_single(n, max_front);
-        solve_in_place_slices(
-            factor,
-            sym,
-            rhs_col_major,
-            &mut ws.y[..n],
-            &mut ws.front_buf[..max_front],
-            true,
-            pool,
-            plan,
-        );
+        for r in 0..nrhs {
+            solve_in_place_slices(
+                factor,
+                sym,
+                &mut rhs_col_major[r * n..(r + 1) * n],
+                &mut ws.y[..n],
+                &mut ws.front_buf[..max_front],
+                &mut ws.par_p_acc,
+                &mut ws.par_front_buf,
+                true,
+                pool,
+                valid_plan,
+            );
+        }
         return;
     }
 
@@ -4108,7 +4687,7 @@ fn solve_batch_in_place_impl(
     let par_pool = pool.filter(|p| p.num_threads() > 1);
 
     let owned_plan;
-    let active_plan: Option<&SolvePlan> = if let Some(pl) = plan {
+    let active_plan: Option<&SolvePlan> = if let Some(pl) = valid_plan {
         Some(pl)
     } else if let Some(p) = par_pool {
         owned_plan = SolvePlan::build(factor, sym, p.num_threads());
@@ -4702,6 +5281,8 @@ fn gmres_cycle(
     equilibrate: bool,
     y_ws: &mut [f64],
     front_ws: &mut [f64],
+    par_p_acc: &mut Vec<f64>,
+    par_front_buf: &mut Vec<f64>,
     pool: Option<&DagThreadPool>,
     plan: Option<&SolvePlan>,
     ws: &mut GmresWorkspace,
@@ -4746,7 +5327,18 @@ fn gmres_cycle(
             let vj = &ws.v[j * n..(j + 1) * n];
             let zj = &mut ws.z[j * n..(j + 1) * n];
             zj.copy_from_slice(vj);
-            solve_in_place_slices(factor, sym, zj, y_ws, front_ws, !use_scale, pool, plan);
+            solve_in_place_slices(
+                factor,
+                sym,
+                zj,
+                y_ws,
+                front_ws,
+                par_p_acc,
+                par_front_buf,
+                !use_scale,
+                pool,
+                plan,
+            );
         }
 
         if !ws.z[j * n..(j + 1) * n].iter().all(|v| v.is_finite()) {
@@ -4907,14 +5499,15 @@ fn solve_with_gmres_ir_core(
     }
 
     let owned_plan;
-    let active_plan: Option<&SolvePlan> = if let Some(pl) = plan {
-        Some(pl)
-    } else if let Some(p) = pool.filter(|p| p.num_threads() > 1) {
-        owned_plan = SolvePlan::build(factor, sym, p.num_threads());
-        Some(&owned_plan)
-    } else {
-        None
-    };
+    let active_plan: Option<&SolvePlan> =
+        if let Some(pl) = plan.filter(|pl| pl.matches_factor(factor)) {
+            Some(pl)
+        } else if let Some(p) = pool.filter(|p| p.num_threads() > 1) {
+            owned_plan = SolvePlan::build(factor, sym, p.num_threads());
+            Some(&owned_plan)
+        } else {
+            None
+        };
 
     let max_front = active_plan.map_or_else(|| factor_max_front(factor), |p| p.max_front);
 
@@ -4935,6 +5528,8 @@ fn solve_with_gmres_ir_core(
         x,
         &mut ws.y[..n],
         &mut ws.front_buf[..max_front],
+        &mut ws.par_p_acc,
+        &mut ws.par_front_buf,
         true,
         pool,
         active_plan,
@@ -4982,6 +5577,8 @@ fn solve_with_gmres_ir_core(
                 &mut ws.dx_buf[..n],
                 &mut ws.y[..n],
                 &mut ws.front_buf[..max_front],
+                &mut ws.par_p_acc,
+                &mut ws.par_front_buf,
                 true,
                 pool,
                 active_plan,
@@ -5072,6 +5669,8 @@ fn solve_with_gmres_ir_core(
     // Split-borrow fields of `ws` cleanly for zero allocations throughout GMRES-IR.
     let y_ws = &mut ws.y[..n];
     let front_ws = &mut ws.front_buf[..max_front];
+    let par_p_acc = &mut ws.par_p_acc;
+    let par_front_buf = &mut ws.par_front_buf;
     let ax_buf = &mut ws.ax_buf[..n];
     let dx = &mut ws.dx_buf[..n];
     let r_hi = &mut ws.r_buf[..n];
@@ -5124,6 +5723,8 @@ fn solve_with_gmres_ir_core(
             opts.use_equilibrated_gmres,
             y_ws,
             front_ws,
+            par_p_acc,
+            par_front_buf,
             pool,
             active_plan,
             gmres_ws,
@@ -5417,9 +6018,11 @@ mod tests {
             pivot_type,
         };
         let factor = NumericFactor {
+            factor_id: crate::numeric::multifrontal::next_factor_id(),
             n,
             scale,
             fronts: vec![front],
+            compact: None,
             stats: FactorStats {
                 n,
                 max_front_size: n,

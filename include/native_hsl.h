@@ -71,7 +71,7 @@ typedef struct NativeHslStats {
     double  backward_error;
 } NativeHslStats;
 
-/* Return static NUL-terminated SemVer string ("1.0.0"). Never returns NULL. */
+/* Return static NUL-terminated SemVer string (e.g. "1.0.1"). Never returns NULL. */
 const char *native_hsl_version_string(void);
 
 /* Return runtime-detected CPU SIMD level: 0 = Scalar, 1 = AVX2, 2 = AVX-512. */

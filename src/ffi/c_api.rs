@@ -52,7 +52,7 @@ pub const NATIVE_HSL_SIMD_AVX512: i32 = 2;
 /// Upper bound on `num_threads` accepted by `native_hsl_create` to prevent OS thread exhaustion.
 pub const NATIVE_HSL_MAX_THREADS: i32 = 1024;
 
-static VERSION_CSTR: &[u8] = b"1.0.0\0";
+static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 static EMPTY_CSTR: &[u8] = b"\0";
 
 thread_local! {
