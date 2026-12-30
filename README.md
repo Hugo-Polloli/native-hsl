@@ -6,7 +6,7 @@ No Fortran compiler, no external BLAS, and no HSL source or binaries required. N
 
 - **IPOPT 3.14 (42 NLPs):** 1.93x faster total wall time (2.86x linear solve) than MUMPS across 42/42 problems, and 1.09x faster than CoinHSL MA27 (1.39x on COPS physics). Deferred matched ordering cuts MA57 refactor time by up to 8.5x on AC-OPF KKT systems (`TSOPF_FS_b162_c1`: 103.9 ms to 12.3 ms).
 - **SuiteSparse (8 threads):** 1.78x geomean faster than Intel oneMKL PARDISO on Intel Xeon (AVX-512 verified; 2.33x with KKT scaling) and 1.58x across 156 SuiteSparse matrices on Ryzen (102/124 wins).
-- **Beyond IPOPT:** Exact Sylvester inertia, fast same-pattern `refactor_values()`, selected inversion (`inv_diag` / `selected_inv`), and blocked SIMD complex symmetric `LDL^T` and Hermitian `LDL^H` factors (5-7x faster than the prior scalar kernel on large fronts, `berr <= 1.4e-16`, single-threaded).
+- **Beyond IPOPT:** Exact Sylvester inertia, fast same-pattern `refactor_values()`, real and complex selected inversion (`inv_diag` / `selected_inv`, 100x-185x faster than repeated RHS solves on 2,500-bus complex `Y_bus`), reverse-mode `backward()` (exact sparse `dL/dA` and `dL/db` reusing existing factors, real and complex), and blocked SIMD complex `LDL^T` / `LDL^H` (5-7x faster than the prior scalar kernel on large fronts, `berr <= 1.4e-16`, single-threaded).
 
 [IPOPT & CasADi](#quickstart-drop-in-for-ipopt-casadi-and-jump) · [Benchmarks](#benchmarks) · [Native APIs](#native-apis) · [Selected Inversion](docs/selected-inversion.md) · [C ABI](docs/c-abi.md) · [License](LICENSE)
 
@@ -111,7 +111,7 @@ with spldlt(A) as lu:
 
 - **Julia:** [adapters/NativeHSL.jl](adapters/NativeHSL.jl) extends `LinearAlgebra.ldlt(Symmetric(A, :L))` (`x = F \ b`, `inertia(F)`); [adapters/MadNLPNativeHSL.jl](adapters/MadNLPNativeHSL.jl) integrates directly with MadNLP.
 - **C and C++:** See [docs/c-abi.md](docs/c-abi.md) and [include/native_hsl.h](include/native_hsl.h) for the C ABI, status codes, options struct, and C++20/Eigen3/PETSc/CMake adapters in [adapters/](adapters/).
-- **Selected inversion & complex factors:** `inv_diag()` and `selected_inv()` extract inverse entries on the numeric factor pattern in Rust, C, Python, and SciPy ([docs/selected-inversion.md](docs/selected-inversion.md)). Rust also provides `ComplexSolver` for complex symmetric `LDL^T` and Hermitian `LDL^H` systems using blocked SIMD trailing updates (5-7x faster than the prior scalar implementation on large SuiteSparse fronts in single-threaded self-comparisons, `berr <= 1.4e-16`; [src/complex/](src/complex/), [docs/ALPHA.md](docs/ALPHA.md#complex-factors)).
+- **Selected inversion, complex factors & reverse-mode `backward()`:** `inv_diag()` and `selected_inv()` extract inverse entries on the numeric factor pattern for real systems (Rust, C, Python, SciPy; [docs/selected-inversion.md](docs/selected-inversion.md)) and complex symmetric/Hermitian systems in Rust (`ComplexSolver`, 100x-185x faster than repeated RHS solves on 2,500-bus `Y_bus`, alongside blocked SIMD trailing updates 5-7x faster than the prior scalar kernel on large SuiteSparse fronts in single-threaded self-comparisons, `berr <= 1.4e-16`; [src/complex/](src/complex/), [docs/ALPHA.md](docs/ALPHA.md#complex-factors)). Reverse-mode `backward()` computes exact sparse `dL/dA` and `dL/db` reusing cached factors across Rust, C, and Python for both real and complex solves.
 
 ## How It Works
 
