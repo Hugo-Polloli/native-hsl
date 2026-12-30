@@ -9,6 +9,9 @@ use crate::matrix::balance;
 use crate::numeric::multifrontal::packed_col_offset;
 use crate::symbolic::structural::Deficiency;
 
+mod panel;
+use panel::Panel;
+
 #[derive(Clone, Copy)]
 struct Pair {
     // The lower entry is b. The upper entry is star(b).
@@ -320,6 +323,7 @@ fn eliminate<const H: bool>(
     saved: &mut [[C; 2]],
     rows: &[usize],
     stability: &mut Stability,
+    panel: &mut Panel,
 ) -> Result<(), SolverError> {
     let next = k + block.width();
     let (left, trailing) = f.split_at_mut(packed_col_offset(m, next));
@@ -371,12 +375,28 @@ fn eliminate<const H: bool>(
             col[stride + i] = l1;
         }
     }
+    let blocked = panel.end < m;
+    if blocked {
+        panel.push::<H>(col, stride, block, next, saved, rows, stability);
+    }
     let mut off = 0;
-    for j in next..m {
+    for j in next..panel.end {
         let c = &mut trailing[off..off + m - j];
         off += m - j;
         let w0 = star::<H>(saved[j][0]);
         let w1 = star::<H>(saved[j][1]);
+        if blocked && matches!(block, Block::One(_)) {
+            for (v, &l) in c.iter_mut().zip(&col[j..m]) {
+                *v -= l * w0;
+            }
+            if H {
+                if !c[0].is_finite() {
+                    return Err(numerical());
+                }
+                c[0].im = 0.;
+            }
+            continue;
+        }
         for i in j..m {
             let t0 = col[i] * w0;
             let t1 = if matches!(block, Block::Two(_)) {
@@ -397,7 +417,7 @@ fn eliminate<const H: bool>(
             // A purely off-diagonal 2x2 pivot can update the coupling
             // between two rows without changing either diagonal.
             let magnitude = t0.maxabs() + t1.maxabs();
-            if magnitude > 0. {
+            if !blocked && magnitude > 0. {
                 let error =
                     stability.roundoff * magnitude.min(f64::MAX) + f64::EPSILON * old.maxabs();
                 stability.note(rows[i], rows[j], error);
@@ -449,26 +469,38 @@ impl Stability {
         k: usize,
         end: usize,
     ) -> Result<(), SolverError> {
-        let mut z = workspace(self.local.len())?;
-        for &r in &rows[k..end] {
-            if self.tol[r] <= self.local[r] {
-                continue;
+        // Adjacent right-hand sides share a traversal of L. A completed
+        // subtree with an all-zero separator makes no contribution.
+        const LANES: usize = 8;
+        let mut scratch = workspace(self.local.len().saturating_mul(LANES))?;
+        let (z, _) = scratch.as_chunks_mut::<LANES>();
+        let candidates: Vec<_> = rows[k..end]
+            .iter()
+            .copied()
+            .filter(|&r| self.tol[r] > self.local[r])
+            .collect();
+        for batch in candidates.chunks(LANES) {
+            z.fill([C::ZERO; LANES]);
+            for (lane, &r) in batch.iter().enumerate() {
+                z[r][lane] = C::ONE;
             }
-            z.fill(C::ZERO);
-            z[r] = C::ONE;
-            backward::<H>(panel, rows, k, &mut z);
+            panel::project::<H>(z, panel, rows, k);
             for f in fronts.iter().rev() {
-                backward::<H>(&f.panel, &f.rows, f.nelim, &mut z);
+                panel::project::<H>(z, &f.panel, &f.rows, f.nelim);
             }
-            let mut projected = 0.;
-            for (&zi, &e) in z.iter().zip(&self.local) {
-                if zi != C::ZERO {
-                    let a = zi.norm() * e.sqrt();
-                    projected += a * a;
+            let mut projected = [0.; LANES];
+            for (zi, &e) in z.iter().zip(&self.local) {
+                for lane in 0..batch.len() {
+                    if zi[lane] != C::ZERO {
+                        let a = zi[lane].norm() * e.sqrt();
+                        projected[lane] += a * a;
+                    }
                 }
             }
-            if projected.is_finite() {
-                self.tol[r] = projected.max(self.local[r]);
+            for (&r, &v) in batch.iter().zip(&projected) {
+                if v.is_finite() {
+                    self.tol[r] = v.max(self.local[r]);
+                }
             }
         }
         Ok(())
@@ -689,6 +721,7 @@ fn factor_scaled<const H: bool>(
     let mut fronts: Vec<Front> = Vec::with_capacity(ns);
     let mut position = vec![0; n];
     let mut saved = Vec::new();
+    let mut panel = Panel::default();
 
     for node in 0..ns {
         let start = sym.sn_ptr[node];
@@ -754,19 +787,36 @@ fn factor_scaled<const H: bool>(
         let mut blocks = Vec::with_capacity(eligible);
         let mut k = 0;
         saved.resize(m, [C::ZERO; 2]);
+        panel.start(&f, &rows, eligible, n)?;
         while k < eligible {
-            // Retry rejected columns after each successful Schur update.
-            let pick = |tol: &[f64]| choose::<H>(&f, &rows, k, eligible, threshold, tol, root);
-            let mut pivot = pick(&stability.tol)?;
-            if pivot.is_none()
-                && rows[k..eligible]
-                    .iter()
-                    .any(|&r| stability.tol[r] > stability.local[r])
-                && pick(&stability.local)?.is_some()
-            {
-                stability.reassess::<H>(&fronts, &f, &rows, k, eligible)?;
-                pivot = pick(&stability.tol)?;
-            }
+            // Inside a panel the leading column is current down to the
+            // last separator. A rejected pivot needs the whole front:
+            // finish the deferred triangle before searching for a pair.
+            let first = if k < panel.end {
+                panel::scalar(&f, m, k, threshold, stability.tol[rows[k]])?
+            } else {
+                None
+            };
+            let pivot = if let Some(d) = first {
+                Some((k, k, Block::One(d)))
+            } else {
+                if panel.width() != 0 {
+                    panel.finish::<H>(&mut f, &rows)?;
+                    panel.begin(m, k, eligible)?;
+                }
+                let pick = |tol: &[f64]| choose::<H>(&f, &rows, k, eligible, threshold, tol, root);
+                let mut candidate = pick(&stability.tol)?;
+                if candidate.is_none()
+                    && rows[k..eligible]
+                        .iter()
+                        .any(|&r| stability.tol[r] > stability.local[r])
+                    && pick(&stability.local)?.is_some()
+                {
+                    stability.reassess::<H>(&fronts, &f, &rows, k, eligible)?;
+                    candidate = pick(&stability.tol)?;
+                }
+                candidate
+            };
             let Some((p, q, block)) = pivot else {
                 if root {
                     zero_pivots += eligible - k;
@@ -781,13 +831,23 @@ fn factor_scaled<const H: bool>(
                 swap::<H>(&mut f, &mut rows, k + 1, if q == k { p } else { q });
                 stats.num_2x2_pivots += 1;
             }
-            eliminate::<H>(&mut f, m, k, block, &mut saved, &rows, &mut stability)?;
+            eliminate::<H>(
+                &mut f,
+                m,
+                k,
+                block,
+                &mut saved,
+                &rows,
+                &mut stability,
+                &mut panel,
+            )?;
             if let Some(inertia) = stats.inertia.as_mut() {
                 block.count(inertia);
             }
             blocks.push(block);
             k += block.width();
         }
+        panel.finish::<H>(&mut f, &rows)?;
         stats.num_delayed_pivots += eligible - k;
         stats.nnz_l += packed_col_offset(m, k);
         fronts.push(Front {

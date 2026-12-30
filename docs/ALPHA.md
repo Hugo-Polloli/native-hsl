@@ -355,7 +355,9 @@ The largest alpha error was `1.33e-15`. These are structured tests of pivoting a
 
 ## Complex factors
 
-The experimental Rust `ComplexSolver` uses unblocked numeric kernels. It accepts lower CSC, FP64 values, `PivotStrategy::Aptp` and zero static regularization. It stores a packed lower triangle for each active front. Numeric elimination and solve are sequential. The scalar and pair tests include all update rows. Failed columns can move to the parent. The complex path is independent of the C and Python interfaces and has no inverse-subset method.
+The Rust `ComplexSolver` accepts lower CSC, FP64 values, `PivotStrategy::Aptp` and zero static regularization. It stores a packed lower triangle for each active front. Numeric elimination and solve use one thread. All separator rows participate in the multiplier tests. Rejected columns can move to the parent. The complex path has no C or Python interface or inverse-subset method.
+
+The solver factors panels of up to 32 columns. It updates the next pivot column immediately and batches the trailing triangle. Writing `W = L D`, the update subtracts `L W^T` for symmetric matrices and `L W^H` for Hermitian matrices. The 1m packing scheme maps each complex column to two real columns and calls the existing AVX-512, AVX2, NEON or scalar matrix product. A rejected pivot flushes the pending triangle before any exchange. Small fronts retain the scalar update.
 
 | `ComplexMatrixType` | Implied upper entry | Factorization | Inertia |
 |---|---|---|---|
@@ -367,6 +369,22 @@ The type codes follow the [PARDISO matrix type convention](https://www.intel.com
 The solver scales with powers of two. It compares each scalar magnitude or smaller block singular value to a numerical cancellation bound, accumulating the rounding error of child contributions. Uncertainty can travel through stable pivots. A conservative estimate can also grow too quickly when several paths cancel. If that estimate alone prevents elimination, the solver projects the local bounds through a signed triangular solve before rejecting the candidate. This is a numerical rank heuristic. When refinement is enabled, a componentwise residual above `max(ir_tol, 1e-6)` after refinement is an error.
 
 The [tests](../tests/complex.rs) use a separate dense real representation of twice the dimension as an oracle. In the Windows release run the largest unrefined solve errors were 7.60e-15 for the symmetric case and 1.14e-14 for the Hermitian case. They also cover rank loss through scalar and paired hubs, nearby full-rank shifts, multiplier cancellation, Hermitian orientation changes and right-hand sides spanning the FP64 exponent range.
+
+The [panel tests](../tests/complex_panels.rs) check backward errors before refinement, 2x2 exchanges at panel boundaries, delayed pivots and inertia under congruence. The [Matrix Market benchmark](../examples/complex_bench.rs) reads unmodified complex symmetric or Hermitian files and times five numerical refactors after the initial factorization.
+
+On a Ryzen 7 9800X3D, three paired release runs pinned to one logical CPU gave the following median refactor times. The last column is `||b - Ax||∞ / (||A||∞ ||x||∞ + ||b||∞)` in the input ordering.
+
+| SuiteSparse input | Largest front | Scalar (ms) | Blocked (ms) | Ratio | Backward error |
+|---|---:|---:|---:|---:|---:|
+| Bai/mhd1280b | 24 | 1.67 | 1.57 | 1.07x | 1.42e-25 |
+| Bai/qc2534 | 271 | 440.65 | 103.90 | 4.24x | 1.36e-16 |
+| Cote/mplate | 1,122 | 5,811.27 | 933.82 | 6.22x | 1.92e-22 |
+
+The sum of these medians falls from 6.25 s to 1.04 s. The largest front in mhd1280b stays below the blocking threshold. Both solvers report six zero pivots for Oberwolfach/windscreen, so it has no successful solve time.
+
+```sh
+cargo run --release --example complex_bench -- mhd1280b.mtx qc2534.mtx mplate.mtx
+```
 
 ## Compatibility and architecture
 

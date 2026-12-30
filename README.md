@@ -140,7 +140,7 @@ flowchart TD
 | [src/symbolic/](src/symbolic/) | Elimination tree, column counts, supernode amalgamation, and assembly maps |
 | [src/kernel/](src/kernel/) | Frontal `LDL^T` pivoting and AVX-512, AVX2, AArch64 NEON, and scalar Schur kernels |
 | [src/numeric/](src/numeric/) | Multifrontal and compact factorization, selected inversion, batched solves, and refinement |
-| [src/complex/](src/complex/) | Unblocked FP64 complex symmetric `LDL^T` and Hermitian `LDL^H` solver |
+| [src/complex/](src/complex/) | Blocked FP64 complex symmetric `LDL^T` and Hermitian `LDL^H` solver with SIMD trailing updates |
 | [src/parallel/](src/parallel/) | Work-stealing assembly-tree DAG pool with idle-aware nested intra-front parallelism |
 | [src/ffi/](src/ffi/), [crates/native-hsl-coinhsl/](crates/native-hsl-coinhsl/) | C ABI handles and CoinHSL Fortran `MA27` / `MA57` drop-in entry points |
 

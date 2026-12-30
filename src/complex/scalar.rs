@@ -25,6 +25,8 @@ impl C64 {
             self.re.abs()
         } else if self.re == 0. {
             self.im.abs()
+        } else if (1e-145..=1e145).contains(&self.maxabs()) {
+            (self.re * self.re + self.im * self.im).sqrt()
         } else {
             self.re.hypot(self.im)
         }
