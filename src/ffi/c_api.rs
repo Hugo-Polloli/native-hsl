@@ -15,6 +15,9 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod z;
+pub use z::*;
+
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1197,6 +1200,111 @@ pub extern "C" fn native_hsl_solve_batch(
                 .map_err(|e| (map_solver_error(&e), e.to_string()));
             if result.is_ok() {
                 unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), sol, total) };
+            }
+            result
+        })?;
+        let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut stats = h.last_stats.write().unwrap_or_else(|e| e.into_inner());
+        stats.solve_ms = solve_ms;
+        stats.ir_steps = usize_to_i64_sat(steps);
+        stats.backward_error = error;
+        Ok(())
+    })
+}
+
+// =========================================================================
+// Reverse-Mode Differentiable Sparse Linear Algebra (backward)
+// =========================================================================
+
+/// Reverse-mode differentiation of symmetric `A x = b`, reusing the cached `LDL^T` factor.
+///
+/// Given forward solution `x[n]` and upstream gradient `grad_x[n] = dL/dx`:
+/// - Solves `A w = grad_x` (zero extra factorizations)
+/// - Writes `grad_b[i] = w[i]` (if `grad_b` is non-NULL; may alias `grad_x` or `x`)
+/// - Writes `grad_a_vals[p]` on the analyzed lower-triangle CSC pattern (if `grad_a_vals` is non-NULL):
+///   - diagonal `(i, i)`: `-w[i] * x[i]`
+///   - strict lower `(i, j)` (`i > j`): `-(w[i] * x[j] + w[j] * x[i])`
+///
+/// # Safety
+/// `handle` must be live; non-null buffers must be valid for `n` or `nnz` doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_hsl_backward(
+    handle: *mut NativeHslHandle,
+    n: i64,
+    nnz: i64,
+    x: *const f64,
+    grad_x: *const f64,
+    grad_a_vals: *mut f64,
+    grad_b: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if handle.is_null() || n <= 0 || nnz < 0 {
+            return Err(err_args(
+                "invalid handle, n <= 0, or nnz < 0 in native_hsl_backward",
+            ));
+        }
+        let n_usize = usize::try_from(n).map_err(|_| err_args("n overflows usize"))?;
+        let nnz_usize = usize::try_from(nnz).map_err(|_| err_args("nnz overflows usize"))?;
+        let h = unsafe { &*handle };
+        let state = h.state.read().unwrap_or_else(|e| e.into_inner());
+        if !state.factored || state.n != n_usize {
+            return Err(err_args(format!(
+                "solver not factored or dimension mismatch (factored={}, handle.n={}, got n={n_usize})",
+                state.factored, state.n
+            )));
+        }
+        if !grad_a_vals.is_null() && nnz_usize != state.nnz_a {
+            return Err(err_args(format!(
+                "nnz mismatch in native_hsl_backward: got {nnz_usize}, expected {}",
+                state.nnz_a
+            )));
+        }
+        if grad_x.is_null() {
+            return Err(err_args("null grad_x pointer in native_hsl_backward"));
+        }
+        if !grad_a_vals.is_null() && x.is_null() {
+            return Err(err_args(
+                "null x pointer with non-null grad_a_vals in native_hsl_backward",
+            ));
+        }
+        let gx_slice = unsafe { std::slice::from_raw_parts(grad_x, n_usize) };
+        let x_opt = if !grad_a_vals.is_null() {
+            Some(unsafe { std::slice::from_raw_parts(x, n_usize) })
+        } else {
+            None
+        };
+        let t0 = Instant::now();
+        let (steps, error) = with_thread_solve_ws(|(ws, out)| -> FfiResult<_> {
+            out.try_reserve_exact(n_usize.saturating_sub(out.len()))
+                .map_err(|_| err_oom(format!("failed to allocate adjoint buffer of len {n_usize}")))?;
+            out.resize(n_usize, 0.0);
+            let mut ga_buf = Vec::new();
+            if !grad_a_vals.is_null() && nnz_usize > 0 {
+                ga_buf.try_reserve_exact(nnz_usize).map_err(|_| {
+                    err_oom(format!("failed to allocate grad_a buffer of len {nnz_usize}"))
+                })?;
+                ga_buf.resize(nnz_usize, 0.0);
+            }
+            let ga_opt = if !grad_a_vals.is_null() {
+                Some(ga_buf.as_mut_slice())
+            } else {
+                None
+            };
+            let result = state
+                .solver
+                .backward_with_metrics(x_opt, gx_slice, ga_opt, &mut out[..n_usize], ws)
+                .map_err(|e| (map_solver_error(&e), e.to_string()));
+            if result.is_ok() {
+                if !grad_a_vals.is_null() && nnz_usize > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ga_buf.as_ptr(), grad_a_vals, nnz_usize);
+                    }
+                }
+                if !grad_b.is_null() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(out.as_ptr(), grad_b, n_usize);
+                    }
+                }
             }
             result
         })?;

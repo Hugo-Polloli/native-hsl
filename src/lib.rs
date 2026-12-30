@@ -760,6 +760,132 @@ impl NativeHslSolver {
         Ok(x)
     }
 
+    /// Reverse-mode differentiation of `A x = b` reusing the cached `LDL^T` factorization.
+    ///
+    /// Given the forward solution `x` and upstream gradient `grad_x = dL/dx`, computes
+    /// `(grad_a_vals, grad_b)` with zero extra factorizations:
+    /// - `grad_b = w` solving `A w = grad_x`
+    /// - `grad_a_vals` on the cached lower-triangle CSC sparsity pattern:
+    ///   - diagonal `(i, i)`: `-w[i] * x[i]`
+    ///   - strict lower `(i, j)` (`i > j`): `-(w[i] * x[j] + w[j] * x[i])`
+    pub fn backward(
+        &mut self,
+        x: &[f64],
+        grad_x: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>), SolverError> {
+        let mat = self
+            .cached_matrix
+            .as_ref()
+            .ok_or_else(|| SolverError::InternalError("analyze() not called".into()))?;
+        let n = mat.n;
+        let nnz = mat.values.len();
+        let mut grad_a = vec![0.0f64; nnz];
+        let mut grad_b = vec![0.0f64; n];
+        self.backward_into(x, grad_x, &mut grad_a, &mut grad_b)?;
+        Ok((grad_a, grad_b))
+    }
+
+    /// Preallocated reverse-mode differentiation of `A x = b` reusing the cached `LDL^T` factor.
+    pub fn backward_into(
+        &mut self,
+        x: &[f64],
+        grad_x: &[f64],
+        grad_a_vals: &mut [f64],
+        grad_b: &mut [f64],
+    ) -> Result<(), SolverError> {
+        let (n, nnz) = {
+            let mat = self
+                .cached_matrix
+                .as_ref()
+                .ok_or_else(|| SolverError::InternalError("analyze() not called".into()))?;
+            (mat.n, mat.values.len())
+        };
+        if self.numeric.is_none() && self.numeric_fp32.is_none() {
+            return Err(SolverError::InternalError("factor() not called".into()));
+        }
+        if x.len() != n || grad_x.len() != n || grad_b.len() != n || grad_a_vals.len() != nnz {
+            return Err(SolverError::InvalidDimensions(format!(
+                "backward_into length mismatch: x={}, grad_x={}, grad_a={}, grad_b={}, expected n={n}, nnz={nnz}",
+                x.len(),
+                grad_x.len(),
+                grad_a_vals.len(),
+                grad_b.len()
+            )));
+        }
+        numeric::multifrontal::validate_finite_values(x)?;
+        if n == 0 {
+            return Ok(());
+        }
+        self.solve_into(grad_x, grad_b)?;
+        let mat = self.cached_matrix.as_ref().unwrap();
+        Self::accumulate_sym_grad_a(mat, x, grad_b, grad_a_vals)
+    }
+
+    fn accumulate_sym_grad_a(
+        mat: &SymCscMatrix,
+        x: &[f64],
+        w: &[f64],
+        grad_a_vals: &mut [f64],
+    ) -> Result<(), SolverError> {
+        for j in 0..mat.n {
+            let xj = x[j];
+            let wj = w[j];
+            for p in mat.col_ptr[j]..mat.col_ptr[j + 1] {
+                let i = mat.row_idx[p];
+                let g = if i == j {
+                    -(wj * xj)
+                } else {
+                    -(w[i] * xj + wj * x[i])
+                };
+                if !g.is_finite() {
+                    return Err(SolverError::NumericFailure(
+                        "non-finite matrix gradient in backward".into(),
+                    ));
+                }
+                grad_a_vals[p] = g;
+            }
+        }
+        Ok(())
+    }
+
+    /// Concurrent reverse-mode differentiation taking `&self` and caller-owned [`SolveWorkspace`].
+    pub(crate) fn backward_with_metrics(
+        &self,
+        x: Option<&[f64]>,
+        grad_x: &[f64],
+        grad_a_vals: Option<&mut [f64]>,
+        grad_b: &mut [f64],
+        ws: &mut SolveWorkspace,
+    ) -> Result<(usize, f64), SolverError> {
+        let mat = self
+            .cached_matrix
+            .as_ref()
+            .ok_or_else(|| SolverError::InternalError("analyze() not called".into()))?;
+        let n = mat.n;
+        let nnz = mat.values.len();
+        if grad_x.len() != n || grad_b.len() != n {
+            return Err(SolverError::InvalidDimensions(
+                "backward vector length mismatch".into(),
+            ));
+        }
+        if let Some(ga) = grad_a_vals.as_ref() {
+            let xv = x.ok_or_else(|| {
+                SolverError::InvalidMatrix("backward requires x when grad_a_vals is requested".into())
+            })?;
+            if xv.len() != n || ga.len() != nnz {
+                return Err(SolverError::InvalidDimensions(
+                    "backward x or grad_a_vals length mismatch".into(),
+                ));
+            }
+            numeric::multifrontal::validate_finite_values(xv)?;
+        }
+        let metrics = self.solve_batch_with_metrics(grad_x, grad_b, 1, ws)?;
+        if let Some(ga) = grad_a_vals {
+            Self::accumulate_sym_grad_a(mat, x.unwrap(), grad_b, ga)?;
+        }
+        Ok(metrics)
+    }
+
     /// Lock-free, thread-safe concurrent solve taking `&self` and caller-owned [`SolveWorkspace`].
     ///
     /// Multiple threads may invoke this concurrently on a shared `&NativeHslSolver`

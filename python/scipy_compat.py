@@ -412,6 +412,26 @@ class SuperLDLT:
         """Diagonal of the inverse in original variable order."""
         return self._solver.inv_diag()
 
+    def backward(
+        self, x: ArrayLike, grad_x: ArrayLike
+    ) -> Tuple[sp.csc_matrix, NDArray[np.float64]]:
+        """Reverse-mode differentiation of `A x = b` reusing the cached `LDL^T` factor.
+
+        Returns `(grad_A, grad_b)` where `grad_A` is a lower-triangle `csc_matrix`
+        matching the factored pattern (with off-diagonal entries `-(w_i x_j + w_j x_i)`
+        accounting for symmetric perturbation `A_ij = A_ji`).
+        """
+        if self.closed:
+            raise RuntimeError("SuperLDLT solver has already been closed")
+        grad_a_vals, grad_b = self._solver.backward(x, grad_x)
+        if self._pattern_col_ptr is None or self._pattern_row_idx is None:
+            raise RuntimeError("SuperLDLT pattern unavailable for backward()")
+        grad_a = sp.csc_matrix(
+            (grad_a_vals, self._pattern_row_idx.copy(), self._pattern_col_ptr.copy()),
+            shape=self.shape,
+        )
+        return grad_a, grad_b
+
     def selected_inv(self) -> sp.csc_matrix:
         """Symmetric CSC of known inverse entries. Missing positions are unknown.
 

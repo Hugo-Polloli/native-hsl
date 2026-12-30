@@ -175,6 +175,23 @@ int32_t native_hsl_selected_inv(
     int64_t *col_ptr, int64_t *row_idx, double *values, int64_t *nnz
 );
 
+/* Reverse-mode differentiation of symmetric A * x = b reusing the cached LDL^T factor.
+   Given forward solution x[n] and upstream gradient grad_x[n] = dL/dx:
+   - grad_b[n] = w solving A * w = grad_x (may be NULL; may alias grad_x or x)
+   - grad_a_vals[nnz] = dL/dA on the analyzed lower-triangle CSC pattern (may be NULL):
+       diagonal (i, i):      -w[i] * x[i]
+       strict lower (i > j): -(w[i] * x[j] + w[j] * x[i])
+   When grad_a_vals is non-NULL, nnz must equal stats.nnz_a. */
+int32_t native_hsl_backward(
+    NativeHslHandle *handle,
+    int64_t n,
+    int64_t nnz,
+    const double *x,
+    const double *grad_x,
+    double *grad_a_vals,
+    double *grad_b
+);
+
 /* Retrieve latest factorization/solve statistics. */
 int32_t native_hsl_get_stats(
     const NativeHslHandle *handle,
@@ -183,6 +200,105 @@ int32_t native_hsl_get_stats(
 
 /* Destroy a solver handle previously created by native_hsl_create. */
 int32_t native_hsl_destroy(NativeHslHandle *handle);
+
+/* =========================================================================
+ * Complex128 symmetric (LDL^T) and Hermitian (LDL^H) sparse direct API
+ * ========================================================================= */
+
+typedef struct NativeHslComplex64 {
+    double re;
+    double im;
+} NativeHslComplex64;
+
+/* Complex matrix symmetry conventions */
+#define NATIVE_HSL_COMPLEX_SYMMETRIC      6  /* A = A^T (diagonal may be complex) */
+#define NATIVE_HSL_COMPLEX_HERMITIAN     -4  /* A = A^H (diagonal must be real) */
+
+/* Opaque complex solver handle */
+typedef struct NativeHslComplexHandle NativeHslComplexHandle;
+
+/* Create a new complex solver handle. opts may be NULL for defaults. */
+int32_t native_hsl_z_create(
+    int32_t matrix_type,
+    const NativeHslOptions *opts,
+    NativeHslComplexHandle **out_handle
+);
+
+/* Analyze (if needed) and factor a 0-based lower-triangle complex CSC matrix. */
+int32_t native_hsl_z_factor_csc(
+    NativeHslComplexHandle *handle,
+    int64_t n,
+    const int64_t *col_ptr,
+    const int64_t *row_idx,
+    const NativeHslComplex64 *values
+);
+
+/* Fast values-only complex refactorization reusing the analyzed CSC sparsity pattern. */
+int32_t native_hsl_z_refactor_values(
+    NativeHslComplexHandle *handle,
+    int64_t nnz,
+    const NativeHslComplex64 *values
+);
+
+/* Solve complex A * sol = rhs. rhs == sol is safe. */
+int32_t native_hsl_z_solve(
+    NativeHslComplexHandle *handle,
+    int64_t n,
+    const NativeHslComplex64 *rhs,
+    NativeHslComplex64 *sol
+);
+
+/* Solve complex A * sol = rhs for nrhs column-major (n x nrhs) right-hand sides. */
+int32_t native_hsl_z_solve_batch(
+    NativeHslComplexHandle *handle,
+    int64_t n,
+    int64_t nrhs,
+    const NativeHslComplex64 *rhs,
+    NativeHslComplex64 *sol
+);
+
+/* Complex inverse diagonal diag(A^-1) in original order into out[n]. */
+int32_t native_hsl_z_inv_diag(
+    NativeHslComplexHandle *handle,
+    int64_t n,
+    NativeHslComplex64 *out
+);
+
+/* Complex selected inverse on the stored factor pattern (sorted 0-based lower CSC).
+   Uses the same two-step query protocol as native_hsl_selected_inv: pass capacity=0
+   and three NULL pointers to obtain *nnz without computing the inverse. */
+int32_t native_hsl_z_selected_inv(
+    NativeHslComplexHandle *handle,
+    int64_t n,
+    int64_t capacity,
+    int64_t *col_ptr,
+    int64_t *row_idx,
+    NativeHslComplex64 *values,
+    int64_t *nnz
+);
+
+/* Complex reverse-mode differentiation of A * x = b for a real-valued loss L(x).
+   Uses Euclidean / PyTorch Wirtinger convention: grad_z = dL/d(Re z) + i * dL/d(Im z),
+   so dL = Re(grad_z^H * dz). Solves A^H * w = grad_x reusing cached factors.
+   grad_a_vals and grad_b may individually be NULL; grad_b may alias grad_x or x. */
+int32_t native_hsl_z_backward(
+    NativeHslComplexHandle *handle,
+    int64_t n,
+    int64_t nnz,
+    const NativeHslComplex64 *x,
+    const NativeHslComplex64 *grad_x,
+    NativeHslComplex64 *grad_a_vals,
+    NativeHslComplex64 *grad_b
+);
+
+/* Retrieve latest complex solver statistics. */
+int32_t native_hsl_z_get_stats(
+    const NativeHslComplexHandle *handle,
+    NativeHslStats *out_stats
+);
+
+/* Destroy a complex solver handle created by native_hsl_z_create. */
+int32_t native_hsl_z_destroy(NativeHslComplexHandle *handle);
 
 #ifdef __cplusplus
 }

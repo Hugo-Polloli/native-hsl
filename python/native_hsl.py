@@ -29,6 +29,19 @@ NATIVE_HSL_ERR_PATTERN_MISMATCH = -4
 NATIVE_HSL_ERR_OOM = -5
 NATIVE_HSL_ERR_PANIC = -99
 
+# Complex matrix types matching include/native_hsl.h
+NATIVE_HSL_COMPLEX_SYMMETRIC = 6
+NATIVE_HSL_COMPLEX_HERMITIAN = -4
+
+COMPLEX_TYPE_MAP: Dict[Union[str, int], int] = {
+    "symmetric": NATIVE_HSL_COMPLEX_SYMMETRIC,
+    "sym": NATIVE_HSL_COMPLEX_SYMMETRIC,
+    "hermitian": NATIVE_HSL_COMPLEX_HERMITIAN,
+    "herm": NATIVE_HSL_COMPLEX_HERMITIAN,
+    NATIVE_HSL_COMPLEX_SYMMETRIC: NATIVE_HSL_COMPLEX_SYMMETRIC,
+    NATIVE_HSL_COMPLEX_HERMITIAN: NATIVE_HSL_COMPLEX_HERMITIAN,
+}
+
 # Verified runtime default in src/lib.rs (`SolverOptions::default()`)
 DEFAULT_SMALL_PIVOT_TOL = 1e-15
 
@@ -295,6 +308,44 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ]
         lib.native_hsl_selected_inv.restype = c_int32
 
+    if hasattr(lib, "native_hsl_backward"):
+        lib.native_hsl_backward.argtypes = [
+            c_void_p, c_int64, c_int64, c_double_p, c_double_p, c_double_p, c_double_p
+        ]
+        lib.native_hsl_backward.restype = c_int32
+
+    if hasattr(lib, "native_hsl_z_create"):
+        lib.native_hsl_z_create.argtypes = [
+            c_int32, ctypes.POINTER(NativeHslOptionsC), ctypes.POINTER(c_void_p)
+        ]
+        lib.native_hsl_z_create.restype = c_int32
+        lib.native_hsl_z_factor_csc.argtypes = [
+            c_void_p, c_int64, c_int64_p, c_int64_p, c_double_p
+        ]
+        lib.native_hsl_z_factor_csc.restype = c_int32
+        lib.native_hsl_z_refactor_values.argtypes = [c_void_p, c_int64, c_double_p]
+        lib.native_hsl_z_refactor_values.restype = c_int32
+        lib.native_hsl_z_solve.argtypes = [c_void_p, c_int64, c_double_p, c_double_p]
+        lib.native_hsl_z_solve.restype = c_int32
+        lib.native_hsl_z_solve_batch.argtypes = [
+            c_void_p, c_int64, c_int64, c_double_p, c_double_p
+        ]
+        lib.native_hsl_z_solve_batch.restype = c_int32
+        lib.native_hsl_z_inv_diag.argtypes = [c_void_p, c_int64, c_double_p]
+        lib.native_hsl_z_inv_diag.restype = c_int32
+        lib.native_hsl_z_selected_inv.argtypes = [
+            c_void_p, c_int64, c_int64, c_int64_p, c_int64_p, c_double_p, c_int64_p
+        ]
+        lib.native_hsl_z_selected_inv.restype = c_int32
+        lib.native_hsl_z_backward.argtypes = [
+            c_void_p, c_int64, c_int64, c_double_p, c_double_p, c_double_p, c_double_p
+        ]
+        lib.native_hsl_z_backward.restype = c_int32
+        lib.native_hsl_z_get_stats.argtypes = [c_void_p, ctypes.POINTER(NativeHslStatsC)]
+        lib.native_hsl_z_get_stats.restype = c_int32
+        lib.native_hsl_z_destroy.argtypes = [c_void_p]
+        lib.native_hsl_z_destroy.restype = c_int32
+
     lib.native_hsl_get_stats.argtypes = [c_void_p, ctypes.POINTER(NativeHslStatsC)]
     lib.native_hsl_get_stats.restype = c_int32
 
@@ -445,6 +496,55 @@ def _as_float64_buf(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int
         else ctypes.POINTER(ctypes.c_double)()
     )
     return buf, ptr, n
+
+
+def _as_complex128_buf(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int]:
+    """Convert a sequence or NumPy array to interleaved float64 (complex128) buffer + ptr + complex len."""
+    if _np is not None:
+        arr = _np.require(seq, dtype=_np.complex128, requirements=["C", "A"]).ravel()
+        ptr = (
+            arr.view(_np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            if arr.size > 0
+            else ctypes.POINTER(ctypes.c_double)()
+        )
+        return arr, ptr, int(arr.size)
+    vals = [complex(v) for v in seq]
+    n = len(vals)
+    flat: List[float] = []
+    for z in vals:
+        flat.append(z.real)
+        flat.append(z.imag)
+    buf = (ctypes.c_double * (2 * n))(*flat)
+    ptr = (
+        ctypes.cast(buf, ctypes.POINTER(ctypes.c_double))
+        if n > 0
+        else ctypes.POINTER(ctypes.c_double)()
+    )
+    return buf, ptr, n
+
+
+def _output_complex_buffer(length: int) -> Tuple[Any, ctypes.POINTER(ctypes.c_double)]:
+    if _np is None:
+        buf = (ctypes.c_double * (2 * length))()
+        ptr = (
+            ctypes.cast(buf, ctypes.POINTER(ctypes.c_double))
+            if length > 0
+            else ctypes.POINTER(ctypes.c_double)()
+        )
+        return buf, ptr
+    out = _np.empty(length, dtype=_np.complex128)
+    ptr = (
+        out.view(_np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        if length > 0
+        else ctypes.POINTER(ctypes.c_double)()
+    )
+    return out, ptr
+
+
+def _output_complex_array(buf: Any, length: int) -> Any:
+    if _np is None:
+        return [complex(buf[2 * i], buf[2 * i + 1]) for i in range(length)]
+    return buf if length == buf.size else buf[:length].copy()
 
 
 def _output_buffer(kind: Any, length: int) -> Tuple[Any, Any]:
@@ -964,6 +1064,37 @@ class NativeHslSolver:
         self.factor_triplets(n, rows, cols, values)
         return self.solve(rhs)
 
+    def backward(self, x: Any, grad_x: Any) -> Tuple[Any, Any]:
+        """Reverse-mode differentiation of `A x = b` reusing the cached `LDL^T` factor.
+
+        Given forward solution `x` and upstream gradient `grad_x = dL/dx`, returns
+        `(grad_a_vals, grad_b)` where:
+        - `grad_b = w` solving `A w = grad_x` (zero extra factorizations)
+        - `grad_a_vals` matches the analyzed lower-triangle CSC pattern:
+          diagonal `-w[i] * x[i]`, strict lower `-(w[i] * x[j] + w[j] * x[i])`.
+        """
+        handle = self._require_handle()
+        if not hasattr(self._lib, "native_hsl_backward"):
+            raise RuntimeError("The loaded native-hsl library lacks backward()")
+        _x_keep, x_ptr, x_len = _as_float64_buf(x)
+        _gx_keep, gx_ptr, gx_len = _as_float64_buf(grad_x)
+        n = self._n
+        if n and (x_len != n or gx_len != n):
+            raise ValueError(
+                f"x ({x_len}) and grad_x ({gx_len}) lengths must match matrix dimension {n}"
+            )
+        nnz = self._csc_nnz if self._csc_nnz is not None else int(self.stats()["nnz_a"])
+        ga_buf, ga_ptr = _output_buffer(ctypes.c_double, nnz)
+        gb_buf, gb_ptr = _output_buffer(ctypes.c_double, n)
+        _check_status(
+            self._lib.native_hsl_backward(
+                handle, ctypes.c_int64(n), ctypes.c_int64(nnz), x_ptr, gx_ptr, ga_ptr, gb_ptr
+            ),
+            "native_hsl_backward",
+            self._lib,
+        )
+        return _output_array(ga_buf, nnz), _output_array(gb_buf, n)
+
     def stats(self) -> SolverStats:
         """Return the latest solver statistics as a SolverStats dictionary."""
         handle = self._require_handle()
@@ -971,6 +1102,238 @@ class NativeHslSolver:
         _check_status(
             self._lib.native_hsl_get_stats(handle, ctypes.byref(st)),
             "native_hsl_get_stats",
+            self._lib,
+        )
+        return _stats_to_dict(st)
+
+
+class NativeHslComplexSolver:
+    """High-level Python interface to `native-hsl` complex symmetric (`LDL^T`) and
+    Hermitian (`LDL^H`) sparse direct solver, selected inversion, and `backward`.
+    """
+
+    def __init__(
+        self,
+        matrix_type: Union[str, int] = "symmetric",
+        *,
+        ordering: Optional[Union[str, int]] = None,
+        pivot_threshold: Optional[float] = None,
+        small_pivot_tol: Optional[float] = None,
+        scaling: Optional[bool] = None,
+        nemin: Optional[int] = None,
+        num_threads: Optional[int] = None,
+        max_ir_steps: Optional[int] = None,
+        ir_tol: Optional[float] = None,
+        lib_path: Optional[Union[str, os.PathLike[str]]] = None,
+    ) -> None:
+        self._lib = load_library(lib_path)
+        if not hasattr(self._lib, "native_hsl_z_create"):
+            raise RuntimeError("The loaded native-hsl library lacks complex LDL support")
+        key = matrix_type.lower() if isinstance(matrix_type, str) else matrix_type
+        if key not in COMPLEX_TYPE_MAP:
+            raise ValueError(f"Unknown complex matrix_type: {matrix_type!r}")
+        self._matrix_type = COMPLEX_TYPE_MAP[key]
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._n: int = 0
+        self._nnz: Optional[int] = None
+
+        opts = NativeHslOptionsC()
+        _check_status(
+            self._lib.native_hsl_default_options(ctypes.byref(opts)),
+            "native_hsl_default_options",
+            self._lib,
+        )
+        if ordering is not None:
+            ord_key = ordering.lower() if isinstance(ordering, str) else ordering
+            if ord_key not in ORDERING_MAP:
+                raise ValueError(f"Unknown ordering strategy: {ordering!r}")
+            opts.ordering = ORDERING_MAP[ord_key]
+        if scaling is not None:
+            opts.scaling = 1 if scaling else 0
+        if nemin is not None:
+            opts.nemin = int(nemin)
+        if num_threads is not None:
+            opts.num_threads = int(num_threads)
+        if max_ir_steps is not None:
+            opts.max_ir_steps = int(max_ir_steps)
+        if pivot_threshold is not None:
+            opts.pivot_threshold = float(pivot_threshold)
+        if small_pivot_tol is not None:
+            opts.small_pivot_tol = float(small_pivot_tol)
+        if ir_tol is not None:
+            opts.ir_tol = float(ir_tol)
+
+        handle = ctypes.c_void_p()
+        _check_status(
+            self._lib.native_hsl_z_create(
+                ctypes.c_int32(self._matrix_type), ctypes.byref(opts), ctypes.byref(handle)
+            ),
+            "native_hsl_z_create",
+            self._lib,
+        )
+        self._handle = handle
+
+    @property
+    def closed(self) -> bool:
+        return self._handle is None or not bool(self._handle.value)
+
+    def _require_handle(self) -> ctypes.c_void_p:
+        if self._handle is None or not self._handle.value:
+            raise RuntimeError("NativeHslComplexSolver handle has already been closed")
+        return self._handle
+
+    def close(self) -> None:
+        if self._handle is not None and self._handle.value:
+            handle = self._handle
+            self._handle = None
+            self._lib.native_hsl_z_destroy(handle)
+
+    def __enter__(self) -> "NativeHslComplexSolver":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def factor_csc(
+        self, n: int, col_ptr: Any, row_idx: Any, values: Any
+    ) -> SolverStats:
+        """Analyze (if needed) and factor a 0-based lower-triangle complex CSC matrix."""
+        handle = self._require_handle()
+        cp_keep, cp_ptr, cp_len = _as_int64_buf(col_ptr)
+        ri_keep, ri_ptr, ri_len = _as_int64_buf(row_idx)
+        _v_keep, v_ptr, v_len = _as_complex128_buf(values)
+        if cp_len != int(n) + 1 or int(n) < 0:
+            raise ValueError(f"expected non-negative n and n+1 col_ptr entries, got {n}, {cp_len}")
+        if int(cp_keep[-1]) != ri_len or ri_len != v_len:
+            raise ValueError(
+                f"inconsistent CSC lengths: col_ptr[-1]={cp_keep[-1]}, row_idx={ri_len}, values={v_len}"
+            )
+        _check_status(
+            self._lib.native_hsl_z_factor_csc(
+                handle, ctypes.c_int64(int(n)), cp_ptr, ri_ptr, v_ptr
+            ),
+            "native_hsl_z_factor_csc",
+            self._lib,
+        )
+        self._n = int(n)
+        self._nnz = ri_len
+        return self.stats()
+
+    def refactor_values(self, values: Any) -> SolverStats:
+        """Refactorize with new complex values on the previously analyzed CSC pattern."""
+        handle = self._require_handle()
+        if self._nnz is None:
+            raise RuntimeError("refactor_values requires a prior factor_csc() call")
+        _v_keep, v_ptr, v_len = _as_complex128_buf(values)
+        if v_len != self._nnz:
+            raise ValueError(f"values length {v_len} != cached CSC nnz ({self._nnz})")
+        _check_status(
+            self._lib.native_hsl_z_refactor_values(handle, ctypes.c_int64(v_len), v_ptr),
+            "native_hsl_z_refactor_values",
+            self._lib,
+        )
+        return self.stats()
+
+    def solve(self, rhs: Any) -> Tuple[Any, SolverStats]:
+        """Solve complex `A x = rhs`, returning `(x, stats)`."""
+        handle = self._require_handle()
+        _b_keep, b_ptr, n = _as_complex128_buf(rhs)
+        if n != self._n:
+            raise ValueError(f"rhs length {n} != matrix dimension {self._n}")
+        sol, sol_ptr = _output_complex_buffer(n)
+        _check_status(
+            self._lib.native_hsl_z_solve(handle, ctypes.c_int64(n), b_ptr, sol_ptr),
+            "native_hsl_z_solve",
+            self._lib,
+        )
+        return _output_complex_array(sol, n), self.stats()
+
+    def inv_diag(self) -> Any:
+        """Return `diag(A^-1)` in original variable order as `complex128` array or list."""
+        handle = self._require_handle()
+        n = self._n
+        diag, d_ptr = _output_complex_buffer(n)
+        _check_status(
+            self._lib.native_hsl_z_inv_diag(handle, ctypes.c_int64(n), d_ptr),
+            "native_hsl_z_inv_diag",
+            self._lib,
+        )
+        return _output_complex_array(diag, n)
+
+    def selected_inv(self) -> SelectedInverse:
+        """Return `(col_ptr, row_idx, values)` of `A^-1` on the stored factor pattern
+        in sorted 0-based lower CSC (original variable order).
+        """
+        handle = self._require_handle()
+        n = self._n
+        func = self._lib.native_hsl_z_selected_inv
+        nnz = ctypes.c_int64()
+        _check_status(
+            func(handle, ctypes.c_int64(n), ctypes.c_int64(0), None, None, None, ctypes.byref(nnz)),
+            "native_hsl_z_selected_inv",
+            self._lib,
+        )
+        capacity = nnz.value
+        col_ptr, cp_ptr = _output_buffer(ctypes.c_int64, n + 1)
+        row_idx, ri_ptr = _output_buffer(ctypes.c_int64, capacity)
+        values, val_ptr = _output_complex_buffer(capacity)
+        _check_status(
+            func(
+                handle,
+                ctypes.c_int64(n),
+                ctypes.c_int64(capacity),
+                cp_ptr,
+                ri_ptr,
+                val_ptr,
+                ctypes.byref(nnz),
+            ),
+            "native_hsl_z_selected_inv",
+            self._lib,
+        )
+        return SelectedInverse(
+            _output_array(col_ptr, n + 1),
+            _output_array(row_idx, nnz.value),
+            _output_complex_array(values, nnz.value),
+        )
+
+    def backward(self, x: Any, grad_x: Any) -> Tuple[Any, Any]:
+        """Reverse-mode differentiation of complex `A x = b` for real-valued loss `L(x)`.
+
+        Uses the Euclidean / PyTorch Wirtinger convention (`grad_z = dL/d(Re z) + i*dL/d(Im z)`).
+        Returns `(grad_a_vals, grad_b)` on the analyzed lower-triangle CSC pattern.
+        """
+        handle = self._require_handle()
+        _x_keep, x_ptr, x_len = _as_complex128_buf(x)
+        _gx_keep, gx_ptr, gx_len = _as_complex128_buf(grad_x)
+        n = self._n
+        if x_len != n or gx_len != n:
+            raise ValueError(
+                f"x ({x_len}) and grad_x ({gx_len}) lengths must match matrix dimension {n}"
+            )
+        nnz = self._nnz if self._nnz is not None else int(self.stats()["nnz_a"])
+        ga_buf, ga_ptr = _output_complex_buffer(nnz)
+        gb_buf, gb_ptr = _output_complex_buffer(n)
+        _check_status(
+            self._lib.native_hsl_z_backward(
+                handle, ctypes.c_int64(n), ctypes.c_int64(nnz), x_ptr, gx_ptr, ga_ptr, gb_ptr
+            ),
+            "native_hsl_z_backward",
+            self._lib,
+        )
+        return _output_complex_array(ga_buf, nnz), _output_complex_array(gb_buf, n)
+
+    def stats(self) -> SolverStats:
+        handle = self._require_handle()
+        st = NativeHslStatsC()
+        _check_status(
+            self._lib.native_hsl_z_get_stats(handle, ctypes.byref(st)),
+            "native_hsl_z_get_stats",
             self._lib,
         )
         return _stats_to_dict(st)
@@ -984,6 +1347,8 @@ __all__ = [
     "NATIVE_HSL_ERR_PATTERN_MISMATCH",
     "NATIVE_HSL_ERR_OOM",
     "NATIVE_HSL_ERR_PANIC",
+    "NATIVE_HSL_COMPLEX_SYMMETRIC",
+    "NATIVE_HSL_COMPLEX_HERMITIAN",
     "DEFAULT_SMALL_PIVOT_TOL",
     "Inertia",
     "SelectedInverse",
@@ -998,6 +1363,7 @@ __all__ = [
     "NativeHslOptionsC",
     "NativeHslStatsC",
     "NativeHslSolver",
+    "NativeHslComplexSolver",
     "load_library",
     "last_error_message",
 ]

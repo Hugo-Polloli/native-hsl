@@ -13,7 +13,7 @@ mod panel;
 use panel::Panel;
 
 #[derive(Clone, Copy)]
-struct Pair {
+pub(super) struct Pair {
     // The lower entry is b. The upper entry is star(b).
     a: C,
     b: C,
@@ -60,7 +60,7 @@ impl Pair {
     // Right solve for panel rows. A column solve instead uses D^-1 on the
     // left, which exchanges the off-diagonal entries in these formulas.
     #[inline]
-    fn solve<const H: bool, const ROW: bool>(self, x: C, y: C) -> (C, C) {
+    pub(super) fn solve<const H: bool, const ROW: bool>(self, x: C, y: C) -> (C, C) {
         let b = if ROW { self.b } else { star::<H>(self.b) };
         let eval = |u: C, v: C| {
             (
@@ -95,13 +95,13 @@ impl Pair {
 }
 
 #[derive(Clone, Copy)]
-enum Block {
+pub(super) enum Block {
     One(C),
     Two(Pair),
 }
 
 impl Block {
-    fn width(self) -> usize {
+    pub(super) fn width(self) -> usize {
         match self {
             Self::One(_) => 1,
             Self::Two(_) => 2,
@@ -127,18 +127,18 @@ impl Block {
     }
 }
 
-struct Front {
-    rows: Vec<usize>,
-    panel: Vec<C>,
-    blocks: Vec<Block>,
-    nelim: usize,
+pub(super) struct Front {
+    pub(super) rows: Vec<usize>,
+    pub(super) panel: Vec<C>,
+    pub(super) blocks: Vec<Block>,
+    pub(super) nelim: usize,
     delayed: usize,
 }
 
 pub(super) struct Factor {
     pub(super) stats: ComplexStats,
-    fronts: Vec<Front>,
-    scale: Vec<f64>,
+    pub(super) fronts: Vec<Front>,
+    pub(super) scale: Vec<f64>,
     values: Vec<C>,
 }
 
@@ -161,7 +161,7 @@ fn numerical() -> SolverError {
 
 /// Index in a lower triangle with columns of lengths m, m-1, ..., 1.
 #[inline]
-fn at(m: usize, i: usize, j: usize) -> usize {
+pub(super) fn at(m: usize, i: usize, j: usize) -> usize {
     debug_assert!(j <= i && i < m);
     packed_col_offset(m, j) + (i - j)
 }
