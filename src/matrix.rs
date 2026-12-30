@@ -1396,7 +1396,7 @@ impl SymCscMatrix {
     }
 
     #[inline]
-    fn ruiz_scale_from(
+    pub(crate) fn ruiz_scale_from(
         &self,
         scale: Vec<f64>,
         scale_is_ones: bool,

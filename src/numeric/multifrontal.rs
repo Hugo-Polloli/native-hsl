@@ -1661,23 +1661,27 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
             continue;
         }
 
-        // Honor the caller's pivot_threshold on the first pass. Only retry at a
-        // stricter threshold (0.2) after a measured failure: persistent excess
-        // rank loss or poor scaled backward error under extreme scale spread /
-        // severe pivot growth. Keep the original factor if delays or fill explode.
+        // A matching can give the two sides of a saddle point very different
+        // units. If their scales span more than one significand, an accurate
+        // solve in scaled units can still lose a row of the original system.
         let can_retry_u = opts.scaling
             && opts.small_pivot_tol > 0.
             && opts.pivot_threshold < crate::matrix::balance::RETRY_THRESHOLD;
-        if can_retry_u {
+        let inspect_scale = opts.scaling
+            && opts.small_pivot_tol > 0.
+            && opts.pivot_threshold
+                >= crate::kernel::power_of_two(-crate::matrix::balance::MATCH_BITS);
+        let spread = if inspect_scale {
+            crate::matrix::balance::range(factor.data.scale.iter().copied())
+        } else {
+            0
+        };
+        let rebalance = spread > f64::MANTISSA_DIGITS as i32
+            && probe_original_error(mat, &factor, sym).is_some_and(|e| e > 1e-10);
+        if can_retry_u || rebalance {
             let mut probe_berr = None;
-            let mut need_u_retry = excess_rank_loss;
-            // Skip growth scans and probe solves for deliberately tiny thresholds
-            // (e.g. IPOPT u = 1e-8) and well-equilibrated scales with small spread.
-            if !excess_rank_loss
-                && opts.pivot_threshold
-                    >= crate::kernel::power_of_two(-crate::matrix::balance::MATCH_BITS)
-            {
-                let spread = crate::matrix::balance::range(factor.data.scale.iter().copied());
+            let mut need_u_retry = excess_rank_loss || rebalance;
+            if !need_u_retry && inspect_scale {
                 if spread > f64::MANTISSA_DIGITS as i32
                     || (spread >= 6 && factor_max_diag_growth(&factor) > 1e6)
                 {
@@ -1689,15 +1693,20 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                 }
             }
             if need_u_retry {
-                let mut retry_scale = factor.data.scale.clone();
-                if probe_berr.is_some()
+                let retry_scale = if rebalance {
+                    mat.ruiz_scale_from(vec![1.; n], true, 10, 1e-2)
+                } else if probe_berr.is_some()
                     && !recycle.scale_coverage.searched
                     && let Some(matched) = mat.matched_scale(deficit, Some(&factor.data.scale))
                 {
-                    retry_scale = matched;
-                }
+                    matched
+                } else {
+                    factor.data.scale.clone()
+                };
                 let stricter = SolverOptions {
-                    pivot_threshold: crate::matrix::balance::RETRY_THRESHOLD,
+                    pivot_threshold: opts
+                        .pivot_threshold
+                        .max(crate::matrix::balance::RETRY_THRESHOLD),
                     ..opts.clone()
                 };
                 let mut retry_recycle = FactorBufferRecycle::new();
@@ -1731,7 +1740,12 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                                 .saturating_mul(2)
                                 .saturating_add(1024);
                     let retry_loss = retry.stats.num_zero_pivots + retry.stats.num_static_reg;
-                    let accept = if let Some(orig_berr) = probe_berr {
+                    let accept = if rebalance {
+                        !fill_exploded
+                            && retry_loss <= orig_loss
+                            && probe_original_error(mat, &retry, sym).is_some_and(|e| e <= 1e-10)
+                            && probe_scaled_backward_error(mat, &retry, sym) <= 1e-10
+                    } else if let Some(orig_berr) = probe_berr {
                         if fill_exploded || retry_loss > orig_loss {
                             false
                         } else {
@@ -1806,6 +1820,27 @@ fn safe_scaled_entry(v: f64, si: f64, sj: f64) -> f64 {
     } else {
         first * sj
     }
+}
+
+fn probe_original_error(
+    mat: &SymCscMatrix,
+    factor: &NumericFactor,
+    sym: &SymbolicAnalysis,
+) -> Option<f64> {
+    let mut work: Vec<_> = (0..mat.n)
+        .map(|i| if i % 2 == 0 { 1. } else { -0.75 })
+        .collect();
+    let mut rhs = vec![0.; mat.n];
+    mat.spmv(&work, &mut rhs);
+    if rhs.iter().any(|b| !b.is_finite()) {
+        return None;
+    }
+    let mut x = rhs.clone();
+    crate::numeric::solve::solve_in_place(factor, sym, &mut x);
+    let norm = mat.inf_norm_with_buf(&mut work);
+    Some(crate::numeric::solve::compute_backward_error(
+        mat, &x, &rhs, &mut work, norm,
+    ))
 }
 
 fn probe_scaled_backward_error(
@@ -5002,6 +5037,38 @@ mod tests {
         assert!(matches!(factor(&a), Err(SolverError::InvalidMatrix(_))));
         a.col_ptr[1] = 1;
         factor(&a).unwrap();
+    }
+
+    #[test]
+    fn a_small_error_in_scaled_units_can_erase_a_physical_coefficient() {
+        let a = SymCscMatrix::from_lower_csc(2, vec![0, 2, 2], vec![0, 1], vec![1., 1.]).unwrap();
+        let opts = SolverOptions {
+            num_threads: 1,
+            ..Default::default()
+        };
+        let pool = DagThreadPool::new(1);
+        let sym = crate::symbolic::analyze(&a, &opts).unwrap();
+        // A unit diagonal becomes 2^-80 in the equilibrated matrix. Losing
+        // that term is invisible at the scale of the off-diagonal ones.
+        let mut rounded = a.clone();
+        rounded.values[0] = 0.;
+        let s = 2_f64.powi(40);
+        let (f, _) = factor_validated(
+            &rounded,
+            &sym,
+            &opts,
+            &pool,
+            DEFAULT_MAX_FRONT_BYTES,
+            &mut FactorBufferRecycle::new(),
+            Instant::now(),
+            &mut None,
+            Some(vec![s.recip(), s]),
+        )
+        .unwrap();
+        assert!(probe_scaled_backward_error(&a, &f, &sym) < 1e-20);
+        assert!(probe_original_error(&a, &f, &sym).unwrap() > 0.1);
+        let accurate = factor_multifrontal(&a, &sym, &opts, &pool).unwrap();
+        assert!(probe_original_error(&a, &accurate, &sym).unwrap() < 1e-15);
     }
 
     #[test]
