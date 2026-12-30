@@ -2210,9 +2210,8 @@ fn test_compact_factor_smaller_sym_panics_instead_of_oob() {
     use native_hsl::parallel::dag_pool::DagThreadPool;
     use native_hsl::symbolic::analyze;
 
-    // Build a narrow-band 1D chain (n = 600) that triggers the CompactFactor path,
-    // and pair it with a smaller SymbolicAnalysis (n = 16) + mutated factor.n = 16.
-    // Must panic cleanly via compact.n / factor.n assertions rather than indexing OOB.
+    // Pair a compact chain with a smaller analysis. The factor dimension
+    // is read-only, and the solve must reject this pair before indexing.
     let n_big = 600usize;
     let mut rows = Vec::with_capacity(2 * n_big);
     let mut cols = Vec::with_capacity(2 * n_big);
@@ -2243,16 +2242,13 @@ fn test_compact_factor_smaller_sym_panics_instead_of_oob() {
     };
     let pool = DagThreadPool::new(1);
     let sym_big = analyze(&mat_big, &opts).unwrap();
-    let mut fac_big = factor_multifrontal(&mat_big, &sym_big, &opts, &pool).unwrap();
+    let fac_big = factor_multifrontal(&mat_big, &sym_big, &opts, &pool).unwrap();
     assert!(
         fac_big.compact.is_some(),
         "expected compact fast path for n={n_big} tridiagonal"
     );
 
     let sym_small = analyze(&mat_small, &opts).unwrap();
-    // Even if a safe Rust caller mutates public `fac_big.n` to match `sym_small.n`,
-    // `compact.n` is `pub(crate)` and MUST catch the mismatch before any unchecked indexing!
-    fac_big.n = sym_small.n;
     let mut rhs = vec![1.0; sym_small.n];
     let mut ws = SolveWorkspace::for_factor(&fac_big);
     solve_in_place_ws(&fac_big, &sym_small, &mut rhs, &mut ws);

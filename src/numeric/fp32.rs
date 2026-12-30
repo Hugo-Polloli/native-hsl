@@ -31,7 +31,7 @@ use crate::numeric::multifrontal::{
     NONROOT_NESTED_PAR_THRESHOLD, NumericFactor, SMALL_MATRIX_1T_FLOP_THRESHOLD,
     factor_multifrontal,
 };
-use crate::numeric::solve::{compute_backward_error, solve_with_ir};
+use crate::numeric::solve::{compute_backward_error, solve_2x2_sym, solve_with_ir};
 use crate::parallel::dag_pool::DagThreadPool;
 use crate::symbolic::assembly::SymbolicAnalysis;
 use crate::{PivotStrategy, PrecisionMode, SolverOptions};
@@ -64,7 +64,7 @@ pub fn is_mixed_fp32_auto(mode: PrecisionMode) -> bool {
 /// end-to-end (`factor + IR solve`).
 #[inline]
 pub fn is_fp32_worthwhile(sym: &SymbolicAnalysis) -> bool {
-    sym.max_front_size >= 256 && sym.est_nnz_l >= 500_000
+    sym.deficiency.is_none() && sym.max_front_size >= 256 && sym.est_nnz_l >= 500_000
 }
 
 /// Returns `true` if a mixed-precision refinement backward error satisfies the strict accuracy gate.
@@ -88,6 +88,19 @@ pub struct FrontFactorDataF32 {
 /// Complete multifrontal FP32 numeric $L D L^T$ factorization with FP64 equilibration scaling.
 #[derive(Clone, Debug)]
 pub struct FactorFp32 {
+    analysis_id: u64,
+    pub(crate) data: FactorDataFp32,
+}
+impl std::ops::Deref for FactorFp32 {
+    type Target = FactorDataFp32;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+/// Read-only panels of the mixed-precision factorization.
+#[derive(Clone, Debug)]
+pub struct FactorDataFp32 {
     pub n: usize,
     /// FP64 diagonal Ruiz equilibration scaling (`len == n`).
     pub scale: Vec<f64>,
@@ -126,14 +139,6 @@ impl MixedFactor {
         match self {
             MixedFactor::Fp64(f) => &f.stats,
             MixedFactor::Fp32(f) => &f.stats,
-        }
-    }
-
-    #[inline]
-    pub fn stats_mut(&mut self) -> &mut FactorStats {
-        match self {
-            MixedFactor::Fp64(f) => &mut f.stats,
-            MixedFactor::Fp32(f) => &mut f.stats,
         }
     }
 
@@ -188,6 +193,7 @@ impl<'a> ParDispatchF32<'a> {
         self.pool().num_threads()
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn is_nested(self) -> bool {
         matches!(self, ParDispatchF32::Nested(_))
@@ -316,12 +322,16 @@ fn padded_ld_f32(ld: usize) -> usize {
 //    Strictly `avx512f,fma` ONLY (zero `avx512dq` instructions!)
 // ============================================================================
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Align64F32([f32; 16]);
 
+#[cfg(target_arch = "x86_64")]
 const MR_32: usize = 32;
+#[cfg(target_arch = "x86_64")]
 const MR_48: usize = 48;
+#[cfg(target_arch = "x86_64")]
 const NR_8: usize = 8;
 
 /// Cap cached shared FP32 packing workspace size (64 MiB = 1M * 64B) and pool count.
@@ -690,9 +700,11 @@ impl CbBufferPoolF32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 struct TileBuf32x8([f32; MR_32 * NR_8]);
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 struct TileBuf48x8([f32; MR_48 * NR_8]);
 
@@ -3082,6 +3094,25 @@ pub fn gemm_nt_rect_sub_f32(
         return;
     }
     check_rect_bounds_f32(m, n, k, a, lda, b, ldb, c, ldc);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kern;
+    #[cfg(target_arch = "aarch64")]
+    if active_simd_level() == SimdLevel::Neon {
+        unsafe {
+            crate::kernel::gemm_neon::update32::<false>(
+                m,
+                n,
+                k,
+                a.as_ptr(),
+                lda,
+                b.as_ptr(),
+                ldb,
+                c.as_mut_ptr(),
+                ldc,
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if active_simd_level() == SimdLevel::Avx512 {
         unsafe {
@@ -3127,6 +3158,25 @@ pub fn gemm_nt_lower_sub_f32(
         return;
     }
     check_rect_bounds_f32(m, m, k, a, lda, b, ldb, c, ldc);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kern;
+    #[cfg(target_arch = "aarch64")]
+    if active_simd_level() == SimdLevel::Neon {
+        unsafe {
+            crate::kernel::gemm_neon::update32::<true>(
+                m,
+                m,
+                k,
+                a.as_ptr(),
+                lda,
+                b.as_ptr(),
+                ldb,
+                c.as_mut_ptr(),
+                ldc,
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if active_simd_level() == SimdLevel::Avx512 {
         unsafe {
@@ -3160,6 +3210,13 @@ fn axpy_sub_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
     #[cfg(target_arch = "x86_64")]
     if dst.len() >= 16 && active_simd_level() == SimdLevel::Avx512 {
         unsafe { gemm_f32_avx512::axpy_sub_f32_avx512(dst, src, alpha) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dst.len() >= 4 && active_simd_level() == SimdLevel::Neon {
+        unsafe {
+            crate::kernel::gemm_neon::axpy32(dst.as_mut_ptr(), src.as_ptr(), dst.len(), alpha)
+        };
         return;
     }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
@@ -5737,6 +5794,7 @@ pub fn factor_multifrontal_f32_with_kernel(
             n, sym.n
         )));
     }
+    mat.validate()?;
     if mat.values.len() != sym.nnz_lower || mat.pattern_hash() != sym.pattern_hash {
         return Err(SolverError::PatternMismatch(format!(
             "matrix sparsity pattern mismatch (expected n={}, nnz_lower={}; got n={}, nnz_lower={})",
@@ -5747,21 +5805,38 @@ pub fn factor_multifrontal_f32_with_kernel(
         )));
     }
 
+    if sym.deficiency.is_some()
+        || (mat.values.contains(&0.)
+            && crate::symbolic::structural::Deficiency::active(
+                &mat.col_ptr,
+                &mat.row_idx,
+                |p| mat.values[p] != 0.,
+                &mut Vec::new(),
+            )
+            .is_some())
+    {
+        return Err(SolverError::NumericFailure(
+            "structurally singular pattern requires FP64 pivoting".into(),
+        ));
+    }
     let num_sn = sym.sn_parent.len();
     if n == 0 || num_sn == 0 {
         return Ok(FactorFp32 {
-            n,
-            scale: vec![1.0; n],
-            fronts: Vec::new(),
-            stats: FactorStats {
+            analysis_id: sym.id,
+            data: FactorDataFp32 {
                 n,
-                nnz_a: mat.values.len(),
-                symbolic_ms: sym.symbolic_ms,
-                factor_ms: t0.elapsed().as_secs_f64() * 1e3,
-                ..Default::default()
+                scale: vec![1.0; n],
+                fronts: Vec::new(),
+                stats: FactorStats {
+                    n,
+                    nnz_a: mat.values.len(),
+                    symbolic_ms: sym.symbolic_ms,
+                    factor_ms: t0.elapsed().as_secs_f64() * 1e3,
+                    ..Default::default()
+                },
+                min_abs_pivot: f64::INFINITY,
+                max_abs_pivot: 0.0,
             },
-            min_abs_pivot: f64::INFINITY,
-            max_abs_pivot: 0.0,
         });
     }
 
@@ -6083,12 +6158,15 @@ pub fn factor_multifrontal_f32_with_kernel(
     stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     Ok(FactorFp32 {
-        n,
-        scale,
-        fronts,
-        stats,
-        min_abs_pivot,
-        max_abs_pivot,
+        analysis_id: sym.id,
+        data: FactorDataFp32 {
+            n,
+            scale,
+            fronts,
+            stats,
+            min_abs_pivot,
+            max_abs_pivot,
+        },
     })
 }
 
@@ -6717,24 +6795,6 @@ fn compute_inertia_and_pivot_range_f32(
 // 4. Blocked 4-Col/8-Col AVX-512F FP32 Triangular Solve + FP64 IR + FGMRES(10)
 // ============================================================================
 
-#[inline]
-fn solve_2x2_sym_f64(d11: f64, d21: f64, d22: f64, z1: f64, z2: f64) -> (f64, f64) {
-    let s = d11.abs().max(d21.abs()).max(d22.abs());
-    if s == 0.0 || !s.is_finite() {
-        return (0.0, 0.0);
-    }
-    let a11 = d11 / s;
-    let a21 = d21 / s;
-    let a22 = d22 / s;
-    let det = a11 * a22 - a21 * a21;
-    if det == 0.0 || !det.is_finite() {
-        return (0.0, 0.0);
-    }
-    let b1 = z1 / s;
-    let b2 = z2 / s;
-    ((a22 * b1 - a21 * b2) / det, (a11 * b2 - a21 * b1) / det)
-}
-
 struct SolveWsF32 {
     y64: Vec<f64>,
     y32: Vec<f32>,
@@ -6824,6 +6884,10 @@ fn apply_ldlt_f32_core(
     ws: &mut SolveWsF32,
 ) {
     const TRSV_NB: usize = 64;
+    assert_eq!(
+        factor.analysis_id, sym.id,
+        "factor and symbolic dimensions or assembly trees differ"
+    );
     let n = sym.n;
     if n == 0 {
         return;
@@ -6954,7 +7018,7 @@ fn apply_ldlt_f32_core(
                     if k + 1 < nelim {
                         let r1 = rows[k];
                         let r2 = rows[k + 1];
-                        let (w1, w2) = solve_2x2_sym_f64(
+                        let (w1, w2) = solve_2x2_sym(
                             f.d_diag[k] as f64,
                             f.d_sub[k] as f64,
                             f.d_diag[k + 1] as f64,
@@ -7419,22 +7483,22 @@ pub fn solve_mixed_auto(
     match factor {
         MixedFactor::Fp64(f64_fac) => {
             let (steps, berr) = solve_with_ir(mat, f64_fac, sym, b, x, opts);
-            f64_fac.stats.ir_steps = steps;
-            f64_fac.stats.backward_error = berr;
+            f64_fac.data.stats.ir_steps = steps;
+            f64_fac.data.stats.backward_error = berr;
             Ok((steps, berr))
         }
         MixedFactor::Fp32(f32_fac) => {
             let (steps, berr) = solve_with_ir_f32(mat, f32_fac, sym, b, x, opts);
             if fp32_ir_converged(berr, opts.ir_tol) {
-                f32_fac.stats.ir_steps = steps;
-                f32_fac.stats.backward_error = berr;
+                f32_fac.data.stats.ir_steps = steps;
+                f32_fac.data.stats.backward_error = berr;
                 Ok((steps, berr))
             } else {
                 // Automatic FP64 fallback when FP32 refinement fails to reach 1e-12.
                 let mut f64_fac = factor_multifrontal(mat, sym, opts, pool)?;
                 let (steps64, berr64) = solve_with_ir(mat, &f64_fac, sym, b, x, opts);
-                f64_fac.stats.ir_steps = steps64;
-                f64_fac.stats.backward_error = berr64;
+                f64_fac.data.stats.ir_steps = steps64;
+                f64_fac.data.stats.backward_error = berr64;
                 *factor = MixedFactor::Fp64(f64_fac);
                 Ok((steps64, berr64))
             }

@@ -7,7 +7,7 @@
 //! 1. **Zero-allocation steady-state solves** via reusable [`SolveWorkspace`] (`y`, `front_buf`,
 //!    `ax_buf`, `r_buf`, `dx_buf`, `row_sums`, plus reusable batch and lazy GMRES buffers).
 //! 2. **AVX-512 / AVX2 4-col and 8-col unrolled triangular solves** (`solve_in_place`,
-//!    `solve_in_place_ws`, `solve_in_place_par`) with L1 row blocking (`FWD_ROW_BLOCK = 512`),
+//!    `solve_in_place_ws`, `solve_in_place_par`) with register strips on AVX-512,
 //!    fused `D^{-1}` inside forward substitution, blocked `L11`/`L11^T` (`TRSV_NB = 64`), and
 //!    zero-buffer `nelim == 1, 2` fast paths.
 //! 3. **BLAS-3 multi-RHS batch solve** (`solve_batch_in_place`, `solve_batch_in_place_ws`,
@@ -27,6 +27,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Instant;
 
+use super::Panel;
 use crate::SolverOptions;
 use crate::kernel::gemm_avx512::gemm_nt_rect_sub;
 use crate::kernel::{SimdLevel, active_simd_level};
@@ -40,7 +41,8 @@ use crate::symbolic::assembly::SymbolicAnalysis;
 // Tuning Parameters
 // ============================================================================
 
-/// L1-cache row-blocking tile height for forward `L21 * x1` (`512 * 8 B = 4 KiB`).
+/// AVX2 L1-cache row-blocking tile height for forward `L21 * x1` (`512 * 8 B = 4 KiB`).
+#[cfg(target_arch = "x86_64")]
 const FWD_ROW_BLOCK: usize = 512;
 
 /// Diagonal block size for blocked `L11` / `L11^T` triangular solves.
@@ -67,6 +69,7 @@ const TREE_PAR_MIN_WORK: usize = 262_144;
 const BATCH_GEMM_THRESHOLD: usize = 512;
 
 /// K-blocking height for multi-RHS backward `gemm_tn` when `nrhs > 8` so `L` stays in L1D.
+#[cfg(target_arch = "x86_64")]
 const BATCH_TN_KC: usize = 512;
 
 /// Default backward-error threshold above which stalled classical IR triggers DD-GMRES(10)-IR.
@@ -121,7 +124,7 @@ unsafe impl<T: Send> Send for SyncMutPtr<T> {}
 unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
 impl<T> SyncMutPtr<T> {
     #[inline(always)]
-    fn ptr(self) -> *mut T {
+    fn ptr(&self) -> *mut T {
         self.0
     }
 }
@@ -157,38 +160,38 @@ struct GmresWorkspace {
     y_ls: Vec<f64>,
 }
 
+fn try_grow(v: &mut Vec<f64>, n: usize) -> bool {
+    if n > v.len() {
+        if v.try_reserve_exact(n - v.len()).is_err() {
+            return false;
+        }
+        v.resize(n, 0.);
+    }
+    true
+}
+
 impl GmresWorkspace {
-    fn ensure(&mut self, n: usize, m: usize) {
-        let m = m.max(1);
+    // A restart dimension above n cannot add an independent direction.
+    fn try_ensure(&mut self, n: usize, restart: usize) -> bool {
+        let m = restart.max(1).min(n.max(1));
+        let next = m.saturating_add(1);
+        for (v, size) in [
+            (&mut self.v, next.saturating_mul(n)),
+            (&mut self.z, m.saturating_mul(n)),
+            (&mut self.w, n),
+            (&mut self.h, next.saturating_mul(m)),
+            (&mut self.cs, m),
+            (&mut self.sn, m),
+            (&mut self.g, next),
+            (&mut self.y_ls, m),
+        ] {
+            if !try_grow(v, size) {
+                return false;
+            }
+        }
         self.m = m;
         self.n = n;
-        let v_need = (m + 1) * n;
-        let z_need = m * n;
-        let h_need = (m + 1) * m;
-        if self.v.len() < v_need {
-            self.v.resize(v_need, 0.0);
-        }
-        if self.z.len() < z_need {
-            self.z.resize(z_need, 0.0);
-        }
-        if self.w.len() < n {
-            self.w.resize(n, 0.0);
-        }
-        if self.h.len() < h_need {
-            self.h.resize(h_need, 0.0);
-        }
-        if self.cs.len() < m {
-            self.cs.resize(m, 0.0);
-        }
-        if self.sn.len() < m {
-            self.sn.resize(m, 0.0);
-        }
-        if self.g.len() < m + 1 {
-            self.g.resize(m + 1, 0.0);
-        }
-        if self.y_ls.len() < m {
-            self.y_ls.resize(m, 0.0);
-        }
+        true
     }
 
     fn capacity_f64(&self) -> usize {
@@ -203,6 +206,51 @@ impl GmresWorkspace {
     }
 }
 
+// One slot per scheduled group, owned by a single worker during each
+// sweep. The backward pass reuses the forward triangular solve buffers.
+#[derive(Clone, Debug, Default)]
+struct BatchGroup {
+    x: Vec<f64>,
+    u: Vec<f64>,
+    rows: Vec<u32>,
+    values: Vec<f64>,
+}
+
+impl BatchGroup {
+    fn prepare_all(slots: &mut Vec<Self>, plan: &SolvePlan, nrhs: usize) -> bool {
+        fn reserve<T>(v: &mut Vec<T>, n: usize) -> bool {
+            n <= v.capacity() || v.try_reserve_exact(n - v.len()).is_ok()
+        }
+        // Group scratch is optional. On allocation failure use the same
+        // panel kernels with the shared serial traversal workspace.
+        if !reserve(slots, plan.groups.len()) {
+            return false;
+        }
+        slots.resize_with(plan.groups.len(), Self::default);
+        for (buf, grp) in slots.iter_mut().zip(&plan.groups) {
+            let m = grp.max_front.saturating_mul(nrhs);
+            let e = grp.external_rows;
+            if !reserve(&mut buf.x, m)
+                || !reserve(&mut buf.u, m)
+                || !reserve(&mut buf.rows, e)
+                || !reserve(&mut buf.values, e.saturating_mul(nrhs))
+            {
+                return false;
+            }
+            buf.x.resize(m, 0.);
+            buf.u.resize(m, 0.);
+            buf.rows.clear();
+            buf.values.clear();
+        }
+        true
+    }
+
+    fn bytes(&self) -> usize {
+        (self.x.capacity() + self.u.capacity() + self.values.capacity()) * size_of::<f64>()
+            + self.rows.capacity() * size_of::<u32>()
+    }
+}
+
 /// Reusable, caller-owned scratch workspace for **zero-allocation** repeated solves,
 /// multi-RHS batch solves, and iterative refinement (including DD-GMRES-IR).
 ///
@@ -210,6 +258,7 @@ impl GmresWorkspace {
 /// `&NumericFactor` concurrently with zero locks.
 #[derive(Clone, Debug, Default)]
 pub struct SolveWorkspace {
+    original_norm: Option<(u64, f64)>,
     /// Permuted solve vector (`len >= n`).
     pub y: Vec<f64>,
     /// Frontal gather/update scratch buffer (`len >= max_front`).
@@ -223,6 +272,7 @@ pub struct SolveWorkspace {
     /// Allocation-free `||A||_inf` row-sum accumulator (`len >= n`).
     pub row_sums: Vec<f64>,
     // Internal buffers for zero-alloc multi-RHS batch solves & DD-GMRES-IR fallback.
+    pub(crate) batch_rhs: Vec<f64>,
     y_rm: Vec<f64>,
     x1_rm: Vec<f64>,
     work_cm: Vec<f64>,
@@ -234,9 +284,32 @@ pub struct SolveWorkspace {
     // Preallocated per-worker scratch buffers for zero-allocation two-level parallel solves.
     par_p_acc: Vec<f64>,
     par_front_buf: Vec<f64>,
+    batch_groups: Vec<BatchGroup>,
 }
 
 impl SolveWorkspace {
+    #[inline]
+    fn cached_norm(&self, factor: &NumericFactor) -> Option<f64> {
+        self.original_norm
+            .filter(|(id, _)| *id == factor.factor_id)
+            .map(|(_, v)| v)
+    }
+
+    /// The caller has the original input to this exact numeric factor.
+    /// A refactor always gets a fresh id, even with an unchanged pattern.
+    pub(crate) fn original_matrix_norm(
+        &mut self,
+        mat: &SymCscMatrix,
+        factor: &NumericFactor,
+    ) -> f64 {
+        if let Some(v) = self.cached_norm(factor) {
+            return v;
+        }
+        let v = mat.inf_norm_with_buf(&mut self.row_sums);
+        self.original_norm = Some((factor.factor_id, v));
+        v
+    }
+
     /// Create an empty workspace that grows lazily on first use.
     #[inline]
     pub fn new() -> Self {
@@ -255,7 +328,7 @@ impl SolveWorkspace {
         let mut ws = Self::new();
         let max_front = factor_max_front(factor);
         ws.ensure_single(factor.n, max_front);
-        if nrhs > 1 {
+        if nrhs > 1 && !factor.narrow_solves() {
             ws.ensure_batch(factor.n, max_front, nrhs);
         }
         ws
@@ -298,6 +371,49 @@ impl SolveWorkspace {
         }
     }
 
+    /// Reserve all source-sized buffers before calling the infallible
+    /// low-level substitution routines from a fallible public API.
+    pub(crate) fn try_reserve_solve(
+        &mut self,
+        f: &NumericFactor,
+        nrhs: usize,
+        refine: bool,
+    ) -> Result<(), crate::SolverError> {
+        fn reserve(v: &mut Vec<f64>, needed: usize) -> Result<(), crate::SolverError> {
+            if needed > v.capacity() {
+                v.try_reserve_exact(needed - v.len()).map_err(|_| {
+                    crate::SolverError::OutOfMemory(format!(
+                        "failed to reserve {needed} FP64 values for the solve workspace"
+                    ))
+                })?;
+            }
+            Ok(())
+        }
+        let n = f.n;
+        let m = factor_max_front(f);
+        let batch = nrhs > 1 && !f.narrow_solves();
+        if batch {
+            reserve(&mut self.y_rm, n.saturating_mul(nrhs))?;
+            reserve(&mut self.x1_rm, m.saturating_mul(nrhs))?;
+            reserve(&mut self.work_cm, m.saturating_mul(nrhs))?;
+        }
+        if !batch || refine {
+            reserve(&mut self.y, n)?;
+            reserve(&mut self.front_buf, m)?;
+        }
+        if refine {
+            for buf in [
+                &mut self.ax_buf,
+                &mut self.r_buf,
+                &mut self.dx_buf,
+                &mut self.row_sums,
+            ] {
+                reserve(buf, n)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Ensure buffers are sized for multi-RHS batch solves (`y_rm`, `x1_rm`, `work_cm`).
     #[inline]
     pub fn ensure_batch(&mut self, n: usize, max_front: usize, nrhs: usize) {
@@ -314,25 +430,24 @@ impl SolveWorkspace {
         }
     }
 
-    /// Ensure lazy DD-GMRES-IR fallback buffers are sized (called only when classical IR stalls).
-    #[inline]
-    fn ensure_gmres(&mut self, n: usize, restart: usize, use_dd: bool) {
-        if self.r_trial_hi.len() < n {
-            self.r_trial_hi.resize(n, 0.0);
-        }
-        if self.x_best.len() < n {
-            self.x_best.resize(n, 0.0);
-        }
-        if use_dd {
-            if self.r_lo.len() < n {
-                self.r_lo.resize(n, 0.0);
-            }
-            if self.r_trial_lo.len() < n {
-                self.r_trial_lo.resize(n, 0.0);
-            }
+    /// If scratch is scarce, try a shorter restart cycle before
+    /// retaining the best result of classical refinement.
+    fn try_gmres(&mut self, n: usize, restart: usize, use_dd: bool) -> bool {
+        if !try_grow(&mut self.r_trial_hi, n)
+            || !try_grow(&mut self.x_best, n)
+            || (use_dd && (!try_grow(&mut self.r_lo, n) || !try_grow(&mut self.r_trial_lo, n)))
+        {
+            return false;
         }
         let gws = self.gmres.get_or_insert_with(GmresWorkspace::default);
-        gws.ensure(n, restart);
+        let mut m = restart.max(1).min(n.max(1));
+        while !gws.try_ensure(n, m) {
+            if m == 1 {
+                return false;
+            }
+            m = (m / 2).max(1);
+        }
+        true
     }
 
     /// Total heap memory currently retained by this workspace in bytes.
@@ -343,6 +458,7 @@ impl SolveWorkspace {
             + self.r_buf.capacity()
             + self.dx_buf.capacity()
             + self.row_sums.capacity()
+            + self.batch_rhs.capacity()
             + self.y_rm.capacity()
             + self.x1_rm.capacity()
             + self.work_cm.capacity()
@@ -353,7 +469,13 @@ impl SolveWorkspace {
             + self.par_p_acc.capacity()
             + self.par_front_buf.capacity();
         let gmres = self.gmres.as_ref().map_or(0, GmresWorkspace::capacity_f64);
-        (base + gmres) * std::mem::size_of::<f64>()
+        (base + gmres) * size_of::<f64>()
+            + self.batch_groups.capacity() * size_of::<BatchGroup>()
+            + self
+                .batch_groups
+                .iter()
+                .map(BatchGroup::bytes)
+                .sum::<usize>()
     }
 }
 
@@ -386,34 +508,6 @@ fn dot_product(a: &[f64], b: &[f64]) -> f64 {
     sum
 }
 
-/// Allocation-free infinity norm `||A||_inf = max_i sum_j |A_ij|` using `row_sums`.
-#[inline]
-fn inf_norm_with_buf(mat: &SymCscMatrix, row_sums: &mut [f64]) -> f64 {
-    let n = mat.n;
-    if n == 0 {
-        return 0.0;
-    }
-    debug_assert!(row_sums.len() >= n);
-    let rs = &mut row_sums[..n];
-    rs.fill(0.0);
-    for j in 0..n {
-        let mut k = mat.col_ptr[j];
-        let end = mat.col_ptr[j + 1];
-        let mut col_sum = 0.0f64;
-        if k < end && mat.row_idx[k] == j {
-            col_sum += mat.values[k].abs();
-            k += 1;
-        }
-        for idx in k..end {
-            let a = mat.values[idx].abs();
-            col_sum += a;
-            rs[mat.row_idx[idx]] += a;
-        }
-        rs[j] += col_sum;
-    }
-    rs.iter().copied().fold(0.0f64, f64::max)
-}
-
 #[inline]
 fn vec_inf_norm(v: &[f64]) -> f64 {
     let mut m = 0.0f64;
@@ -437,6 +531,9 @@ fn l2_norm_safe(v: &[f64]) -> f64 {
         return max_abs;
     }
     let inv = 1.0 / max_abs;
+    if !inv.is_finite() {
+        return max_abs * v.iter().map(|&x| (x / max_abs).powi(2)).sum::<f64>().sqrt();
+    }
     let mut s0 = 0.0f64;
     let mut s1 = 0.0f64;
     let mut s2 = 0.0f64;
@@ -489,46 +586,30 @@ fn givens_rotation(a: f64, b: f64) -> (f64, f64, f64) {
 /// [ d21  d22 ] [ w2 ]   [ z2 ]
 /// ```
 ///
-/// Scales the block and right-hand side by `s = max(|d11|, |d21|, |d22|)` before
-/// computing the determinant so extreme exponents cannot spuriously overflow or underflow.
+/// Uses the same guarded differences of products as selected inversion.
+/// Singular or invalid pivot blocks yield a zero pair.
+#[doc(hidden)]
 #[inline(always)]
-fn solve_2x2_sym(d11: f64, d21: f64, d22: f64, z1: f64, z2: f64) -> (f64, f64) {
-    let s = d11.abs().max(d21.abs()).max(d22.abs());
-    if s == 0.0 || !s.is_finite() {
-        return (0.0, 0.0);
-    }
-
-    let a11 = d11 / s;
-    let a21 = d21 / s;
-    let a22 = d22 / s;
-    let det = a11 * a22 - a21 * a21;
-    if det == 0.0 || !det.is_finite() {
-        return (0.0, 0.0);
-    }
-
-    let b1 = z1 / s;
-    let b2 = z2 / s;
-    let w1 = (a22 * b1 - a21 * b2) / det;
-    let w2 = (a11 * b2 - a21 * b1) / det;
-    (w1, w2)
+pub fn solve_2x2_sym(d11: f64, d21: f64, d22: f64, z1: f64, z2: f64) -> (f64, f64) {
+    crate::kernel::pair::solve_single(d11, d21, d22, z1, z2)
 }
 
 /// Apply `D^{-1}` to `x1[0..nelim]` in-place (fused right after forward `L11` + `L21`).
 #[inline]
-fn apply_diag_in_place(f: &FrontFactorData, x1: &mut [f64]) {
-    let nelim = f.nelim;
+fn apply_diag_in_place<'a>(f: impl Into<Panel<'a>>, x1: &mut [f64]) {
+    let f = f.into();
+    let nelim = f.d.len();
     let mut k = 0;
     while k < nelim {
-        match f.pivot_type[k] {
+        match f.kind[k] {
             1 => {
-                let d = f.d_diag[k];
+                let d = f.d[k];
                 x1[k] = if d == 0.0 { 0.0 } else { x1[k] / d };
                 k += 1;
             }
             2 => {
                 if k + 1 < nelim {
-                    let (w1, w2) =
-                        solve_2x2_sym(f.d_diag[k], f.d_sub[k], f.d_diag[k + 1], x1[k], x1[k + 1]);
+                    let (w1, w2) = solve_2x2_sym(f.d[k], f.sub[k], f.d[k + 1], x1[k], x1[k + 1]);
                     x1[k] = w1;
                     x1[k + 1] = w2;
                     k += 2;
@@ -547,13 +628,14 @@ fn apply_diag_in_place(f: &FrontFactorData, x1: &mut [f64]) {
 
 /// Apply `D^{-1}` to row-major `x1_rm[nelim x nrhs]` in-place.
 #[inline]
-fn apply_diag_batch_in_place(f: &FrontFactorData, x1_rm: &mut [f64], nrhs: usize) {
-    let nelim = f.nelim;
+fn apply_diag_batch_in_place<'a>(f: impl Into<Panel<'a>>, x1_rm: &mut [f64], nrhs: usize) {
+    let f = f.into();
+    let nelim = f.d.len();
     let mut k = 0;
     while k < nelim {
-        match f.pivot_type[k] {
+        match f.kind[k] {
             1 => {
-                let d = f.d_diag[k];
+                let d = f.d[k];
                 let row = &mut x1_rm[k * nrhs..(k + 1) * nrhs];
                 if d == 0.0 {
                     row.fill(0.0);
@@ -566,32 +648,17 @@ fn apply_diag_batch_in_place(f: &FrontFactorData, x1_rm: &mut [f64], nrhs: usize
             }
             2 => {
                 if k + 1 < nelim {
-                    let d11 = f.d_diag[k];
-                    let d21 = f.d_sub[k];
-                    let d22 = f.d_diag[k + 1];
-                    let s = d11.abs().max(d21.abs()).max(d22.abs());
+                    let d11 = f.d[k];
+                    let d21 = f.sub[k];
+                    let d22 = f.d[k + 1];
                     let (r1, r2) = x1_rm[k * nrhs..(k + 2) * nrhs].split_at_mut(nrhs);
-                    if s == 0.0 || !s.is_finite() {
-                        r1.fill(0.0);
-                        r2.fill(0.0);
-                    } else {
-                        let a11 = d11 / s;
-                        let a21 = d21 / s;
-                        let a22 = d22 / s;
-                        let det = a11 * a22 - a21 * a21;
-                        if det == 0.0 || !det.is_finite() {
-                            r1.fill(0.0);
-                            r2.fill(0.0);
-                        } else {
-                            let inv_s = 1.0 / s;
-                            let inv_det = 1.0 / det;
-                            for r in 0..nrhs {
-                                let b1 = r1[r] * inv_s;
-                                let b2 = r2[r] * inv_s;
-                                r1[r] = (a22 * b1 - a21 * b2) * inv_det;
-                                r2[r] = (a11 * b2 - a21 * b1) * inv_det;
-                            }
+                    if let Some(pair) = crate::kernel::pair::Pair::new(d11, d21, d22) {
+                        for (x, y) in r1.iter_mut().zip(r2) {
+                            (*x, *y) = pair.solve(*x, *y);
                         }
+                    } else {
+                        r1.fill(0.);
+                        r2.fill(0.);
                     }
                     k += 2;
                 } else {
@@ -615,11 +682,50 @@ fn apply_diag_batch_in_place(f: &FrontFactorData, x1_rm: &mut [f64], nrhs: usize
 mod avx512_kernels {
     use std::arch::x86_64::*;
 
-    use super::{BATCH_TN_KC, FWD_ROW_BLOCK};
+    use super::BATCH_TN_KC;
 
-    /// Computes `dst[0..rows] += L[0..rows, 0..cols] * x[0..cols]` (or `-=` if `SUB == true`).
-    /// When `ZERO_INIT == true`, initializes each L1 row block of `dst` to zero immediately
-    /// before accumulating (keeping `dst` hot in L1D with zero separate `fill(0.0)` pass).
+    /// Accumulate an entire strip in registers. Only the last vector
+    /// can be partial. Every row sees the columns in their original order.
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn strip<const N: usize, const SUB: bool>(
+        rows: usize,
+        cols: usize,
+        l: *const f64,
+        ld: usize,
+        x: *const f64,
+        dst: *mut f64,
+        zero: bool,
+    ) {
+        debug_assert_eq!(N, rows.div_ceil(8));
+        unsafe {
+            let tail = (N - 1) * 8;
+            let mask = u8::MAX >> (N * 8 - rows);
+            let mut y = [_mm512_setzero_pd(); N];
+            if !zero {
+                for k in 0..N - 1 {
+                    y[k] = _mm512_loadu_pd(dst.add(8 * k));
+                }
+                y[N - 1] = _mm512_maskz_loadu_pd(mask, dst.add(tail));
+            }
+            for j in 0..cols {
+                let col = l.add(j * ld);
+                let xj = *x.add(j);
+                let v = _mm512_set1_pd(if SUB { -xj } else { xj });
+                for k in 0..N - 1 {
+                    y[k] = _mm512_fmadd_pd(_mm512_loadu_pd(col.add(8 * k)), v, y[k]);
+                }
+                y[N - 1] = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, col.add(tail)), v, y[N - 1]);
+            }
+            for k in 0..N - 1 {
+                _mm512_storeu_pd(dst.add(8 * k), y[k]);
+            }
+            _mm512_mask_storeu_pd(dst.add(tail), mask, y[N - 1]);
+        }
+    }
+
+    /// Computes `dst[0..rows] += L[0..rows, 0..cols] * x[0..cols]` (or `-=` if `SUB`).
+    /// With `ZERO_INIT`, every row starts at zero on the first column tile.
     #[target_feature(enable = "avx512f,fma")]
     pub unsafe fn gemv_n_avx512<const SUB: bool, const ZERO_INIT: bool>(
         rows: usize,
@@ -632,252 +738,143 @@ mod avx512_kernels {
         if rows == 0 {
             return;
         }
-        if cols == 0 {
-            if ZERO_INIT {
-                unsafe {
+        unsafe {
+            // The former four-column loop skipped a final zero by itself.
+            // Keep that convention, including the sign of a zero result.
+            let cols = cols - usize::from(cols % 4 == 1 && *x.add(cols - 1) == 0.);
+            if cols == 0 {
+                if ZERO_INIT {
                     std::ptr::write_bytes(dst, 0, rows);
                 }
+                return;
             }
-            return;
+            // Keep short panels in registers for the full dot product.
+            // Bound the number of simultaneous streams on taller panels.
+            let mut j = 0;
+            while j < cols {
+                let nc = if rows <= 128 {
+                    cols
+                } else {
+                    (cols - j).min(64)
+                };
+                let zero = ZERO_INIT && j == 0;
+                let x = x.add(j);
+                let l = l_base.add(j * ld);
+                let mut i = 0;
+                while i + 128 <= rows {
+                    strip::<16, SUB>(128, nc, l.add(i), ld, x, dst.add(i), zero);
+                    i += 128;
+                }
+                while i + 64 <= rows {
+                    strip::<8, SUB>(64, nc, l.add(i), ld, x, dst.add(i), zero);
+                    i += 64;
+                }
+                let m = rows - i;
+                if m != 0 {
+                    let l = l.add(i);
+                    let dst = dst.add(i);
+                    match m.div_ceil(8) {
+                        1 => strip::<1, SUB>(m, nc, l, ld, x, dst, zero),
+                        2 => strip::<2, SUB>(m, nc, l, ld, x, dst, zero),
+                        3 => strip::<3, SUB>(m, nc, l, ld, x, dst, zero),
+                        4 => strip::<4, SUB>(m, nc, l, ld, x, dst, zero),
+                        5 => strip::<5, SUB>(m, nc, l, ld, x, dst, zero),
+                        6 => strip::<6, SUB>(m, nc, l, ld, x, dst, zero),
+                        7 => strip::<7, SUB>(m, nc, l, ld, x, dst, zero),
+                        _ => strip::<8, SUB>(m, nc, l, ld, x, dst, zero),
+                    }
+                }
+                j += nc;
+            }
         }
+    }
+
+    // Reduce four dot products together, leaving two partial sums per
+    // column. The pairing is the same as a horizontal reduction of one
+    // vector, first across 256-bit halves and then across 128-bit halves.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn fold4(a: __m512d, b: __m512d, c: __m512d, d: __m512d) -> __m512d {
+        let ab = _mm512_add_pd(
+            _mm512_shuffle_f64x2::<0x44>(a, b),
+            _mm512_shuffle_f64x2::<0xee>(a, b),
+        );
+        let cd = _mm512_add_pd(
+            _mm512_shuffle_f64x2::<0x44>(c, d),
+            _mm512_shuffle_f64x2::<0xee>(c, d),
+        );
+        _mm512_add_pd(
+            _mm512_shuffle_f64x2::<0x88>(ab, cd),
+            _mm512_shuffle_f64x2::<0xdd>(ab, cd),
+        )
+    }
+
+    /// Accumulate adjacent columns together. Preserve the existing
+    /// order, including the single accumulator for tails of two or three.
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn dots<const N: usize>(
+        rows: usize,
+        l: *const f64,
+        ld: usize,
+        x: *const f64,
+        y: *mut f64,
+    ) {
         unsafe {
-            let mut i0 = 0usize;
-            while i0 < rows {
-                let blk = (rows - i0).min(FWD_ROW_BLOCK);
-                let d_blk = dst.add(i0);
-                let l_blk = l_base.add(i0);
-
-                if ZERO_INIT {
-                    let z = _mm512_setzero_pd();
-                    let mut zi = 0usize;
-                    while zi + 8 <= blk {
-                        _mm512_storeu_pd(d_blk.add(zi), z);
-                        zi += 8;
+            let dual = N == 1 || N >= 4;
+            let mut a = [_mm512_setzero_pd(); N];
+            let mut b = a;
+            let mut i = 0;
+            if dual {
+                while i + 16 <= rows {
+                    let u = _mm512_loadu_pd(x.add(i));
+                    let v = _mm512_loadu_pd(x.add(i + 8));
+                    for j in 0..N {
+                        let p = l.add(j * ld + i);
+                        a[j] = _mm512_fmadd_pd(_mm512_loadu_pd(p), u, a[j]);
+                        b[j] = _mm512_fmadd_pd(_mm512_loadu_pd(p.add(8)), v, b[j]);
                     }
-                    let ztail = blk - zi;
-                    if ztail > 0 {
-                        let mask: __mmask8 = (1u8 << ztail) - 1;
-                        _mm512_mask_storeu_pd(d_blk.add(zi), mask, z);
-                    }
+                    i += 16;
                 }
-
-                let mut j = 0usize;
-
-                // 8-column unrolled pass: loads & stores `dst` ONCE per 8 columns.
-                while j + 8 <= cols {
-                    let x0 = *x.add(j);
-                    let x1 = *x.add(j + 1);
-                    let x2 = *x.add(j + 2);
-                    let x3 = *x.add(j + 3);
-                    let x4 = *x.add(j + 4);
-                    let x5 = *x.add(j + 5);
-                    let x6 = *x.add(j + 6);
-                    let x7 = *x.add(j + 7);
-
-                    let vx0 = _mm512_set1_pd(if SUB { -x0 } else { x0 });
-                    let vx1 = _mm512_set1_pd(if SUB { -x1 } else { x1 });
-                    let vx2 = _mm512_set1_pd(if SUB { -x2 } else { x2 });
-                    let vx3 = _mm512_set1_pd(if SUB { -x3 } else { x3 });
-                    let vx4 = _mm512_set1_pd(if SUB { -x4 } else { x4 });
-                    let vx5 = _mm512_set1_pd(if SUB { -x5 } else { x5 });
-                    let vx6 = _mm512_set1_pd(if SUB { -x6 } else { x6 });
-                    let vx7 = _mm512_set1_pd(if SUB { -x7 } else { x7 });
-
-                    let c0 = l_blk.add(j * ld);
-                    let c1 = l_blk.add((j + 1) * ld);
-                    let c2 = l_blk.add((j + 2) * ld);
-                    let c3 = l_blk.add((j + 3) * ld);
-                    let c4 = l_blk.add((j + 4) * ld);
-                    let c5 = l_blk.add((j + 5) * ld);
-                    let c6 = l_blk.add((j + 6) * ld);
-                    let c7 = l_blk.add((j + 7) * ld);
-
-                    let mut i = 0usize;
-                    while i + 16 <= blk {
-                        let mut u0 = _mm512_loadu_pd(d_blk.add(i));
-                        let mut u1 = _mm512_loadu_pd(d_blk.add(i + 8));
-
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), vx0, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i + 8)), vx0, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), vx1, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i + 8)), vx1, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), vx2, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i + 8)), vx2, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), vx3, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i + 8)), vx3, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c4.add(i)), vx4, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c4.add(i + 8)), vx4, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c5.add(i)), vx5, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c5.add(i + 8)), vx5, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c6.add(i)), vx6, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c6.add(i + 8)), vx6, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c7.add(i)), vx7, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c7.add(i + 8)), vx7, u1);
-
-                        _mm512_storeu_pd(d_blk.add(i), u0);
-                        _mm512_storeu_pd(d_blk.add(i + 8), u1);
-                        i += 16;
-                    }
-                    if i + 8 <= blk {
-                        let mut u0 = _mm512_loadu_pd(d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), vx1, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), vx2, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), vx3, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c4.add(i)), vx4, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c5.add(i)), vx5, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c6.add(i)), vx6, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c7.add(i)), vx7, u0);
-                        _mm512_storeu_pd(d_blk.add(i), u0);
-                        i += 8;
-                    }
-                    let tail = blk - i;
-                    if tail > 0 {
-                        let mask: __mmask8 = (1u8 << tail) - 1;
-                        let mut u0 = _mm512_maskz_loadu_pd(mask, d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), vx1, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2.add(i)), vx2, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c3.add(i)), vx3, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c4.add(i)), vx4, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c5.add(i)), vx5, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c6.add(i)), vx6, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c7.add(i)), vx7, u0);
-                        _mm512_mask_storeu_pd(d_blk.add(i), mask, u0);
-                    }
-
-                    j += 8;
+            }
+            while i + 8 <= rows {
+                let u = _mm512_loadu_pd(x.add(i));
+                for j in 0..N {
+                    let p = l.add(j * ld + i);
+                    a[j] = _mm512_fmadd_pd(_mm512_loadu_pd(p), u, a[j]);
                 }
-
-                // 4-column unrolled pass: loads & stores `dst` ONCE per 4 columns.
-                if j + 4 <= cols {
-                    let x0 = *x.add(j);
-                    let x1 = *x.add(j + 1);
-                    let x2 = *x.add(j + 2);
-                    let x3 = *x.add(j + 3);
-
-                    let vx0 = _mm512_set1_pd(if SUB { -x0 } else { x0 });
-                    let vx1 = _mm512_set1_pd(if SUB { -x1 } else { x1 });
-                    let vx2 = _mm512_set1_pd(if SUB { -x2 } else { x2 });
-                    let vx3 = _mm512_set1_pd(if SUB { -x3 } else { x3 });
-
-                    let c0 = l_blk.add(j * ld);
-                    let c1 = l_blk.add((j + 1) * ld);
-                    let c2 = l_blk.add((j + 2) * ld);
-                    let c3 = l_blk.add((j + 3) * ld);
-
-                    let mut i = 0usize;
-                    while i + 16 <= blk {
-                        let mut u0 = _mm512_loadu_pd(d_blk.add(i));
-                        let mut u1 = _mm512_loadu_pd(d_blk.add(i + 8));
-
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), vx0, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i + 8)), vx0, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), vx1, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i + 8)), vx1, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), vx2, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i + 8)), vx2, u1);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), vx3, u0);
-                        u1 = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i + 8)), vx3, u1);
-
-                        _mm512_storeu_pd(d_blk.add(i), u0);
-                        _mm512_storeu_pd(d_blk.add(i + 8), u1);
-                        i += 16;
-                    }
-                    if i + 8 <= blk {
-                        let mut u0 = _mm512_loadu_pd(d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), vx1, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), vx2, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), vx3, u0);
-                        _mm512_storeu_pd(d_blk.add(i), u0);
-                        i += 8;
-                    }
-                    let tail = blk - i;
-                    if tail > 0 {
-                        let mask: __mmask8 = (1u8 << tail) - 1;
-                        let mut u0 = _mm512_maskz_loadu_pd(mask, d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), vx1, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2.add(i)), vx2, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c3.add(i)), vx3, u0);
-                        _mm512_mask_storeu_pd(d_blk.add(i), mask, u0);
-                    }
-
-                    j += 4;
+                i += 8;
+            }
+            if i < rows {
+                let mask = (1u8 << (rows - i)) - 1;
+                let u = _mm512_maskz_loadu_pd(mask, x.add(i));
+                for j in 0..N {
+                    let p = l.add(j * ld + i);
+                    a[j] = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p), u, a[j]);
                 }
-
-                // Remaining 1..3 columns fused in a single pass over `dst`.
-                let rem_cols = cols - j;
-                if rem_cols == 3 {
-                    let vx0 = _mm512_set1_pd(if SUB { -*x.add(j) } else { *x.add(j) });
-                    let vx1 = _mm512_set1_pd(if SUB { -*x.add(j + 1) } else { *x.add(j + 1) });
-                    let vx2 = _mm512_set1_pd(if SUB { -*x.add(j + 2) } else { *x.add(j + 2) });
-                    let c0 = l_blk.add(j * ld);
-                    let c1 = l_blk.add((j + 1) * ld);
-                    let c2 = l_blk.add((j + 2) * ld);
-                    let mut i = 0usize;
-                    while i + 8 <= blk {
-                        let mut u0 = _mm512_loadu_pd(d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), vx1, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), vx2, u0);
-                        _mm512_storeu_pd(d_blk.add(i), u0);
-                        i += 8;
-                    }
-                    let tail = blk - i;
-                    if tail > 0 {
-                        let mask: __mmask8 = (1u8 << tail) - 1;
-                        let mut u0 = _mm512_maskz_loadu_pd(mask, d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), vx1, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2.add(i)), vx2, u0);
-                        _mm512_mask_storeu_pd(d_blk.add(i), mask, u0);
-                    }
-                } else if rem_cols == 2 {
-                    let vx0 = _mm512_set1_pd(if SUB { -*x.add(j) } else { *x.add(j) });
-                    let vx1 = _mm512_set1_pd(if SUB { -*x.add(j + 1) } else { *x.add(j + 1) });
-                    let c0 = l_blk.add(j * ld);
-                    let c1 = l_blk.add((j + 1) * ld);
-                    let mut i = 0usize;
-                    while i + 8 <= blk {
-                        let mut u0 = _mm512_loadu_pd(d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), vx1, u0);
-                        _mm512_storeu_pd(d_blk.add(i), u0);
-                        i += 8;
-                    }
-                    let tail = blk - i;
-                    if tail > 0 {
-                        let mask: __mmask8 = (1u8 << tail) - 1;
-                        let mut u0 = _mm512_maskz_loadu_pd(mask, d_blk.add(i));
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), vx0, u0);
-                        u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), vx1, u0);
-                        _mm512_mask_storeu_pd(d_blk.add(i), mask, u0);
-                    }
-                } else if rem_cols == 1 {
-                    let x0 = *x.add(j);
-                    if x0 != 0.0 {
-                        let vx0 = _mm512_set1_pd(if SUB { -x0 } else { x0 });
-                        let c0 = l_blk.add(j * ld);
-                        let mut i = 0usize;
-                        while i + 8 <= blk {
-                            let mut u0 = _mm512_loadu_pd(d_blk.add(i));
-                            u0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), vx0, u0);
-                            _mm512_storeu_pd(d_blk.add(i), u0);
-                            i += 8;
-                        }
-                        let tail = blk - i;
-                        if tail > 0 {
-                            let mask: __mmask8 = (1u8 << tail) - 1;
-                            let mut u0 = _mm512_maskz_loadu_pd(mask, d_blk.add(i));
-                            u0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), vx0, u0);
-                            _mm512_mask_storeu_pd(d_blk.add(i), mask, u0);
-                        }
-                    }
+            }
+            if dual {
+                for j in 0..N {
+                    a[j] = _mm512_add_pd(a[j], b[j]);
                 }
-
-                i0 += blk;
+            }
+            if N == 8 {
+                let even = fold4(a[0], a[2], a[4], a[6]);
+                let odd = fold4(a[1], a[3], a[5], a[7]);
+                let dot =
+                    _mm512_add_pd(_mm512_unpacklo_pd(even, odd), _mm512_unpackhi_pd(even, odd));
+                _mm512_storeu_pd(y, _mm512_sub_pd(_mm512_loadu_pd(y), dot));
+            } else if N == 4 {
+                let parts = fold4(a[0], a[2], a[1], a[3]);
+                let dot = _mm256_hadd_pd(
+                    _mm512_castpd512_pd256(parts),
+                    _mm512_extractf64x4_pd::<1>(parts),
+                );
+                _mm256_storeu_pd(y, _mm256_sub_pd(_mm256_loadu_pd(y), dot));
+            } else {
+                for j in 0..N {
+                    *y.add(j) -= _mm512_reduce_add_pd(a[j]);
+                }
             }
         }
     }
@@ -900,227 +897,19 @@ mod avx512_kernels {
             let mut j = 0usize;
 
             while j + 8 <= cols {
-                let c0 = l_base.add(j * ld);
-                let c1 = l_base.add((j + 1) * ld);
-                let c2 = l_base.add((j + 2) * ld);
-                let c3 = l_base.add((j + 3) * ld);
-                let c4 = l_base.add((j + 4) * ld);
-                let c5 = l_base.add((j + 5) * ld);
-                let c6 = l_base.add((j + 6) * ld);
-                let c7 = l_base.add((j + 7) * ld);
-
-                let mut a0a = _mm512_setzero_pd();
-                let mut a0b = _mm512_setzero_pd();
-                let mut a1a = _mm512_setzero_pd();
-                let mut a1b = _mm512_setzero_pd();
-                let mut a2a = _mm512_setzero_pd();
-                let mut a2b = _mm512_setzero_pd();
-                let mut a3a = _mm512_setzero_pd();
-                let mut a3b = _mm512_setzero_pd();
-                let mut a4a = _mm512_setzero_pd();
-                let mut a4b = _mm512_setzero_pd();
-                let mut a5a = _mm512_setzero_pd();
-                let mut a5b = _mm512_setzero_pd();
-                let mut a6a = _mm512_setzero_pd();
-                let mut a6b = _mm512_setzero_pd();
-                let mut a7a = _mm512_setzero_pd();
-                let mut a7b = _mm512_setzero_pd();
-
-                let mut i = 0usize;
-                while i + 16 <= rows {
-                    let xv0 = _mm512_loadu_pd(x.add(i));
-                    let xv1 = _mm512_loadu_pd(x.add(i + 8));
-
-                    a0a = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), xv0, a0a);
-                    a0b = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i + 8)), xv1, a0b);
-                    a1a = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), xv0, a1a);
-                    a1b = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i + 8)), xv1, a1b);
-                    a2a = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), xv0, a2a);
-                    a2b = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i + 8)), xv1, a2b);
-                    a3a = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), xv0, a3a);
-                    a3b = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i + 8)), xv1, a3b);
-                    a4a = _mm512_fmadd_pd(_mm512_loadu_pd(c4.add(i)), xv0, a4a);
-                    a4b = _mm512_fmadd_pd(_mm512_loadu_pd(c4.add(i + 8)), xv1, a4b);
-                    a5a = _mm512_fmadd_pd(_mm512_loadu_pd(c5.add(i)), xv0, a5a);
-                    a5b = _mm512_fmadd_pd(_mm512_loadu_pd(c5.add(i + 8)), xv1, a5b);
-                    a6a = _mm512_fmadd_pd(_mm512_loadu_pd(c6.add(i)), xv0, a6a);
-                    a6b = _mm512_fmadd_pd(_mm512_loadu_pd(c6.add(i + 8)), xv1, a6b);
-                    a7a = _mm512_fmadd_pd(_mm512_loadu_pd(c7.add(i)), xv0, a7a);
-                    a7b = _mm512_fmadd_pd(_mm512_loadu_pd(c7.add(i + 8)), xv1, a7b);
-
-                    i += 16;
-                }
-                if i + 8 <= rows {
-                    let xv0 = _mm512_loadu_pd(x.add(i));
-                    a0a = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), xv0, a0a);
-                    a1a = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), xv0, a1a);
-                    a2a = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), xv0, a2a);
-                    a3a = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), xv0, a3a);
-                    a4a = _mm512_fmadd_pd(_mm512_loadu_pd(c4.add(i)), xv0, a4a);
-                    a5a = _mm512_fmadd_pd(_mm512_loadu_pd(c5.add(i)), xv0, a5a);
-                    a6a = _mm512_fmadd_pd(_mm512_loadu_pd(c6.add(i)), xv0, a6a);
-                    a7a = _mm512_fmadd_pd(_mm512_loadu_pd(c7.add(i)), xv0, a7a);
-                    i += 8;
-                }
-                let tail = rows - i;
-                if tail > 0 {
-                    let mask: __mmask8 = (1u8 << tail) - 1;
-                    let xv0 = _mm512_maskz_loadu_pd(mask, x.add(i));
-                    a0a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), xv0, a0a);
-                    a1a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), xv0, a1a);
-                    a2a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2.add(i)), xv0, a2a);
-                    a3a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c3.add(i)), xv0, a3a);
-                    a4a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c4.add(i)), xv0, a4a);
-                    a5a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c5.add(i)), xv0, a5a);
-                    a6a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c6.add(i)), xv0, a6a);
-                    a7a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c7.add(i)), xv0, a7a);
-                }
-
-                *dst.add(j) -= _mm512_reduce_add_pd(_mm512_add_pd(a0a, a0b));
-                *dst.add(j + 1) -= _mm512_reduce_add_pd(_mm512_add_pd(a1a, a1b));
-                *dst.add(j + 2) -= _mm512_reduce_add_pd(_mm512_add_pd(a2a, a2b));
-                *dst.add(j + 3) -= _mm512_reduce_add_pd(_mm512_add_pd(a3a, a3b));
-                *dst.add(j + 4) -= _mm512_reduce_add_pd(_mm512_add_pd(a4a, a4b));
-                *dst.add(j + 5) -= _mm512_reduce_add_pd(_mm512_add_pd(a5a, a5b));
-                *dst.add(j + 6) -= _mm512_reduce_add_pd(_mm512_add_pd(a6a, a6b));
-                *dst.add(j + 7) -= _mm512_reduce_add_pd(_mm512_add_pd(a7a, a7b));
-
+                dots::<8>(rows, l_base.add(j * ld), ld, x, dst.add(j));
                 j += 8;
             }
-
             if j + 4 <= cols {
-                let c0 = l_base.add(j * ld);
-                let c1 = l_base.add((j + 1) * ld);
-                let c2 = l_base.add((j + 2) * ld);
-                let c3 = l_base.add((j + 3) * ld);
-
-                let mut a0a = _mm512_setzero_pd();
-                let mut a0b = _mm512_setzero_pd();
-                let mut a1a = _mm512_setzero_pd();
-                let mut a1b = _mm512_setzero_pd();
-                let mut a2a = _mm512_setzero_pd();
-                let mut a2b = _mm512_setzero_pd();
-                let mut a3a = _mm512_setzero_pd();
-                let mut a3b = _mm512_setzero_pd();
-
-                let mut i = 0usize;
-                while i + 16 <= rows {
-                    let xv0 = _mm512_loadu_pd(x.add(i));
-                    let xv1 = _mm512_loadu_pd(x.add(i + 8));
-
-                    a0a = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), xv0, a0a);
-                    a0b = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i + 8)), xv1, a0b);
-                    a1a = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), xv0, a1a);
-                    a1b = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i + 8)), xv1, a1b);
-                    a2a = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), xv0, a2a);
-                    a2b = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i + 8)), xv1, a2b);
-                    a3a = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), xv0, a3a);
-                    a3b = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i + 8)), xv1, a3b);
-
-                    i += 16;
-                }
-                if i + 8 <= rows {
-                    let xv0 = _mm512_loadu_pd(x.add(i));
-                    a0a = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), xv0, a0a);
-                    a1a = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), xv0, a1a);
-                    a2a = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), xv0, a2a);
-                    a3a = _mm512_fmadd_pd(_mm512_loadu_pd(c3.add(i)), xv0, a3a);
-                    i += 8;
-                }
-                let tail = rows - i;
-                if tail > 0 {
-                    let mask: __mmask8 = (1u8 << tail) - 1;
-                    let xv0 = _mm512_maskz_loadu_pd(mask, x.add(i));
-                    a0a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), xv0, a0a);
-                    a1a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), xv0, a1a);
-                    a2a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2.add(i)), xv0, a2a);
-                    a3a = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c3.add(i)), xv0, a3a);
-                }
-
-                *dst.add(j) -= _mm512_reduce_add_pd(_mm512_add_pd(a0a, a0b));
-                *dst.add(j + 1) -= _mm512_reduce_add_pd(_mm512_add_pd(a1a, a1b));
-                *dst.add(j + 2) -= _mm512_reduce_add_pd(_mm512_add_pd(a2a, a2b));
-                *dst.add(j + 3) -= _mm512_reduce_add_pd(_mm512_add_pd(a3a, a3b));
-
+                dots::<4>(rows, l_base.add(j * ld), ld, x, dst.add(j));
                 j += 4;
             }
 
-            let rem_cols = cols - j;
-            if rem_cols == 3 {
-                let c0 = l_base.add(j * ld);
-                let c1 = l_base.add((j + 1) * ld);
-                let c2 = l_base.add((j + 2) * ld);
-                let mut a0 = _mm512_setzero_pd();
-                let mut a1 = _mm512_setzero_pd();
-                let mut a2 = _mm512_setzero_pd();
-                let mut i = 0usize;
-                while i + 8 <= rows {
-                    let xv = _mm512_loadu_pd(x.add(i));
-                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), xv, a0);
-                    a1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), xv, a1);
-                    a2 = _mm512_fmadd_pd(_mm512_loadu_pd(c2.add(i)), xv, a2);
-                    i += 8;
-                }
-                let tail = rows - i;
-                if tail > 0 {
-                    let mask: __mmask8 = (1u8 << tail) - 1;
-                    let xv = _mm512_maskz_loadu_pd(mask, x.add(i));
-                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), xv, a0);
-                    a1 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), xv, a1);
-                    a2 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2.add(i)), xv, a2);
-                }
-                *dst.add(j) -= _mm512_reduce_add_pd(a0);
-                *dst.add(j + 1) -= _mm512_reduce_add_pd(a1);
-                *dst.add(j + 2) -= _mm512_reduce_add_pd(a2);
-            } else if rem_cols == 2 {
-                let c0 = l_base.add(j * ld);
-                let c1 = l_base.add((j + 1) * ld);
-                let mut a0 = _mm512_setzero_pd();
-                let mut a1 = _mm512_setzero_pd();
-                let mut i = 0usize;
-                while i + 8 <= rows {
-                    let xv = _mm512_loadu_pd(x.add(i));
-                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), xv, a0);
-                    a1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1.add(i)), xv, a1);
-                    i += 8;
-                }
-                let tail = rows - i;
-                if tail > 0 {
-                    let mask: __mmask8 = (1u8 << tail) - 1;
-                    let xv = _mm512_maskz_loadu_pd(mask, x.add(i));
-                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0.add(i)), xv, a0);
-                    a1 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1.add(i)), xv, a1);
-                }
-                *dst.add(j) -= _mm512_reduce_add_pd(a0);
-                *dst.add(j + 1) -= _mm512_reduce_add_pd(a1);
-            } else if rem_cols == 1 {
-                let c0 = l_base.add(j * ld);
-                let mut a0 = _mm512_setzero_pd();
-                let mut a1 = _mm512_setzero_pd();
-                let mut i = 0usize;
-                while i + 16 <= rows {
-                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), _mm512_loadu_pd(x.add(i)), a0);
-                    a1 = _mm512_fmadd_pd(
-                        _mm512_loadu_pd(c0.add(i + 8)),
-                        _mm512_loadu_pd(x.add(i + 8)),
-                        a1,
-                    );
-                    i += 16;
-                }
-                if i + 8 <= rows {
-                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0.add(i)), _mm512_loadu_pd(x.add(i)), a0);
-                    i += 8;
-                }
-                let tail = rows - i;
-                if tail > 0 {
-                    let mask: __mmask8 = (1u8 << tail) - 1;
-                    a0 = _mm512_fmadd_pd(
-                        _mm512_maskz_loadu_pd(mask, c0.add(i)),
-                        _mm512_maskz_loadu_pd(mask, x.add(i)),
-                        a0,
-                    );
-                }
-                *dst.add(j) -= _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
+            match cols - j {
+                1 => dots::<1>(rows, l_base.add(j * ld), ld, x, dst.add(j)),
+                2 => dots::<2>(rows, l_base.add(j * ld), ld, x, dst.add(j)),
+                3 => dots::<3>(rows, l_base.add(j * ld), ld, x, dst.add(j)),
+                _ => {}
             }
         }
     }
@@ -1766,12 +1555,12 @@ mod avx512_kernels {
         l_base: *const f64,
         ld: usize,
         x1_rm: *const f64,
-        row_indices: *const usize,
+        row_indices: super::super::Rows<'_>,
         y_rm: *mut f64,
     ) {
         unsafe {
             for i in 0..rows {
-                let y_row = y_rm.add(*row_indices.add(i) * nrhs);
+                let y_row = y_rm.add(row_indices.at(cols + i) * nrhs);
                 let mut r = 0usize;
                 while r + 8 <= nrhs {
                     let mut acc = _mm512_loadu_pd(y_row.add(r));
@@ -1841,7 +1630,7 @@ mod avx512_kernels {
         m: usize,
         nrhs: usize,
         l_panel: *const f64,
-        rows: *const usize,
+        rows: super::super::Rows<'_>,
         x0: *const f64,
         y_rm: *mut f64,
     ) {
@@ -1851,7 +1640,7 @@ mod avx512_kernels {
                 let vx0 = _mm512_loadu_pd(x0.add(r));
                 for k in 1..m {
                     let vl = _mm512_set1_pd(*l_panel.add(k));
-                    let dst = y_rm.add(*rows.add(k) * nrhs + r);
+                    let dst = y_rm.add(rows.at(k) * nrhs + r);
                     let vy = _mm512_loadu_pd(dst);
                     _mm512_storeu_pd(dst, _mm512_fnmadd_pd(vl, vx0, vy));
                 }
@@ -1863,7 +1652,7 @@ mod avx512_kernels {
                 let vx0 = _mm512_maskz_loadu_pd(mask, x0.add(r));
                 for k in 1..m {
                     let vl = _mm512_set1_pd(*l_panel.add(k));
-                    let dst = y_rm.add(*rows.add(k) * nrhs + r);
+                    let dst = y_rm.add(rows.at(k) * nrhs + r);
                     let vy = _mm512_maskz_loadu_pd(mask, dst);
                     _mm512_mask_storeu_pd(dst, mask, _mm512_fnmadd_pd(vl, vx0, vy));
                 }
@@ -1876,7 +1665,7 @@ mod avx512_kernels {
         m: usize,
         nrhs: usize,
         l_panel: *const f64,
-        rows: *const usize,
+        rows: super::super::Rows<'_>,
         y_rm: *mut f64,
         r0: usize,
     ) {
@@ -1887,7 +1676,7 @@ mod avx512_kernels {
                 let mut acc = _mm512_loadu_pd(y0.add(r));
                 for k in 1..m {
                     let vl = _mm512_set1_pd(*l_panel.add(k));
-                    let vy = _mm512_loadu_pd(y_rm.add(*rows.add(k) * nrhs + r));
+                    let vy = _mm512_loadu_pd(y_rm.add(rows.at(k) * nrhs + r));
                     acc = _mm512_fnmadd_pd(vl, vy, acc);
                 }
                 _mm512_storeu_pd(y0.add(r), acc);
@@ -1899,7 +1688,7 @@ mod avx512_kernels {
                 let mut acc = _mm512_maskz_loadu_pd(mask, y0.add(r));
                 for k in 1..m {
                     let vl = _mm512_set1_pd(*l_panel.add(k));
-                    let vy = _mm512_maskz_loadu_pd(mask, y_rm.add(*rows.add(k) * nrhs + r));
+                    let vy = _mm512_maskz_loadu_pd(mask, y_rm.add(rows.at(k) * nrhs + r));
                     acc = _mm512_fnmadd_pd(vl, vy, acc);
                 }
                 _mm512_mask_storeu_pd(y0.add(r), mask, acc);
@@ -2204,6 +1993,15 @@ unsafe fn gemv_n_dispatch<const SUB: bool, const ZERO_INIT: bool>(
                 }
                 avx2_kernels::gemv_n_avx2::<SUB>(rows, cols, l_base, ld, x, dst)
             }
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => {
+                if ZERO_INIT {
+                    std::ptr::write_bytes(dst, 0, rows);
+                }
+                for j in 0..cols {
+                    crate::kernel::gemm_neon::axpy::<SUB>(dst, l_base.add(j * ld), rows, *x.add(j));
+                }
+            }
             _ => {
                 if ZERO_INIT {
                     std::ptr::write_bytes(dst, 0, rows);
@@ -2230,6 +2028,12 @@ unsafe fn gemv_t_sub_dispatch(
             SimdLevel::Avx512 => avx512_kernels::gemv_t_sub_avx512(rows, cols, l_base, ld, x, dst),
             #[cfg(target_arch = "x86_64")]
             SimdLevel::Avx2 => avx2_kernels::gemv_t_sub_avx2(rows, cols, l_base, ld, x, dst),
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => {
+                for j in 0..cols {
+                    *dst.add(j) -= crate::kernel::gemm_neon::dot(l_base.add(j * ld), x, rows);
+                }
+            }
             _ => gemv_t_sub_scalar(rows, cols, l_base, ld, x, dst),
         }
     }
@@ -2472,37 +2276,38 @@ fn solve_l11_backward_single(
 
 /// Forward + fused diagonal step for a single front (single-RHS), writing directly into `y`.
 #[inline]
-fn forward_front_single(
+fn forward_front_single<'a>(
     level: SimdLevel,
-    f: &FrontFactorData,
+    f: impl Into<Panel<'a>>,
     y: &mut [f64],
     front_buf: &mut [f64],
     pool: Option<&DagThreadPool>,
     par_threshold: usize,
 ) {
-    let nelim = f.nelim;
+    let f = f.into();
+    let nelim = f.d.len();
     if nelim == 0 {
         return;
     }
-    let m = f.front_size;
-    let rows = &f.front_rows[..m];
-    let l_panel = &f.l_panel[..nelim * m];
+    let m = f.m;
+    let rows = f.rows;
+    let l_panel = f.l;
 
     // Zero-buffer fast path for `nelim == 1` with fused `D^{-1}`.
     if nelim == 1 {
-        let r0 = rows[0];
+        let r0 = rows.at(0);
         let x0 = y[r0];
         if x0 != 0.0 {
             for k in 1..m {
-                y[rows[k]] -= l_panel[k] * x0;
+                y[rows.at(k)] -= l_panel[k] * x0;
             }
-            y[r0] = if f.pivot_type[0] == 1 {
-                let d = f.d_diag[0];
+            y[r0] = if f.kind[0] == 1 {
+                let d = f.d[0];
                 if d == 0.0 { 0.0 } else { x0 / d }
             } else {
                 0.0
             };
-        } else if f.pivot_type[0] != 1 {
+        } else if f.kind[0] != 1 {
             y[r0] = 0.0;
         }
         return;
@@ -2510,15 +2315,15 @@ fn forward_front_single(
 
     // Zero-buffer fast path for `nelim == 2` with register-resident `x0, x1` and fused `D^{-1}`.
     if nelim == 2 {
-        let r0 = rows[0];
-        let r1 = rows[1];
+        let r0 = rows.at(0);
+        let r1 = rows.at(1);
         let x0 = y[r0];
         let x1 = y[r1] - l_panel[1] * x0;
         if x0 != 0.0 || x1 != 0.0 {
             let c0 = &l_panel[..m];
             let c1 = &l_panel[m..2 * m];
             for k in 2..m {
-                y[rows[k]] -= c0[k] * x0 + c1[k] * x1;
+                y[rows.at(k)] -= c0[k] * x0 + c1[k] * x1;
             }
         }
         let mut x_pair = [x0, x1];
@@ -2531,7 +2336,7 @@ fn forward_front_single(
     let (x1, upd) = front_buf[..m].split_at_mut(nelim);
 
     for j in 0..nelim {
-        x1[j] = y[rows[j]];
+        x1[j] = y[rows.at(j)];
     }
 
     solve_l11_forward_single(level, nelim, m, l_panel, x1, pool);
@@ -2578,14 +2383,14 @@ fn forward_front_single(
             }
         }
         for k in 0..rem {
-            y[rows[nelim + k]] -= upd[k];
+            y[rows.at(nelim + k)] -= upd[k];
         }
     }
 
     // Fused diagonal solve `D w_1 = x_1` in L1 cache and scatter back to `y`.
     apply_diag_in_place(f, x1);
     for j in 0..nelim {
-        y[rows[j]] = x1[j];
+        y[rows.at(j)] = x1[j];
     }
 }
 
@@ -2699,42 +2504,43 @@ fn forward_front_single_subtree(
 
 /// Backward step `L^T v = w` for a single front (single-RHS).
 #[inline]
-unsafe fn backward_front_single_raw(
+unsafe fn backward_front_single_raw<'a>(
     level: SimdLevel,
-    f: &FrontFactorData,
+    f: impl Into<Panel<'a>>,
     y_ptr: *mut f64,
     front_buf: &mut [f64],
     pool: Option<&DagThreadPool>,
     par_threshold: usize,
 ) {
-    let nelim = f.nelim;
+    let f = f.into();
+    let nelim = f.d.len();
     if nelim == 0 {
         return;
     }
-    let m = f.front_size;
-    let rows = &f.front_rows[..m];
-    let l_panel = &f.l_panel[..nelim * m];
+    let m = f.m;
+    let rows = f.rows;
+    let l_panel = f.l;
 
     unsafe {
         if nelim == 1 {
-            let r0 = rows[0];
+            let r0 = rows.at(0);
             let mut sum = *y_ptr.add(r0);
             for k in 1..m {
-                sum -= l_panel[k] * *y_ptr.add(rows[k]);
+                sum -= l_panel[k] * *y_ptr.add(rows.at(k));
             }
             *y_ptr.add(r0) = sum;
             return;
         }
 
         if nelim == 2 {
-            let r0 = rows[0];
-            let r1 = rows[1];
+            let r0 = rows.at(0);
+            let r1 = rows.at(1);
             let mut s0 = *y_ptr.add(r0);
             let mut s1 = *y_ptr.add(r1);
             let c0 = &l_panel[..m];
             let c1 = &l_panel[m..2 * m];
             for k in 2..m {
-                let yk = *y_ptr.add(rows[k]);
+                let yk = *y_ptr.add(rows.at(k));
                 s0 -= c0[k] * yk;
                 s1 -= c1[k] * yk;
             }
@@ -2746,7 +2552,7 @@ unsafe fn backward_front_single_raw(
 
         let x_local = &mut front_buf[..m];
         for i in 0..m {
-            x_local[i] = *y_ptr.add(rows[i]);
+            x_local[i] = *y_ptr.add(rows.at(i));
         }
 
         let rem = m - nelim;
@@ -2791,7 +2597,7 @@ unsafe fn backward_front_single_raw(
         solve_l11_backward_single(level, nelim, m, l_panel, x_local, pool);
 
         for j in 0..nelim {
-            *y_ptr.add(rows[j]) = x_local[j];
+            *y_ptr.add(rows.at(j)) = x_local[j];
         }
     }
 }
@@ -2813,6 +2619,7 @@ struct SubtreeRange {
 #[derive(Clone, Debug)]
 struct TaskGroup {
     subtrees: Vec<SubtreeRange>,
+    external_rows: usize,
     max_front: usize,
     total_work: usize,
 }
@@ -2952,6 +2759,8 @@ unsafe fn forward_front_single_pacc(
 #[derive(Clone, Debug)]
 pub struct SolvePlan {
     factor_id: u64,
+    analysis_id: u64,
+    undelayed: bool,
     groups: Vec<TaskGroup>,
     sched_order: Vec<usize>,
     trunk: Vec<usize>,
@@ -2976,10 +2785,15 @@ pub struct SolvePlan {
 impl SolvePlan {
     /// Builds a balanced two-level parallel solve plan for `(factor, sym, num_threads)`.
     pub fn build(factor: &NumericFactor, sym: &SymbolicAnalysis, num_threads: usize) -> Self {
+        factor.check_symbolic(sym);
         let factor_id = factor.factor_id;
+        let analysis_id = sym.id;
+        let undelayed = factor.stats.num_delayed_pivots == 0;
         if factor.compact.is_some() {
             return Self {
                 factor_id,
+                analysis_id,
+                undelayed,
                 groups: Vec::new(),
                 sched_order: Vec::new(),
                 trunk: Vec::new(),
@@ -2994,10 +2808,16 @@ impl SolvePlan {
             };
         }
         let num_sn = factor.fronts.len();
-        if num_threads <= 1 || num_sn <= 1 || sym.sn_parent.len() != num_sn {
+        if num_threads <= 1
+            || num_sn <= 1
+            || sym.sn_parent.len() != num_sn
+            || sym.n > u32::MAX as usize
+        {
             let max_front = factor_max_front(factor);
             return Self {
                 factor_id,
+                analysis_id,
+                undelayed,
                 groups: Vec::new(),
                 sched_order: Vec::new(),
                 trunk: (0..num_sn).collect(),
@@ -3091,6 +2911,8 @@ impl SolvePlan {
         if !valid_postorder || (total_work as usize) < TREE_PAR_MIN_WORK {
             return Self {
                 factor_id,
+                analysis_id,
+                undelayed,
                 groups: Vec::new(),
                 sched_order: Vec::new(),
                 trunk: (0..num_sn).collect(),
@@ -3152,6 +2974,8 @@ impl SolvePlan {
         if num_raw_subtrees < 2 || subtree_work_sum * 5 < total_work {
             return Self {
                 factor_id,
+                analysis_id,
+                undelayed,
                 groups: Vec::new(),
                 sched_order: Vec::new(),
                 trunk: (0..num_sn).collect(),
@@ -3185,6 +3009,8 @@ impl SolvePlan {
             if col_lo < prev_col_hi || col_hi > sym.n {
                 return Self {
                     factor_id,
+                    analysis_id,
+                    undelayed,
                     groups: Vec::new(),
                     sched_order: Vec::new(),
                     trunk: (0..num_sn).collect(),
@@ -3203,6 +3029,8 @@ impl SolvePlan {
             {
                 return Self {
                     factor_id,
+                    analysis_id,
+                    undelayed,
                     groups: Vec::new(),
                     sched_order: Vec::new(),
                     trunk: (0..num_sn).collect(),
@@ -3226,6 +3054,7 @@ impl SolvePlan {
                     subtrees: std::mem::take(&mut cur_subs),
                     max_front: cur_mf,
                     total_work: cur_work,
+                    external_rows: 0,
                 });
                 cur_work = 0;
                 cur_mf = 0;
@@ -3257,6 +3086,7 @@ impl SolvePlan {
                     subtrees: std::mem::take(&mut cur_subs),
                     max_front: cur_mf,
                     total_work: cur_work,
+                    external_rows: 0,
                 });
                 cur_work = 0;
                 cur_mf = 0;
@@ -3267,6 +3097,7 @@ impl SolvePlan {
                 subtrees: cur_subs,
                 max_front: cur_mf,
                 total_work: cur_work,
+                external_rows: 0,
             });
         }
 
@@ -3342,16 +3173,20 @@ impl SolvePlan {
                     }
                 }
             }
-            if use_pacc_waves {
-                'verify_leaves: for grp in &groups {
-                    for st in &grp.subtrees {
-                        for s in st.front_lo..=st.front_hi {
-                            let f = &factor.fronts[s];
-                            for &r in &f.front_rows[f.nelim..f.front_size] {
-                                if (r < st.col_lo || r >= st.col_hi) && p_row_id[r] == u32::MAX {
-                                    use_pacc_waves = false;
-                                    break 'verify_leaves;
-                                }
+        }
+        // Count off-subtree updates once, not on every batch solve. A
+        // rebind retains the same eliminated row sets and separators.
+        for grp in &mut groups {
+            for st in &grp.subtrees {
+                for f in &factor.fronts[st.front_lo..=st.front_hi] {
+                    if f.nelim == 0 {
+                        continue;
+                    }
+                    for &r in &f.front_rows[f.nelim..f.front_size] {
+                        if r < st.col_lo || r >= st.col_hi {
+                            grp.external_rows += 1;
+                            if use_pacc_waves && p_row_id[r] == u32::MAX {
+                                use_pacc_waves = false;
                             }
                         }
                     }
@@ -3366,6 +3201,8 @@ impl SolvePlan {
 
         Self {
             factor_id,
+            analysis_id,
+            undelayed,
             groups,
             sched_order,
             trunk,
@@ -3383,6 +3220,39 @@ impl SolvePlan {
     #[inline]
     pub(crate) fn matches_factor(&self, factor: &NumericFactor) -> bool {
         self.factor_id != 0 && self.factor_id == factor.factor_id
+    }
+
+    /// Only the owning solver may rebind a plan after numeric refactorization
+    /// of its unchanged symbolic tree. With no delays, intra-front swaps keep
+    /// both the set of eliminated rows and the separator of each front fixed.
+    /// The sequential path needs only a fresh workspace bound.
+    pub(crate) fn rebind(&mut self, factor: &NumericFactor) -> bool {
+        if self.analysis_id != factor.analysis_id || (self.use_tree_par && factor.compact.is_some())
+        {
+            return false;
+        }
+        let previous_undelayed = self.undelayed;
+        let undelayed = factor.stats.num_delayed_pivots == 0;
+        // A delay can force a previously parallel plan onto the sequential
+        // path. Re-evaluate the tree when that obstruction disappears.
+        if (!previous_undelayed && undelayed)
+            || (self.use_tree_par && (!previous_undelayed || !undelayed))
+        {
+            return false;
+        }
+        self.undelayed = undelayed;
+        self.factor_id = factor.factor_id;
+        self.max_front = factor_max_front(factor);
+        true
+    }
+
+    /// Reuse an undelayed plan in the companion MA27 / MA57 adapters.
+    /// Returns false if a new plan is needed.
+    ///
+    /// Both factors must come from the same immutable symbolic layout.
+    #[doc(hidden)]
+    pub fn rebind_undelayed(&mut self, factor: &NumericFactor) -> bool {
+        self.undelayed && factor.stats.num_delayed_pivots == 0 && self.rebind(factor)
     }
 
     /// Diagnostic summary `(use_tree_par, num_groups, trunk_len)`.
@@ -3411,6 +3281,7 @@ fn solve_in_place_slices(
     pool: Option<&DagThreadPool>,
     plan: Option<&SolvePlan>,
 ) {
+    factor.check_symbolic(sym);
     let n = sym.n;
     assert_eq!(
         factor.n, n,
@@ -3473,7 +3344,9 @@ fn solve_in_place_slices(
         }
     }
 
-    if let Some(ref compact) = factor.compact {
+    if let Some(ref compact) = factor.compact
+        && !compact.mixed_width
+    {
         assert_eq!(
             compact.n, n,
             "compact factor dimension {} != symbolic dimension {}",
@@ -3842,11 +3715,11 @@ fn solve_in_place_slices(
             }
         } else {
             // ---- Sequential Postorder + Optional Intra-Front Parallelism ----
-            for f in &factor.fronts {
+            for f in factor.panels() {
                 forward_front_single(level, f, y, front_buf, par_pool, INTRA_FRONT_PAR_THRESHOLD);
             }
             let y_ptr = y.as_mut_ptr();
-            for f in factor.fronts.iter().rev() {
+            for f in factor.panels().rev() {
                 unsafe {
                     backward_front_single_raw(
                         level,
@@ -4280,25 +4153,26 @@ fn solve_l11_backward_batch(
     }
 }
 
-fn forward_front_batch(
+fn forward_front_batch<'a>(
     level: SimdLevel,
-    f: &FrontFactorData,
+    f: impl Into<Panel<'a>>,
     nrhs: usize,
     y_rm: &mut [f64],
     x1_rm: &mut [f64],
     u_cm: &mut [f64],
     pool: Option<&DagThreadPool>,
 ) {
-    let nelim = f.nelim;
+    let f = f.into();
+    let nelim = f.d.len();
     if nelim == 0 {
         return;
     }
-    let m = f.front_size;
-    let rows = &f.front_rows[..m];
-    let l_panel = &f.l_panel[..nelim * m];
+    let m = f.m;
+    let rows = f.rows;
+    let l_panel = f.l;
 
     if nelim == 1 {
-        let r0 = rows[0];
+        let r0 = rows.at(0);
         let x0 = &mut x1_rm[..nrhs];
         x0.copy_from_slice(&y_rm[r0 * nrhs..(r0 + 1) * nrhs]);
         if m > 1 {
@@ -4309,7 +4183,7 @@ fn forward_front_batch(
                         m,
                         nrhs,
                         l_panel.as_ptr(),
-                        rows.as_ptr(),
+                        rows,
                         x0.as_ptr(),
                         y_rm.as_mut_ptr(),
                     );
@@ -4317,7 +4191,7 @@ fn forward_front_batch(
                 _ => {
                     for k in 1..m {
                         let lk = l_panel[k];
-                        let dst = &mut y_rm[rows[k] * nrhs..(rows[k] + 1) * nrhs];
+                        let dst = &mut y_rm[rows.at(k) * nrhs..(rows.at(k) + 1) * nrhs];
                         for r in 0..nrhs {
                             dst[r] -= lk * x0[r];
                         }
@@ -4332,7 +4206,7 @@ fn forward_front_batch(
 
     let x1 = &mut x1_rm[..nelim * nrhs];
     for j in 0..nelim {
-        let r = rows[j];
+        let r = rows.at(j);
         x1[j * nrhs..(j + 1) * nrhs].copy_from_slice(&y_rm[r * nrhs..(r + 1) * nrhs]);
     }
 
@@ -4379,7 +4253,7 @@ fn forward_front_batch(
                 });
                 for i in 0..rem {
                     let src = &u_cm[i * nrhs..(i + 1) * nrhs];
-                    let dst = &mut y_rm[rows[nelim + i] * nrhs..(rows[nelim + i] + 1) * nrhs];
+                    let dst = &mut y_rm[rows.at(nelim + i) * nrhs..(rows.at(nelim + i) + 1) * nrhs];
                     for r in 0..nrhs {
                         dst[r] += src[r];
                     }
@@ -4389,7 +4263,7 @@ fn forward_front_batch(
                 u.fill(0.0);
                 gemm_nt_rect_sub(rem, nrhs, nelim, &l_panel[nelim..], m, x1, nrhs, u, rem);
                 for i in 0..rem {
-                    let dst = &mut y_rm[rows[nelim + i] * nrhs..(rows[nelim + i] + 1) * nrhs];
+                    let dst = &mut y_rm[rows.at(nelim + i) * nrhs..(rows.at(nelim + i) + 1) * nrhs];
                     for r in 0..nrhs {
                         dst[r] += u[r * rem + i];
                     }
@@ -4406,13 +4280,14 @@ fn forward_front_batch(
                         l_panel.as_ptr().add(nelim),
                         m,
                         x1.as_ptr(),
-                        rows.as_ptr().add(nelim),
+                        rows,
                         y_rm.as_mut_ptr(),
                     );
                 },
                 _ => {
                     for i in 0..rem {
-                        let dst = &mut y_rm[rows[nelim + i] * nrhs..(rows[nelim + i] + 1) * nrhs];
+                        let dst =
+                            &mut y_rm[rows.at(nelim + i) * nrhs..(rows.at(nelim + i) + 1) * nrhs];
                         for j in 0..nelim {
                             let lij = l_panel[j * m + nelim + i];
                             let xj = &x1[j * nrhs..(j + 1) * nrhs];
@@ -4428,7 +4303,7 @@ fn forward_front_batch(
 
     apply_diag_batch_in_place(f, x1, nrhs);
     for j in 0..nelim {
-        let r = rows[j];
+        let r = rows.at(j);
         y_rm[r * nrhs..(r + 1) * nrhs].copy_from_slice(&x1[j * nrhs..(j + 1) * nrhs]);
     }
 }
@@ -4545,26 +4420,27 @@ fn forward_front_batch_subtree(
     }
 }
 
-unsafe fn backward_front_batch_raw(
+unsafe fn backward_front_batch_raw<'a>(
     level: SimdLevel,
-    f: &FrontFactorData,
+    f: impl Into<Panel<'a>>,
     nrhs: usize,
     y_rm_ptr: *mut f64,
     x1_rm: &mut [f64],
     x2_cm: &mut [f64],
     pool: Option<&DagThreadPool>,
 ) {
-    let nelim = f.nelim;
+    let f = f.into();
+    let nelim = f.d.len();
     if nelim == 0 {
         return;
     }
-    let m = f.front_size;
-    let rows = &f.front_rows[..m];
-    let l_panel = &f.l_panel[..nelim * m];
+    let m = f.m;
+    let rows = f.rows;
+    let l_panel = f.l;
 
     unsafe {
         if nelim == 1 {
-            let r0 = rows[0];
+            let r0 = rows.at(0);
             if m > 1 {
                 match level {
                     #[cfg(target_arch = "x86_64")]
@@ -4573,7 +4449,7 @@ unsafe fn backward_front_batch_raw(
                             m,
                             nrhs,
                             l_panel.as_ptr(),
-                            rows.as_ptr(),
+                            rows,
                             y_rm_ptr,
                             r0,
                         );
@@ -4587,7 +4463,7 @@ unsafe fn backward_front_batch_raw(
                         );
                         for k in 1..m {
                             let lk = l_panel[k];
-                            let yk = y_rm_ptr.add(rows[k] * nrhs);
+                            let yk = y_rm_ptr.add(rows.at(k) * nrhs);
                             for r in 0..nrhs {
                                 acc[r] -= lk * *yk.add(r);
                             }
@@ -4602,7 +4478,7 @@ unsafe fn backward_front_batch_raw(
         let x1 = &mut x1_rm[..nelim * nrhs];
         for j in 0..nelim {
             std::ptr::copy_nonoverlapping(
-                y_rm_ptr.add(rows[j] * nrhs),
+                y_rm_ptr.add(rows.at(j) * nrhs),
                 x1.as_mut_ptr().add(j * nrhs),
                 nrhs,
             );
@@ -4611,7 +4487,7 @@ unsafe fn backward_front_batch_raw(
         let rem = m - nelim;
         if rem > 0 {
             for i in 0..rem {
-                let src = y_rm_ptr.add(rows[nelim + i] * nrhs);
+                let src = y_rm_ptr.add(rows.at(nelim + i) * nrhs);
                 for r in 0..nrhs {
                     *x2_cm.get_unchecked_mut(r * rem + i) = *src.add(r);
                 }
@@ -4666,7 +4542,7 @@ unsafe fn backward_front_batch_raw(
         for j in 0..nelim {
             std::ptr::copy_nonoverlapping(
                 x1.as_ptr().add(j * nrhs),
-                y_rm_ptr.add(rows[j] * nrhs),
+                y_rm_ptr.add(rows.at(j) * nrhs),
                 nrhs,
             );
         }
@@ -4682,6 +4558,7 @@ fn solve_batch_in_place_impl(
     plan: Option<&SolvePlan>,
     ws: &mut SolveWorkspace,
 ) {
+    factor.check_symbolic(sym);
     let n = sym.n;
     assert_eq!(
         factor.n, n,
@@ -4700,7 +4577,7 @@ fn solve_batch_in_place_impl(
         return;
     }
     let valid_plan = plan.filter(|p| p.matches_factor(factor));
-    if nrhs == 1 || factor.compact.is_some() {
+    if nrhs == 1 || factor.narrow_solves() {
         let max_front = valid_plan.map_or_else(|| factor_max_front(factor), |p| p.max_front);
         ws.ensure_single(n, max_front);
         for r in 0..nrhs {
@@ -4799,21 +4676,19 @@ fn solve_batch_in_place_impl(
 
     if let (Some(p), Some(pl)) = (par_pool, active_plan)
         && pl.use_tree_par
+        && BatchGroup::prepare_all(&mut ws.batch_groups, pl, nrhs)
     {
         // ---- Two-Level Parallel Multi-RHS Forward + Fused Diagonal ----
         let ng = pl.groups.len();
-        let ext_slots: Vec<Slot<(Vec<u32>, Vec<f64>)>> = (0..ng)
-            .map(|_| Slot(UnsafeCell::new((Vec::new(), Vec::new()))))
-            .collect();
+        let scratch = SyncMutPtr(ws.batch_groups.as_mut_ptr());
 
         let y_raw = SyncMutPtr(y_rm.as_mut_ptr());
         p.parallel_for(ng, |si| {
             let gi = pl.sched_order[si];
             let grp = &pl.groups[gi];
-            let mut local_x1 = vec![0.0f64; grp.max_front * nrhs];
-            let mut local_u = vec![0.0f64; grp.max_front * nrhs];
-            let mut ext_rows = Vec::<u32>::with_capacity(1024);
-            let mut ext_vals = Vec::<f64>::with_capacity(1024 * nrhs);
+            // SAFETY: sched_order is a permutation of the groups.
+            // Each worker owns its slot until this parallel_for joins.
+            let slot = unsafe { &mut *scratch.ptr().add(gi) };
 
             for st in &grp.subtrees {
                 let col_len = st.col_hi - st.col_lo;
@@ -4831,20 +4706,18 @@ fn solve_batch_in_place_impl(
                         st.col_lo,
                         col_len,
                         y_sub_rm,
-                        &mut local_x1,
-                        &mut local_u,
-                        &mut ext_rows,
-                        &mut ext_vals,
+                        &mut slot.x,
+                        &mut slot.u,
+                        &mut slot.rows,
+                        &mut slot.values,
                     );
                 }
             }
-            unsafe {
-                *ext_slots[gi].0.get() = (ext_rows, ext_vals);
-            }
+            debug_assert_eq!(slot.rows.len(), grp.external_rows);
         });
 
-        for slot in &ext_slots {
-            let (rows_u, vals_u) = unsafe { &*slot.0.get() };
+        for slot in &ws.batch_groups {
+            let (rows_u, vals_u) = (&slot.rows, &slot.values);
             for (idx, &r) in rows_u.iter().enumerate() {
                 let dst = &mut y_rm[(r as usize) * nrhs..(r as usize + 1) * nrhs];
                 let src = &vals_u[idx * nrhs..(idx + 1) * nrhs];
@@ -4883,11 +4756,13 @@ fn solve_batch_in_place_impl(
         }
 
         let y_raw = SyncMutPtr(y_rm.as_mut_ptr());
+        let scratch = SyncMutPtr(ws.batch_groups.as_mut_ptr());
         p.parallel_for(ng, |si| {
             let gi = pl.sched_order[si];
             let grp = &pl.groups[gi];
-            let mut local_x1 = vec![0.0f64; grp.max_front * nrhs];
-            let mut local_x2 = vec![0.0f64; grp.max_front * nrhs];
+            // SAFETY: same ownership as in the forward pass. The
+            // intervening reduction has finished reading all slots.
+            let slot = unsafe { &mut *scratch.ptr().add(gi) };
             for st in grp.subtrees.iter().rev() {
                 for s in (st.front_lo..=st.front_hi).rev() {
                     unsafe {
@@ -4896,8 +4771,8 @@ fn solve_batch_in_place_impl(
                             &factor.fronts[s],
                             nrhs,
                             y_raw.ptr(),
-                            &mut local_x1,
-                            &mut local_x2,
+                            &mut slot.x,
+                            &mut slot.u,
                             None,
                         );
                     }
@@ -4905,11 +4780,11 @@ fn solve_batch_in_place_impl(
             }
         });
     } else {
-        for f in &factor.fronts {
+        for f in factor.panels() {
             forward_front_batch(level, f, nrhs, y_rm, x1_rm, work_cm, par_pool);
         }
         let y_ptr = y_rm.as_mut_ptr();
-        for f in factor.fronts.iter().rev() {
+        for f in factor.panels().rev() {
             unsafe {
                 backward_front_batch_raw(level, f, nrhs, y_ptr, x1_rm, work_cm, par_pool);
             }
@@ -5090,6 +4965,62 @@ pub fn compute_residual_dd(
     }
 }
 
+// The ordinary denominator can overflow even when every matrix,
+// solution and RHS entry is finite. Dividing by infinity would let
+// an inconsistent singular solve report zero backward error.
+#[inline]
+fn normwise_error(mat: &SymCscMatrix, residual: f64, a_inf: f64, x_inf: f64, b_inf: f64) -> f64 {
+    if residual == 0. {
+        return 0.;
+    }
+    let denom = a_inf * x_inf + b_inf;
+    if denom.is_finite() {
+        return if denom > 0. {
+            residual / denom
+        } else {
+            f64::INFINITY
+        };
+    }
+    scaled_normwise_error(mat, residual, a_inf, x_inf, b_inf)
+}
+
+#[cold]
+fn scaled_normwise_error(
+    mat: &SymCscMatrix,
+    residual: f64,
+    a_inf: f64,
+    x_inf: f64,
+    b_inf: f64,
+) -> f64 {
+    if !residual.is_finite() || !b_inf.is_finite() || !x_inf.is_finite() || a_inf.is_nan() {
+        return f64::INFINITY;
+    }
+    if x_inf == 0. {
+        return residual / b_inf;
+    }
+    // Normalize both terms by max(1, ||x||) and leave a factor of two
+    // for the sum. When the row sums themselves overflow, recompute
+    // them on a common scale such that n*max(|a|)*s <= MAX/4.
+    let (a, s) = if a_inf.is_finite() {
+        (a_inf * 0.5, 0.5)
+    } else {
+        let scale = 0.25 / mat.n as f64;
+        let mut rows = Vec::new();
+        if rows.try_reserve_exact(mat.n).is_err() {
+            return f64::INFINITY;
+        }
+        rows.resize(mat.n, 0.);
+        (mat.scaled_inf_norm(&mut rows, scale), scale)
+    };
+    let t = x_inf.max(1.);
+    let denom = a * (x_inf / t) + (b_inf * s) / t;
+    if denom.is_finite() && denom > 0. {
+        ((residual * s) / t) / denom
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Computes the exact double-double normwise scaled backward error
 /// $\frac{\|\operatorname{dd}(b - A x)\|_\infty}{\|A\|_\infty \|x\|_\infty + \|b\|_\infty}$
 /// and fills `r_hi` / `r_lo` with the compensated residual $b - A x$.
@@ -5124,12 +5055,7 @@ pub fn compute_backward_error_dd(
         }
     }
 
-    let denom = a_inf * x_inf + b_inf;
-    if denom == 0.0 {
-        if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-    } else {
-        res_inf / denom
-    }
+    normwise_error(mat, res_inf, a_inf, x_inf, b_inf)
 }
 
 /// Computes `f64` residual `r = b - A x` into `r_buf` and its normwise scaled backward error.
@@ -5165,12 +5091,7 @@ fn compute_backward_error_f64_res(
         }
     }
 
-    let denom = a_inf * x_inf + b_inf;
-    if denom == 0.0 {
-        if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-    } else {
-        res_inf / denom
-    }
+    normwise_error(mat, res_inf, a_inf, x_inf, b_inf)
 }
 
 /// Computes the normwise scaled backward error
@@ -5194,35 +5115,62 @@ pub fn compute_backward_error(
         return 0.0;
     }
 
-    let x_inf = vec_inf_norm(x);
-    if !x_inf.is_finite() {
-        return f64::INFINITY;
-    }
-
-    let b_inf = vec_inf_norm(b);
-    if !b_inf.is_finite() {
-        return f64::INFINITY;
-    }
-
     mat.spmv(x, ax_buf);
+    backward_error_from_product(mat, x, b, ax_buf, a_inf)
+}
 
-    let mut res_inf = 0.0f64;
-    for i in 0..n {
-        let r = (ax_buf[i] - b[i]).abs();
-        if !r.is_finite() {
-            return f64::INFINITY;
+fn backward_error_from_product(
+    mat: &SymCscMatrix,
+    x: &[f64],
+    b: &[f64],
+    ax_buf: &[f64],
+    a_inf: f64,
+) -> f64 {
+    #[inline(always)]
+    fn peaks(x: &[f64], b: &[f64], ax: &[f64]) -> (u64, u64, u64) {
+        let (mut xi, mut bi, mut ri) = (0_u64, 0_u64, 0_u64);
+        for ((&xx, &bb), &aa) in x.iter().zip(b).zip(ax) {
+            xi = xi.max(xx.to_bits() << 1);
+            bi = bi.max(bb.to_bits() << 1);
+            ri = ri.max((aa - bb).to_bits() << 1);
         }
-        if r > res_inf {
-            res_inf = r;
-        }
+        (xi, bi, ri)
     }
-
-    let denom = a_inf * x_inf + b_inf;
-    if denom == 0.0 {
-        if res_inf == 0.0 { 0.0 } else { f64::INFINITY }
-    } else {
-        res_inf / denom
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn peaks_avx512(x: &[f64], b: &[f64], ax: &[f64]) -> (u64, u64, u64) {
+        peaks(x, b, ax)
     }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn peaks_avx2(x: &[f64], b: &[f64], ax: &[f64]) -> (u64, u64, u64) {
+        peaks(x, b, ax)
+    }
+    debug_assert_eq!(x.len(), mat.n);
+    debug_assert_eq!(b.len(), mat.n);
+    debug_assert_eq!(ax_buf.len(), mat.n);
+    // Runtime selection enables vectorized integer reductions without
+    // changing the order of the floating-point operations in A*x.
+    // SAFETY: active_simd_level checks the required CPU features.
+    let (xi, bi, ri) = match active_simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 => unsafe { peaks_avx512(x, b, ax_buf) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => unsafe { peaks_avx2(x, b, ax_buf) },
+        _ => peaks(x, b, ax_buf),
+    };
+    // With the sign removed, unsigned integer order agrees with
+    // magnitude. All infinities and NaNs compare above every finite value.
+    if xi.max(bi).max(ri) >= f64::INFINITY.to_bits() << 1 {
+        return f64::INFINITY;
+    }
+    normwise_error(
+        mat,
+        f64::from_bits(ri >> 1),
+        a_inf,
+        f64::from_bits(xi >> 1),
+        f64::from_bits(bi >> 1),
+    )
 }
 
 // ============================================================================
@@ -5349,7 +5297,11 @@ fn gmres_cycle(
 
     let inv_beta = 1.0 / beta;
     for val in &mut ws.v[0..n] {
-        *val *= inv_beta;
+        *val = if inv_beta.is_finite() {
+            *val * inv_beta
+        } else {
+            *val / beta
+        };
     }
 
     ws.h[..(m + 1) * m].fill(0.0);
@@ -5433,7 +5385,11 @@ fn gmres_cycle(
             let inv_h = 1.0 / h_next;
             let v_next = &mut ws.v[(j + 1) * n..(j + 2) * n];
             for (dst, &src) in v_next.iter_mut().zip(ws.w[..n].iter()) {
-                *dst = src * inv_h;
+                *dst = if inv_h.is_finite() {
+                    src * inv_h
+                } else {
+                    src / h_next
+                };
             }
         }
 
@@ -5509,6 +5465,14 @@ fn gmres_cycle(
     (k_done, reorth_count, final_rel_res)
 }
 
+// Low-level callers may refine against a different matrix, so only
+// the high-level solve of the original input can cache its norm.
+enum IrMode {
+    FullReport,
+    LowLevel,
+    Original,
+}
+
 /// Core hybrid Classical IR + Carson-Higham DD-GMRES(10)-IR implementation reusing `ws`.
 #[allow(clippy::too_many_arguments)]
 fn solve_with_gmres_ir_core(
@@ -5518,11 +5482,12 @@ fn solve_with_gmres_ir_core(
     b: &[f64],
     x: &mut [f64],
     opts: &GmresIrOptions,
-    skip_berr_when_zero_steps: bool,
+    mode: IrMode,
     pool: Option<&DagThreadPool>,
     plan: Option<&SolvePlan>,
     ws: &mut SolveWorkspace,
 ) -> (usize, f64, GmresIrReport) {
+    factor.check_symbolic(sym);
     let n = mat.n;
     assert_eq!(
         sym.n, n,
@@ -5557,7 +5522,8 @@ fn solve_with_gmres_ir_core(
     // ------------------------------------------------------------------------
     // Stage 1: Initial direct solve (zero-overhead fast path when max_ir_steps == 0)
     // ------------------------------------------------------------------------
-    let t_direct = if skip_berr_when_zero_steps && opts.max_classical_ir_steps == 0 {
+    let direct_only = !matches!(mode, IrMode::FullReport) && opts.max_classical_ir_steps == 0;
+    let t_direct = if direct_only {
         None
     } else {
         Some(Instant::now())
@@ -5579,13 +5545,23 @@ fn solve_with_gmres_ir_core(
     );
 
     // CRITICAL IPOPT / MadNLP / IPM fast path: skip inf_norm() and spmv() completely!
-    if skip_berr_when_zero_steps && opts.max_classical_ir_steps == 0 {
+    if direct_only {
         return (0, 0.0, report);
     }
 
     ws.ensure_ir(n, max_front);
-    let a_inf = inf_norm_with_buf(mat, &mut ws.row_sums[..n]);
-    let mut best_berr = compute_backward_error(mat, x, b, &mut ws.ax_buf[..n], a_inf);
+    let original = matches!(mode, IrMode::Original);
+    let a_inf = if original && let Some(v) = ws.cached_norm(factor) {
+        mat.spmv(x, &mut ws.ax_buf[..n]);
+        v
+    } else {
+        let v = mat.spmv_and_inf_norm(x, &mut ws.ax_buf[..n], &mut ws.row_sums);
+        if original {
+            ws.original_norm = Some((factor.factor_id, v));
+        }
+        v
+    };
+    let mut best_berr = backward_error_from_product(mat, x, b, &ws.ax_buf[..n], a_inf);
 
     if let Some(t0) = t_direct {
         report.direct_solve_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -5673,6 +5649,9 @@ fn solve_with_gmres_ir_core(
     // Stage 3: Automatic Preconditioned DD-GMRES(10)-IR Fallback (Carson & Higham 2018)
     // ------------------------------------------------------------------------
     let t_gmres = Instant::now();
+    if !ws.try_gmres(n, opts.gmres_restart, opts.use_dd_residual) {
+        return (classical_steps, best_berr, report);
+    }
     report.gmres_invoked = true;
 
     let use_scale = opts.use_equilibrated_gmres && factor.scale.len() == n;
@@ -5681,9 +5660,6 @@ fn solve_with_gmres_ir_core(
     if !best_berr.is_finite() || best_berr > 1.0 {
         x.fill(0.0);
     }
-
-    // Lazily allocate / reuse GMRES(m) and double-double residual buffers inside `ws`.
-    ws.ensure_gmres(n, opts.gmres_restart, opts.use_dd_residual);
 
     let eq_l2_norm = |r: &[f64]| -> f64 {
         if use_scale {
@@ -5700,7 +5676,12 @@ fn solve_with_gmres_ir_core(
             let inv = 1.0 / max_abs;
             let mut sum = 0.0f64;
             for i in 0..n {
-                let s = (factor.scale[i] * r[i]) * inv;
+                let v = factor.scale[i] * r[i];
+                let s = if inv.is_finite() {
+                    v * inv
+                } else {
+                    v / max_abs
+                };
                 sum += s * s;
             }
             max_abs * sum.sqrt()
@@ -5890,7 +5871,18 @@ pub fn solve_with_gmres_ir_ws(
     opts: &GmresIrOptions,
     ws: &mut SolveWorkspace,
 ) -> (usize, f64, GmresIrReport) {
-    solve_with_gmres_ir_core(mat, factor, sym, b, x, opts, false, None, None, ws)
+    solve_with_gmres_ir_core(
+        mat,
+        factor,
+        sym,
+        b,
+        x,
+        opts,
+        IrMode::FullReport,
+        None,
+        None,
+        ws,
+    )
 }
 
 /// Solves $A x = b$ with full hybrid Classical IR + Carson-Higham DD-GMRES-IR telemetry.
@@ -5903,7 +5895,18 @@ pub fn solve_with_gmres_ir(
     opts: &GmresIrOptions,
 ) -> (usize, f64, GmresIrReport) {
     let mut ws = SolveWorkspace::for_refined(factor);
-    solve_with_gmres_ir_core(mat, factor, sym, b, x, opts, false, None, None, &mut ws)
+    solve_with_gmres_ir_core(
+        mat,
+        factor,
+        sym,
+        b,
+        x,
+        opts,
+        IrMode::FullReport,
+        None,
+        None,
+        &mut ws,
+    )
 }
 
 /// Solves $A x = b$ with iterative refinement using caller-owned [`SolveWorkspace`].
@@ -5925,8 +5928,45 @@ pub fn solve_with_ir_ws(
     ws: &mut SolveWorkspace,
 ) -> (usize, f64) {
     let gmres_opts = GmresIrOptions::from_solver_options(opts);
-    let (steps, berr, _) =
-        solve_with_gmres_ir_core(mat, factor, sym, b, x, &gmres_opts, true, None, None, ws);
+    let (steps, berr, _) = solve_with_gmres_ir_core(
+        mat,
+        factor,
+        sym,
+        b,
+        x,
+        &gmres_opts,
+        IrMode::LowLevel,
+        None,
+        None,
+        ws,
+    );
+    (steps, berr)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_with_ir_original(
+    mat: &SymCscMatrix,
+    factor: &NumericFactor,
+    sym: &SymbolicAnalysis,
+    b: &[f64],
+    x: &mut [f64],
+    opts: &SolverOptions,
+    parallel: Option<(&DagThreadPool, &SolvePlan)>,
+    ws: &mut SolveWorkspace,
+) -> (usize, f64) {
+    let (pool, plan) = parallel.unzip();
+    let (steps, berr, _) = solve_with_gmres_ir_core(
+        mat,
+        factor,
+        sym,
+        b,
+        x,
+        &GmresIrOptions::from_solver_options(opts),
+        IrMode::Original,
+        pool,
+        plan,
+        ws,
+    );
     (steps, berr)
 }
 
@@ -5952,7 +5992,7 @@ pub fn solve_with_ir_par_ws(
         b,
         x,
         &gmres_opts,
-        true,
+        IrMode::LowLevel,
         Some(pool),
         plan,
         ws,
@@ -6044,9 +6084,9 @@ pub fn solve_with_ir_par(
 mod tests {
     use super::{
         GmresIrOptions, SolveWorkspace, compute_backward_error, compute_residual_dd, dot_product,
-        inf_norm_with_buf, solve_2x2_sym, solve_batch_in_place, solve_batch_in_place_ws,
-        solve_in_place, solve_in_place_ws, solve_with_gmres_ir_ws, solve_with_ir, solve_with_ir_ws,
-        two_prod, two_sum,
+        solve_2x2_sym, solve_batch_in_place, solve_batch_in_place_ws, solve_in_place,
+        solve_in_place_ws, solve_with_gmres_ir_ws, solve_with_ir, solve_with_ir_ws, two_prod,
+        two_sum,
     };
     use crate::SolverOptions;
     use crate::matrix::SymCscMatrix;
@@ -6070,40 +6110,46 @@ mod tests {
             d_sub,
             pivot_type,
         };
+        let sym = SymbolicAnalysis::new(
+            crate::symbolic::assembly::SymbolicData {
+                n,
+                perm: (0..n).collect(),
+                inv_perm: (0..n).collect(),
+                sn_ptr: vec![0, n],
+                sn_parent: vec![-1],
+                sn_children_ptr: vec![0, 0],
+                sn_children: Vec::new(),
+                sn_row_ptr: vec![0, n],
+                sn_row_idx: (0..n).collect(),
+                sn_rel_map_ptr: vec![0, 0],
+                sn_rel_map: Vec::new(),
+                est_nnz_l: n * (n + 1) / 2,
+                max_front_size: n,
+                subtree_flops: vec![0.0],
+                cp_weight: vec![0.0],
+                pattern_hash: 0,
+                nnz_lower: 0,
+                perm_col_ptr: vec![0; n + 1],
+                perm_row_idx: Vec::new(),
+                perm_val_map: Vec::new(),
+                symbolic_ms: 0.0,
+            },
+            None,
+        );
         let factor = NumericFactor {
             factor_id: crate::numeric::multifrontal::next_factor_id(),
-            n,
-            scale,
-            fronts: vec![front],
-            compact: None,
-            stats: FactorStats {
+            analysis_id: sym.id,
+            data: crate::numeric::multifrontal::NumericFactorData {
                 n,
-                max_front_size: n,
-                ..Default::default()
+                scale,
+                fronts: vec![front],
+                compact: None,
+                stats: FactorStats {
+                    n,
+                    max_front_size: n,
+                    ..Default::default()
+                },
             },
-        };
-        let sym = SymbolicAnalysis {
-            n,
-            perm: (0..n).collect(),
-            inv_perm: (0..n).collect(),
-            sn_ptr: vec![0, n],
-            sn_parent: vec![-1],
-            sn_children_ptr: vec![0, 0],
-            sn_children: Vec::new(),
-            sn_row_ptr: vec![0, n],
-            sn_row_idx: (0..n).collect(),
-            sn_rel_map_ptr: vec![0, 0],
-            sn_rel_map: Vec::new(),
-            est_nnz_l: n * (n + 1) / 2,
-            max_front_size: n,
-            subtree_flops: vec![0.0],
-            cp_weight: vec![0.0],
-            pattern_hash: 0,
-            nnz_lower: 0,
-            perm_col_ptr: vec![0; n + 1],
-            perm_row_idx: Vec::new(),
-            perm_val_map: Vec::new(),
-            symbolic_ms: 0.0,
         };
         (factor, sym)
     }
@@ -6167,6 +6213,143 @@ mod tests {
             }
         }
         SymCscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap()
+    }
+
+    #[test]
+    fn backward_error_checks_each_lane_and_the_tail() {
+        for n in [1, 3, 7, 8, 11, 16, 31, 32, 33, 63, 64, 69] {
+            let indices: Vec<_> = (0..n).collect();
+            let a = SymCscMatrix::from_triplets(n, &indices, &indices, &vec![1.; n]).unwrap();
+            let mut x = vec![-0.; n];
+            let mut b = vec![0.; n];
+            let mut ax = vec![0.; n];
+            for i in 0..n {
+                x[i] = -2.;
+                b[i] = -3.;
+                assert_eq!(compute_backward_error(&a, &x, &b, &mut ax, 1.), 1. / 5.);
+                let tiny = f64::from_bits(1);
+                x[i] = -tiny;
+                b[i] = tiny;
+                assert_eq!(compute_backward_error(&a, &x, &b, &mut ax, 1.), 1.);
+                x[i] = f64::MAX;
+                b[i] = -f64::MAX;
+                assert_eq!(
+                    compute_backward_error(&a, &x, &b, &mut ax, 1.),
+                    f64::INFINITY
+                );
+                x[i] = 0.;
+                b[i] = 0.;
+                ax[i] = 0.;
+                for bad in [f64::NAN, -f64::NAN, f64::INFINITY, -f64::INFINITY] {
+                    for j in 0..3 {
+                        [&mut x, &mut b, &mut ax][j][i] = bad;
+                        assert_eq!(
+                            super::backward_error_from_product(&a, &x, &b, &ax, 1.),
+                            f64::INFINITY
+                        );
+                        [&mut x, &mut b, &mut ax][j][i] = 0.;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panel_products_respect_strides_strips_and_partial_vectors() {
+        use super::SimdLevel;
+        let active = super::active_simd_level();
+        check_panel_products(SimdLevel::Scalar);
+        if active != SimdLevel::Scalar {
+            check_panel_products(active);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if active == SimdLevel::Avx512 && std::arch::is_x86_feature_detected!("avx2") {
+            // The AVX-512 dispatch also requires FMA.
+            check_panel_products(SimdLevel::Avx2);
+        }
+    }
+
+    fn check_panel_products(level: super::SimdLevel) {
+        // Dyadic operands make the scalar reference exact, including
+        // changes of reduction order across backends. Poison the padding.
+        let mut state = 0x2846f05dd10b84efu64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 56) as f64 / 128. - 1.
+        };
+        for m in (0..=24).chain([
+            31, 32, 33, 40, 47, 48, 55, 56, 63, 64, 65, 112, 127, 128, 129, 191, 192, 257, 513,
+        ]) {
+            for n in (0..=17).chain([63, 64, 65, 129]) {
+                let ld = m + 5;
+                let mut a = vec![f64::NAN; ld * n];
+                for col in a.chunks_exact_mut(ld) {
+                    for v in &mut col[..m] {
+                        *v = next();
+                    }
+                }
+                let mut x: Vec<_> = (0..n).map(|_| next()).collect();
+                if n > 0 && m % 5 == 0 {
+                    x[n - 1] = -0.;
+                }
+                let z: Vec<_> = (0..m).map(|_| next()).collect();
+
+                let mut prod = vec![0.; m];
+                let mut trans = x.clone();
+                for j in 0..n {
+                    for i in 0..m {
+                        prod[i] += a[j * ld + i] * x[j];
+                        trans[j] -= a[j * ld + i] * z[i];
+                    }
+                }
+                let mut fwd = vec![13.; m + 2];
+                let mut sub = fwd.clone();
+                let mut bwd = vec![13.; n + 2];
+                sub[1..1 + m].copy_from_slice(&z);
+                bwd[1..1 + n].copy_from_slice(&x);
+
+                // SAFETY: Each input column contains m active entries.
+                // All vector buffers are disjoint and the destination has
+                // an extra guard entry at either end.
+                unsafe {
+                    super::gemv_n_dispatch::<false, true>(
+                        level,
+                        m,
+                        n,
+                        a.as_ptr(),
+                        ld,
+                        x.as_ptr(),
+                        fwd.as_mut_ptr().add(1),
+                    );
+                    super::gemv_n_dispatch::<true, false>(
+                        level,
+                        m,
+                        n,
+                        a.as_ptr(),
+                        ld,
+                        x.as_ptr(),
+                        sub.as_mut_ptr().add(1),
+                    );
+                    super::gemv_t_sub_dispatch(
+                        level,
+                        m,
+                        n,
+                        a.as_ptr(),
+                        ld,
+                        z.as_ptr(),
+                        bwd.as_mut_ptr().add(1),
+                    );
+                }
+                assert_eq!(&fwd[1..1 + m], prod, "m={m} n={n}");
+                assert_eq!(&bwd[1..1 + n], trans, "m={m} n={n}");
+                for i in 0..m {
+                    assert_eq!(sub[i + 1], z[i] - prod[i], "m={m} n={n} row={i}");
+                }
+                for v in [fwd, sub, bwd] {
+                    assert_eq!((v[0], v[v.len() - 1]), (13., 13.));
+                }
+            }
+        }
     }
 
     #[test]
@@ -6273,7 +6456,7 @@ mod tests {
             // Zero-alloc workspace reuse check
             let mut ws = SolveWorkspace::for_refined(&factor);
             assert!(
-                (inf_norm_with_buf(&mat, &mut ws.row_sums) - a_inf).abs() <= 1e-14 * a_inf.max(1.0)
+                (mat.inf_norm_with_buf(&mut ws.row_sums) - a_inf).abs() <= 1e-14 * a_inf.max(1.0)
             );
             let y_ptr = ws.y.as_ptr();
             let fb_ptr = ws.front_buf.as_ptr();
@@ -6348,6 +6531,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tiny_norm_and_bounded_gmres_scratch() {
+        let tiny = f64::from_bits(1);
+        assert_eq!(super::l2_norm_safe(&[tiny * 3., 0., -tiny * 4.]), tiny * 5.);
+        let mut ws = SolveWorkspace::new();
+        assert!(!ws.try_gmres(usize::MAX, usize::MAX, true));
+        assert!(ws.try_gmres(4, usize::MAX, true));
+        assert_eq!(ws.gmres.unwrap().m, 4);
     }
 
     #[test]
@@ -6432,12 +6625,12 @@ mod tests {
         use crate::parallel::dag_pool::DagThreadPool;
         use crate::symbolic::analyze;
 
-        // Build a 12x12 2D grid saddle-point KKT matrix (n = 216, multi-front assembly tree
+        // Keep this grid wider than the compact path (multi-front assembly tree
         // with nelim < front_size, 1x1 and 2x2 pivots, and Ruiz scaling).
-        let gx = 12usize;
-        let gy = 12usize;
-        let np = gx * gy; // 144 primal vars
-        let nc = np / 2; // 72 equality constraints
+        let gx = 32usize;
+        let gy = 32usize;
+        let np = gx * gy;
+        let nc = np / 2;
         let n = np + nc;
         let mut rows = Vec::new();
         let mut cols = Vec::new();

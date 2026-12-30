@@ -23,8 +23,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use super::rank::RankGuard;
 use crate::SolverOptions;
-use crate::kernel::dense_ldlt::{PivotHintRef, factor_front_partial_in_place_with_gamma};
+use crate::kernel::dense_ldlt::{
+    PivotHintRef, SMALL_FAST_MAX, factor_front_partial_in_place_with_gamma,
+    factor_front_small_buffered,
+};
 use crate::kernel::{SimdLevel, active_simd_level};
 use crate::matrix::{SolverError, SymCscMatrix};
 use crate::numeric::compact::{
@@ -104,6 +108,7 @@ impl FrontFactorData {
 /// `VirtualFree` TLB shootdowns.
 #[derive(Default)]
 pub struct FactorBufferRecycle {
+    analysis_id: u64,
     fronts: Vec<FrontFactorData>,
     compact: CompactFactor,
     compact_ws: CompactWorkspace,
@@ -111,6 +116,7 @@ pub struct FactorBufferRecycle {
     cached_scale: Vec<f64>,
     has_cached_scale: bool,
     scale_row_inf: Vec<f64>,
+    scale_coverage: crate::matrix::balance::Coverage,
     pivot_cache: PivotSequenceCache,
     prev_delayed: usize,
     perm_vals: Vec<f64>,
@@ -131,6 +137,8 @@ impl FactorBufferRecycle {
     /// Stash prior `NumericFactor` factor fronts, compact arena, and scale vector for zero-alloc reuse.
     #[inline]
     pub fn stash_numeric(&mut self, prev: NumericFactor) {
+        self.bind(prev.analysis_id);
+        let prev = prev.data;
         self.fronts = prev.fronts;
         if let Some(c) = prev.compact {
             self.compact = c;
@@ -138,33 +146,20 @@ impl FactorBufferRecycle {
         self.scale = prev.scale;
     }
 
+    // Row identities in a replay refer to the previous permuted
+    // analysis. A public caller can reuse this buffer across analyses.
+    fn bind(&mut self, id: u64) {
+        if self.analysis_id != id {
+            if self.analysis_id != 0 {
+                self.clear();
+            }
+            self.analysis_id = id;
+        }
+    }
+
     /// Release all cached buffers (called when symbolic analysis changes or on OOM).
     pub fn clear(&mut self) {
-        self.fronts.clear();
-        self.fronts.shrink_to_fit();
-        self.compact.release();
-        self.compact_ws.release();
-        self.scale.clear();
-        self.scale.shrink_to_fit();
-        self.cached_scale.clear();
-        self.cached_scale.shrink_to_fit();
-        self.has_cached_scale = false;
-        self.scale_row_inf.clear();
-        self.scale_row_inf.shrink_to_fit();
-        self.pivot_cache.clear();
-        self.prev_delayed = 0;
-        self.perm_vals.clear();
-        self.perm_vals.shrink_to_fit();
-        self.perm_scale.clear();
-        self.perm_scale.shrink_to_fit();
-        self.contribs.clear();
-        self.contribs.shrink_to_fit();
-        self.stats_slots.clear();
-        self.stats_slots.shrink_to_fit();
-        self.is_deferred_root.clear();
-        self.is_deferred_root.shrink_to_fit();
-        self.deferred_roots.clear();
-        self.deferred_roots.shrink_to_fit();
+        *self = Self::default();
     }
 }
 
@@ -181,9 +176,49 @@ pub(crate) fn next_factor_id() -> u64 {
 }
 
 /// Complete multifrontal numeric $L D L^T$ factorization.
+/// The index arrays and panel dimensions are immutable after construction.
+/// A cloned factor shares the same safe solve-plan identity.
+///
+/// ```compile_fail
+/// fn corrupt(mut f: native_hsl::NumericFactor) {
+///     f.fronts[0].front_rows[0] = usize::MAX;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn change_dimension(mut f: native_hsl::NumericFactor) {
+///     f.n = 0;
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct NumericFactor {
     pub(crate) factor_id: u64,
+    pub(crate) analysis_id: u64,
+    pub(crate) data: NumericFactorData,
+}
+
+impl std::ops::Deref for NumericFactor {
+    type Target = NumericFactorData;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl NumericFactor {
+    #[inline]
+    pub(crate) fn check_symbolic(&self, sym: &SymbolicAnalysis) {
+        assert_eq!(self.n, sym.n, "factor and analysis dimensions differ");
+        assert_eq!(
+            self.analysis_id, sym.id,
+            "factor and symbolic dimensions or assembly trees differ"
+        );
+    }
+}
+
+/// Read-only panels, scaling, and diagnostics of a numeric factor.
+#[derive(Clone, Debug)]
+pub struct NumericFactorData {
+    /// Number of variables in this factorization.
     pub n: usize,
     /// Diagonal Ruiz equilibration scaling (`len == n`, all `1.0` if scaling disabled).
     pub scale: Vec<f64>,
@@ -233,7 +268,7 @@ const DIRECT_REUSE_THRESHOLD: usize = 512;
 /// Minimum packed CB element count (512 KiB) eligible for shared `CbBufferPool` recycling.
 const CB_POOL_MIN_ELEMS: usize = 65_536;
 
-/// Maximum packed CB element count (512 MiB) cached in `CbBufferPool`.
+/// Maximum total packed capacity (512 MiB) cached during one factorization.
 const CB_POOL_MAX_ELEMS: usize = 64 * 1024 * 1024;
 
 /// Maximum small CB buffer size (128 KiB) recycled in per-thread `FrontWorkspace::cb_freelist`.
@@ -274,8 +309,10 @@ const PAR_SCATTER_NNZ_THRESHOLD: usize = 48_000;
 /// # Safety contract
 /// In the multifrontal elimination-tree DAG, every supernode `s in 0..num_sn` is executed
 /// at most once:
-/// - `fronts_slots[s]` and `stats_slots[s]` are written exclusively by task `s` and read
-///   exclusively on the caller thread after `execute_dag` joins all workers.
+/// - Only task `s` writes `fronts_slots[s]` and `stats_slots[s]`. Its unique
+///   parent can read the completed front after the dependency release below,
+///   including its delayed row indices. The caller collects all slots after
+///   `execute_dag` joins the workers.
 /// - `contribs[s]` is written exclusively by task `s` before returning; `execute_dag`'s
 ///   `AcqRel` dependency release establishes a happens-before edge before `s`'s unique parent
 ///   (or a deferred root after `execute_dag` joins) takes `contribs[s]`.
@@ -322,6 +359,18 @@ impl<T> DisjointVec<T> {
         unsafe {
             *self.ptr.add(idx) = val;
         }
+    }
+
+    /// # Safety
+    /// The indexed task must have completed. No writer may access its slot
+    /// again while the returned reference is live.
+    #[inline]
+    unsafe fn completed(&self, idx: usize) -> &T
+    where
+        T: Sync,
+    {
+        debug_assert!(idx < self.len);
+        unsafe { &*self.ptr.add(idx) }
     }
 
     /// Takes the value out of slot `idx`, replacing it with `T::default()`.
@@ -539,7 +588,7 @@ impl AlignedFrontBuffer {
             let max_elems = max_front_bytes / size_of::<f64>();
             let grown = self
                 .cap
-                .saturating_add(self.cap / 2)
+                .saturating_add((self.cap / 2).min(CALLER_ROOT_RETAIN_MAX_BYTES / size_of::<f64>()))
                 .max(needed)
                 .min(max_elems);
             let mut new_cap = (grown.saturating_add(7)) & !7;
@@ -555,6 +604,10 @@ impl AlignedFrontBuffer {
             let layout = Layout::from_size_align(alloc_bytes, Self::ALIGN).map_err(|e| {
                 SolverError::OutOfMemory(format!("invalid frontal buffer layout: {e}"))
             })?;
+            // The caller overwrites the active triangle. Release the old
+            // scratch allocation before asking the OS to commit a larger
+            // one, otherwise a single growing front can hold two GiB slabs.
+            self.shrink_to(0);
             let raw = unsafe { alloc_zeroed(layout) as *mut f64 };
             let Some(new_ptr) = NonNull::new(raw) else {
                 return Err(SolverError::OutOfMemory(format!(
@@ -563,13 +616,6 @@ impl AlignedFrontBuffer {
                 )));
             };
 
-            if self.cap > 0 {
-                let old_layout = Layout::from_size_align(self.cap * size_of::<f64>(), Self::ALIGN)
-                    .expect("previous AlignedFrontBuffer layout valid");
-                unsafe {
-                    dealloc(self.ptr.as_ptr() as *mut u8, old_layout);
-                }
-            }
             self.ptr = new_ptr;
             self.cap = new_cap;
         }
@@ -614,13 +660,7 @@ impl AlignedFrontBuffer {
 
 impl Drop for AlignedFrontBuffer {
     fn drop(&mut self) {
-        if self.cap > 0 {
-            let layout = Layout::from_size_align(self.cap * size_of::<f64>(), Self::ALIGN)
-                .expect("AlignedFrontBuffer drop layout valid");
-            unsafe {
-                dealloc(self.ptr.as_ptr() as *mut u8, layout);
-            }
-        }
+        self.shrink_to(0);
     }
 }
 
@@ -703,9 +743,11 @@ impl CbBufferPool {
 
     fn release(&self, mut buf: Vec<f64>) {
         let cap = buf.capacity();
-        if cap >= CB_POOL_MIN_ELEMS && cap <= CB_POOL_MAX_ELEMS {
+        if (CB_POOL_MIN_ELEMS..=CB_POOL_MAX_ELEMS).contains(&cap) {
             let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < self.max_cached {
+            if pool.len() < self.max_cached
+                && pool.iter().map(Vec::capacity).sum::<usize>() <= CB_POOL_MAX_ELEMS - cap
+            {
                 buf.clear();
                 pool.push(buf);
             }
@@ -717,6 +759,9 @@ impl CbBufferPool {
 /// ping-pong reuse across large separator spines.
 struct LargeFrontPool {
     buffers: Mutex<Vec<AlignedFrontBuffer>>,
+    // Keep at most one oversized scratch allocation during this call.
+    // It must never escape to long-lived worker TLS or the global cache.
+    large: Mutex<Option<AlignedFrontBuffer>>,
     max_cached: usize,
 }
 
@@ -733,6 +778,7 @@ impl LargeFrontPool {
         }
         Self {
             buffers: Mutex::new(seeded),
+            large: Mutex::new(None),
             max_cached,
         }
     }
@@ -758,7 +804,12 @@ impl LargeFrontPool {
         }
     }
 
-    fn acquire_best_fit(&self, min_elems: usize) -> Option<AlignedFrontBuffer> {
+    fn acquire(&self, min_elems: usize) -> Option<AlignedFrontBuffer> {
+        if min_elems > CALLER_ROOT_RETAIN_MAX_BYTES / size_of::<f64>() {
+            // The caller grows a smaller lease after releasing its old
+            // allocation. Even a growing chain needs just one large slab.
+            return self.large.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let mut best_idx = None;
         let mut best_cap = usize::MAX;
@@ -774,7 +825,15 @@ impl LargeFrontPool {
     }
 
     fn release(&self, buf: AlignedFrontBuffer) {
-        if buf.capacity_bytes() >= 1024 * 1024 {
+        let bytes = buf.capacity_bytes();
+        if bytes > CALLER_ROOT_RETAIN_MAX_BYTES {
+            let mut slot = self.large.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_none_or(|old| old.capacity_bytes() < bytes) {
+                let old = slot.replace(buf);
+                drop(slot);
+                drop(old);
+            }
+        } else if bytes >= 1024 * 1024 {
             let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
             if pool.len() < self.max_cached {
                 pool.push(buf);
@@ -787,21 +846,12 @@ impl LargeFrontPool {
 enum ChildHandoff {
     /// Standard packed lower-triangular contribution block.
     Packed {
-        /// Global permuted row indices.
-        /// - Empty when `num_delayed == 0 && update_order_preserved` (parent uses `sn_rel_map`).
-        /// - Length `num_delayed` when `num_delayed > 0 && update_order_preserved`.
-        /// - Full length `size` only when `!update_order_preserved`.
-        row_idx: Vec<usize>,
-        /// Column-major packed lower triangle (`len == size * (size + 1) / 2`).
+        /// Packed lower triangle followed by the cancellation bounds, one per row.
         data: Vec<f64>,
-        /// Per-row accumulated diagonal cancellation magnitude (`len == size`).
-        gamma: Vec<f64>,
         size: usize,
         num_delayed: usize,
-        update_order_preserved: bool,
     },
-    /// B04 single-child zero-pack dense handoff: child transfers its `AlignedFrontBuffer`
-    /// directly to its unique parent, skipping `pack_cb` completely!
+    /// Transfer the dense allocation to the parent without packing.
     DirectDense {
         buf: AlignedFrontBuffer,
         /// Per-row accumulated diagonal cancellation magnitude (`len == size`).
@@ -812,10 +862,98 @@ enum ChildHandoff {
     },
 }
 
+// Resolve row identities on the worker that owns the front. Incoming
+// delayed columns can change order, count or identity across refactors.
+// Compact arenas and per-front storage keep the same permutation and
+// pivot tags, with different index widths.
+#[derive(Default)]
+pub(super) struct PivotReplay {
+    delayed: Vec<(usize, usize)>,
+    order: Vec<u16>,
+    kind: Vec<i8>,
+}
+
+impl PivotReplay {
+    fn capture(
+        &mut self,
+        old: &FrontFactorData,
+        first: usize,
+        base: usize,
+        target: usize,
+        size: usize,
+    ) {
+        self.capture_rows(
+            old.front_rows.iter().copied(),
+            &old.pivot_type,
+            first,
+            base,
+            target,
+            size,
+        );
+    }
+
+    pub(super) fn capture_rows(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = usize>,
+        pivots: &[i8],
+        first: usize,
+        base: usize,
+        target: usize,
+        size: usize,
+    ) {
+        self.kind.clear();
+        if target < 2
+            || target > u16::MAX as usize
+            || rows.len() != size
+            || pivots.is_empty()
+            || pivots.len() > target
+            || pivots.contains(&0)
+        {
+            return;
+        }
+        self.delayed.clear();
+        self.order.clear();
+        for (position, r) in rows.take(target).enumerate() {
+            if (first..first + base).contains(&r) {
+                self.order.push((r - first) as u16);
+            } else {
+                self.delayed.push((r, position));
+                self.order.push(0);
+            }
+        }
+        if self.delayed.len() != target - base {
+            return;
+        }
+        self.delayed.sort_unstable_by_key(|&(r, _)| r);
+        self.kind.extend_from_slice(pivots);
+        // A zero marks the end of replay, never a request to repeat a
+        // delay. The remaining columns go through normal threshold pivoting.
+        self.kind.resize(target, 0);
+    }
+
+    pub(super) fn hint(&mut self, incoming: &[usize]) -> Option<PivotHintRef<'_>> {
+        if self.kind.is_empty() || self.delayed.len() != incoming.len() {
+            return None;
+        }
+        let base = self.kind.len() - incoming.len();
+        for (j, &r) in incoming.iter().enumerate() {
+            let at = self.delayed.binary_search_by_key(&r, |&(v, _)| v).ok()?;
+            self.order[self.delayed[at].1] = (base + j) as u16;
+        }
+        let permuted = self.order.iter().enumerate().any(|(i, &r)| i != r as usize);
+        Some(PivotHintRef {
+            col_order: if permuted { &self.order } else { &[] },
+            pivot_type: &self.kind,
+        })
+    }
+}
+
 /// Per-thread reusable scratch arena eliminating hot-loop heap allocations (A12).
 struct FrontWorkspace {
+    assembly_error: crate::numeric::compact::AssemblyError,
     front: AlignedFrontBuffer,
     front_gamma: Vec<f64>,
+    replay: PivotReplay,
     child_delayed_offsets: Vec<usize>,
     map_buf: Vec<usize>,
     child_blocks: Vec<(usize, ChildHandoff)>,
@@ -834,8 +972,10 @@ impl Default for FrontWorkspace {
 impl FrontWorkspace {
     fn new(soft_retain_bytes: usize) -> Self {
         Self {
+            assembly_error: Default::default(),
             front: AlignedFrontBuffer::new(),
             front_gamma: Vec::new(),
+            replay: PivotReplay::default(),
             child_delayed_offsets: Vec::new(),
             map_buf: Vec::new(),
             child_blocks: Vec::new(),
@@ -878,7 +1018,7 @@ impl FrontWorkspace {
 
         // If our local buffer is too small, try borrowing a pre-faulted buffer from `LargeFrontPool`.
         if self.front.capacity() < front_elems && front_bytes >= 1024 * 1024 {
-            if let Some(pooled) = large_front_pool.acquire_best_fit(front_elems) {
+            if let Some(pooled) = large_front_pool.acquire(front_elems) {
                 let old = std::mem::replace(&mut self.front, pooled);
                 large_front_pool.release(old);
             }
@@ -930,6 +1070,9 @@ impl FrontWorkspace {
 
     #[inline]
     fn trim_to_cap(&mut self, cap_bytes: usize) {
+        // A failed reserve can leave child contributions here before the
+        // normal assembly drain. Do not retain them in worker TLS.
+        self.child_blocks.clear();
         let cap_elems = cap_bytes / size_of::<f64>();
         if self.front.capacity() > cap_elems {
             self.front.shrink_to(cap_elems);
@@ -938,7 +1081,16 @@ impl FrontWorkspace {
     }
 
     #[inline]
-    fn release_and_trim(&mut self) {
+    fn release_and_trim(&mut self, pool: &LargeFrontPool) {
+        self.child_blocks.clear();
+        if self.front.capacity_bytes() > CALLER_ROOT_RETAIN_MAX_BYTES {
+            pool.release(std::mem::replace(
+                &mut self.front,
+                AlignedFrontBuffer::new(),
+            ));
+            self.oversized_idle_fronts = 0;
+            return;
+        }
         let soft_elems = self.soft_retain_bytes / size_of::<f64>();
         if self.front.capacity() > soft_elems {
             if self.last_front_bytes <= self.soft_retain_bytes {
@@ -1311,6 +1463,7 @@ pub fn factor_multifrontal_with_budget(
     pool: &DagThreadPool,
     max_front_bytes: usize,
 ) -> Result<NumericFactor, SolverError> {
+    mat.validate()?;
     let mut recycle = FactorBufferRecycle::default();
     factor_multifrontal_with_budget_reuse(
         mat,
@@ -1320,13 +1473,13 @@ pub fn factor_multifrontal_with_budget(
         max_front_bytes,
         &mut recycle,
         false,
-        false,
+        true,
     )
 }
 
-/// Zero-alloc-capable entry point used by `NativeHslSolver::factor`,
-/// `NativeHslSolver::refactor_values`, and the CoinHSL MA27/MA57 FFI layer to recycle prior
-/// factor buffers across IPM iterations.
+/// Recycle prior factor buffers across IPM iterations. Callers that already
+/// compared the complete pattern can skip the hash. Neither hint bypasses
+/// validation of public CSC fields before entering the numerical kernels.
 #[allow(clippy::too_many_arguments)]
 pub fn factor_multifrontal_reuse(
     mat: &SymCscMatrix,
@@ -1335,6 +1488,29 @@ pub fn factor_multifrontal_reuse(
     pool: &DagThreadPool,
     recycle: &mut FactorBufferRecycle,
     skip_pattern_hash: bool,
+    _skip_finite_check: bool,
+) -> Result<NumericFactor, SolverError> {
+    mat.validate()?;
+    factor_multifrontal_with_budget_reuse(
+        mat,
+        sym,
+        opts,
+        pool,
+        DEFAULT_MAX_FRONT_BYTES,
+        recycle,
+        skip_pattern_hash,
+        true,
+    )
+}
+
+/// The high-level solver owns the validated pattern. It either compares
+/// both index arrays to that pattern or replaces only the values.
+pub(crate) fn factor_known_pattern(
+    mat: &SymCscMatrix,
+    sym: &SymbolicAnalysis,
+    opts: &SolverOptions,
+    pool: &DagThreadPool,
+    recycle: &mut FactorBufferRecycle,
     skip_finite_check: bool,
 ) -> Result<NumericFactor, SolverError> {
     factor_multifrontal_with_budget_reuse(
@@ -1344,7 +1520,7 @@ pub fn factor_multifrontal_reuse(
         pool,
         DEFAULT_MAX_FRONT_BYTES,
         recycle,
-        skip_pattern_hash,
+        true,
         skip_finite_check,
     )
 }
@@ -1363,7 +1539,6 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
     skip_finite_check: bool,
 ) -> Result<NumericFactor, SolverError> {
     let t0 = Instant::now();
-    let prof = profile_enabled();
     let n = mat.n;
     if n != sym.n {
         return Err(SolverError::InvalidDimensions(format!(
@@ -1386,20 +1561,24 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         )));
     }
 
+    recycle.bind(sym.id);
     let num_sn = sym.sn_parent.len();
     if n == 0 || num_sn == 0 {
         return Ok(NumericFactor {
             factor_id: next_factor_id(),
-            n,
-            scale: vec![1.0; n],
-            fronts: Vec::new(),
-            compact: None,
-            stats: FactorStats {
+            analysis_id: sym.id,
+            data: NumericFactorData {
                 n,
-                nnz_a: mat.values.len(),
-                symbolic_ms: sym.symbolic_ms,
-                factor_ms: t0.elapsed().as_secs_f64() * 1e3,
-                ..Default::default()
+                scale: vec![1.0; n],
+                fronts: Vec::new(),
+                compact: None,
+                stats: FactorStats {
+                    n,
+                    nnz_a: mat.values.len(),
+                    symbolic_ms: sym.symbolic_ms,
+                    factor_ms: t0.elapsed().as_secs_f64() * 1e3,
+                    ..Default::default()
+                },
             },
         });
     }
@@ -1429,17 +1608,107 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         )));
     }
 
+    let mut rank = None;
+    let mut corrected_scale = None;
+    loop {
+        let (mut factor, used_cached_scale) = factor_validated(
+            mat,
+            sym,
+            opts,
+            pool,
+            max_front_bytes,
+            recycle,
+            t0,
+            &mut rank,
+            corrected_scale.take(),
+        )?;
+        let deficit = if let Some(guard) = rank.as_mut() {
+            if !guard.finish(&mut factor).inspect_err(|_| recycle.clear())? {
+                // At most one threshold increase and one removal of
+                // temporary weights. Preserve any corrected scale.
+                if recycle.scale_coverage.searched {
+                    corrected_scale = Some(factor.data.scale);
+                }
+                recycle.clear();
+                recycle.bind(sym.id);
+                guard.bounds.reset();
+                continue;
+            }
+            guard.nullity
+        } else {
+            0
+        };
+
+        // A structural bound is a lower bound. Extra numerical zeros
+        // can still be lost pivots, including in a different component.
+        let stats = &factor.data.stats;
+        let excess_rank_loss = stats.num_zero_pivots + stats.num_static_reg > deficit;
+        if !recycle.scale_coverage.searched
+            && opts.scaling
+            && opts.small_pivot_tol > 0.
+            && excess_rank_loss
+            && let Some(scale) = mat.matched_scale(deficit, Some(&factor.data.scale))
+        {
+            recycle.clear();
+            recycle.bind(sym.id);
+            if let Some(guard) = rank.as_mut() {
+                guard.bounds.reset();
+            }
+            corrected_scale = Some(scale);
+            continue;
+        }
+        // A structurally forced zero or regularization is independent
+        // of the scale. Retire a reused scale only on excess rank loss
+        // or a jump in delays. All future uses still recheck the values.
+        if used_cached_scale
+            && (excess_rank_loss
+                || stats.num_delayed_pivots > recycle.prev_delayed.saturating_add(16))
+        {
+            recycle.has_cached_scale = false;
+        }
+        recycle.prev_delayed = stats.num_delayed_pivots;
+        // Include guard restoration and any unsuccessful search.
+        factor.data.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
+        return Ok(factor);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn factor_validated(
+    mat: &SymCscMatrix,
+    sym: &SymbolicAnalysis,
+    opts: &SolverOptions,
+    pool: &DagThreadPool,
+    max_front_bytes: usize,
+    recycle: &mut FactorBufferRecycle,
+    t0: Instant,
+    rank: &mut Option<RankGuard>,
+    corrected_scale: Option<Vec<f64>>,
+) -> Result<(NumericFactor, bool), SolverError> {
+    let n = mat.n;
+    let num_sn = sym.num_supernodes();
+    let prof = profile_enabled();
+
     // Optional parallel Ruiz/MC64 diagonal equilibration: D_s A D_s preserves exact inertia.
     // On consecutive IPM refactorizations with the same symbolic handle, first verify/polish
-    // the cached scaling vector in O(nnz) (0 allocations, 0 MC64/auction matching overhead).
+    // the cached scale and its matching in O(nnz). A lost matching may
+    // require another search even if the row maxima are unchanged.
     let t_eq0 = if prof { Some(Instant::now()) } else { None };
     let mut used_cached_scale = false;
-    let scale = if opts.scaling {
+    recycle.scale_coverage.threshold = opts.pivot_threshold;
+    recycle.scale_coverage.deficit = sym.deficiency.as_ref().map_or(0, |d| d.nullity_bound());
+    recycle.scale_coverage.searched = corrected_scale.is_some();
+    let mut scale = if let Some(scale) = corrected_scale {
+        recycle.cached_scale.clone_from(&scale);
+        recycle.has_cached_scale = true;
+        scale
+    } else if opts.scaling {
         if recycle.has_cached_scale
             && recycle.cached_scale.len() == n
             && mat.verify_or_polish_cached_scale(
                 &mut recycle.cached_scale,
                 &mut recycle.scale_row_inf,
+                &mut recycle.scale_coverage,
             )
         {
             used_cached_scale = true;
@@ -1448,7 +1717,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
             s.extend_from_slice(&recycle.cached_scale);
             s
         } else {
-            let computed = mat.equilibrate_scale_only_par(10, 1e-2, pool);
+            let computed = mat.factor_scale(10, 1e-2, Some(pool), &mut recycle.scale_coverage);
             recycle.cached_scale.clear();
             recycle.cached_scale.extend_from_slice(&computed);
             recycle.has_cached_scale = true;
@@ -1460,6 +1729,44 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         s.clear();
         s.resize(n, 1.0);
         s
+    };
+    // A stored zero may stand in for a live diagonal on a later
+    // refactor. Use the tighter bound only for the current factor.
+    if rank.is_none() {
+        let active = recycle.scale_coverage.current_deficiency(mat);
+        if let Some(d) = active.as_ref().or(sym.deficiency.as_ref()) {
+            // An exact dependence beyond the Hall bound predicts the
+            // retry below. Search before paying for the first factor.
+            if opts.scaling
+                && opts.small_pivot_tol > 0.
+                && !recycle.scale_coverage.searched
+                && d.has_couplings()
+                && d.has_duplicate_pair(mat)
+            {
+                recycle.scale_coverage.searched = true;
+                if let Some(next) = mat.matched_scale(d.nullity_bound(), Some(&scale)) {
+                    scale = next;
+                    recycle.cached_scale.clone_from(&scale);
+                    used_cached_scale = false;
+                }
+            }
+            *rank = Some(RankGuard::new(sym, d, opts));
+        }
+    }
+    let mut rank = rank.as_mut();
+    let threshold =
+        crate::matrix::balance::pivot_threshold(opts, &scale, &mat.col_ptr, &mat.row_idx, |p| {
+            mat.values[p]
+        });
+    let guarded;
+    let opts = if threshold > opts.pivot_threshold {
+        guarded = SolverOptions {
+            pivot_threshold: threshold,
+            ..opts.clone()
+        };
+        &guarded
+    } else {
+        opts
     };
     let eq_ms = t_eq0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
 
@@ -1474,29 +1781,29 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         &mut recycle.perm_vals,
         &mut recycle.perm_scale,
     )?;
+    if let Some(guard) = rank.as_deref_mut() {
+        guard.prepare(sym, &mut recycle.perm_vals);
+    }
     let perm_vals: &[f64] = &recycle.perm_vals;
     let pm_ms = t_pm0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     let t_dag0 = if prof { Some(Instant::now()) } else { None };
 
-    // Automatic narrow-band / simplicial flat-arena fast path (zero per-supernode allocations).
-    if is_compact_eligible(sym) {
+    // Keep occasional larger fronts in the same contiguous arena on
+    // serial low-width problems. Parallel multifrontal work stays parallel.
+    if is_compact_eligible(sym, pool.num_threads()) {
         let mut compact = std::mem::take(&mut recycle.compact);
         let mut stats = factor_compact_reuse(
             sym,
             perm_vals,
+            rank,
             opts,
             mat.values.len(),
             &mut compact,
             &mut recycle.compact_ws,
             &mut recycle.pivot_cache,
-        )?;
-        if used_cached_scale
-            && (stats.num_zero_pivots > 0
-                || stats.num_delayed_pivots > recycle.prev_delayed.saturating_add(16))
-        {
-            recycle.has_cached_scale = false;
-        }
-        recycle.prev_delayed = stats.num_delayed_pivots;
+            max_front_bytes,
+        )
+        .inspect_err(|_| recycle.clear())?;
         let dag_ms = t_dag0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
         stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
         if prof {
@@ -1511,19 +1818,23 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                 dag_ms,
             );
         }
-        return Ok(NumericFactor {
-            factor_id: next_factor_id(),
-            n,
-            scale,
-            fronts: Vec::new(),
-            compact: Some(compact),
-            stats,
-        });
+        return Ok((
+            NumericFactor {
+                factor_id: next_factor_id(),
+                analysis_id: sym.id,
+                data: NumericFactorData {
+                    n,
+                    scale,
+                    fronts: Vec::new(),
+                    compact: Some(compact),
+                    stats,
+                },
+            },
+            used_cached_scale,
+        ));
     }
 
-    recycle.pivot_cache.prepare_for_sym(sym);
-    let pivot_cache_ref: &PivotSequenceCache = &recycle.pivot_cache;
-
+    let guard = rank.as_deref();
     // Total symbolic FLOPs across all roots in the assembly forest.
     let total_flops: f64 = sym
         .sn_parent
@@ -1594,10 +1905,10 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                 0,
                 sym,
                 perm_vals,
+                guard,
                 opts,
                 dispatch,
                 max_front_bytes,
-                pivot_cache_ref,
                 &mut ws,
                 &cb_pool,
                 &large_front_pool,
@@ -1624,10 +1935,10 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                     s,
                     sym,
                     perm_vals,
+                    guard,
                     opts,
                     None,
                     max_front_bytes,
-                    pivot_cache_ref,
                     &mut ws,
                     &cb_pool,
                     &large_front_pool,
@@ -1640,7 +1951,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                     break;
                 }
             }
-            ws.release_and_trim();
+            ws.trim_to_cap(root_retain_bytes);
         });
     } else {
         // Defer large root supernodes (`sn_parent[s] < 0` and symbolic front >= threshold)
@@ -1694,10 +2005,10 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                         s,
                         sym,
                         perm_vals,
+                        guard,
                         opts,
                         nested_dispatch,
                         max_front_bytes,
-                        pivot_cache_ref,
                         &mut ws,
                         &cb_pool,
                         &large_front_pool,
@@ -1708,7 +2019,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                     ) {
                         abort_guard.record_error(err);
                     }
-                    ws.release_and_trim();
+                    ws.release_and_trim(&large_front_pool);
                 });
             },
         );
@@ -1727,10 +2038,10 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
                         s,
                         sym,
                         perm_vals,
+                        guard,
                         opts,
                         top_dispatch,
                         max_front_bytes,
-                        pivot_cache_ref,
                         &mut ws,
                         &cb_pool,
                         &large_front_pool,
@@ -1805,6 +2116,9 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         stats.inertia.positive += ls.inertia.positive;
         stats.inertia.negative += ls.inertia.negative;
         stats.inertia.zero += ls.inertia.zero;
+        if let Some(guard) = rank.as_deref_mut() {
+            guard.bounds.record(s, ls.inertia.zero + ls.num_static_reg);
+        }
         total_eliminated += ls.nelim;
     }
     recycle.stats_slots = stats_done;
@@ -1814,37 +2128,6 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
             "eliminated column count mismatch: {total_eliminated} != {n}"
         )));
     }
-
-    // Update cached pivot sequences for speculative replay on the next IPM iteration.
-    for (s, f) in fronts.iter().enumerate() {
-        let col_start = sym.sn_ptr[s];
-        let base_ncols = sym.sn_ptr[s + 1] - col_start;
-        if f.nelim == base_ncols && f.front_size == sym.sn_front_size(s) {
-            recycle.pivot_cache.record_from_usize(
-                s,
-                col_start,
-                base_ncols,
-                f.nelim,
-                if stats.num_zero_pivots > 0 {
-                    f.pivot_type.iter().filter(|&&p| p == 0).count()
-                } else {
-                    0
-                },
-                &f.front_rows,
-                &f.pivot_type,
-            );
-        } else {
-            recycle.pivot_cache.has_hint[s] = false;
-        }
-    }
-
-    if used_cached_scale
-        && (stats.num_zero_pivots > 0
-            || stats.num_delayed_pivots > recycle.prev_delayed.saturating_add(16))
-    {
-        recycle.has_cached_scale = false;
-    }
-    recycle.prev_delayed = stats.num_delayed_pivots;
 
     stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
     if prof {
@@ -1862,36 +2145,89 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         );
     }
 
-    Ok(NumericFactor {
-        factor_id: next_factor_id(),
-        n,
-        scale,
-        fronts,
-        compact: None,
-        stats,
-    })
+    Ok((
+        NumericFactor {
+            factor_id: next_factor_id(),
+            analysis_id: sym.id,
+            data: NumericFactorData {
+                n,
+                scale,
+                fronts,
+                compact: None,
+                stats,
+            },
+        },
+        used_cached_scale,
+    ))
 }
 
 // ============================================================================
 // Supernode Assembly, Direct-Reuse, Factorization & Handoff
 // ============================================================================
 
-/// Graduated A12 threshold relaxation under genuine front memory pressure (`>= 50%` of budget).
-#[inline]
-fn effective_pivot_threshold(base_u: f64, front_size: usize, max_front_bytes: usize) -> f64 {
-    let front_bytes = front_size
-        .saturating_mul(front_size)
-        .saturating_mul(size_of::<f64>());
-    let half = max_front_bytes / 2;
-    if front_bytes < half {
-        return base_u;
+/// An exact final child can pass its whole allocation up a dense chain.
+/// Only take this path if all earlier contributions are sparse. The last
+/// child must still be added last to preserve rounding and pivot choices.
+fn transfer_last_child(sym: &SymbolicAnalysis, child: usize, parent: usize, size: usize) -> bool {
+    let children = sym.sn_children_of(parent);
+    if children.len() == 1 {
+        return true;
     }
-    let three_quarters = (max_front_bytes / 4).saturating_mul(3);
-    let min_u = 1e-5f64;
-    if front_bytes >= three_quarters {
-        (base_u * 0.01).max(min_u).min(base_u)
-    } else {
-        (base_u * 0.1).max(min_u).min(base_u)
+    if children.last() != Some(&child) || size != sym.sn_front_size(parent) {
+        return false;
+    }
+    let mut budget = (size.saturating_mul(size) / 64).min(1 << 20);
+    let nnz = sym.perm_col_ptr[sym.sn_ptr[parent + 1]] - sym.perm_col_ptr[sym.sn_ptr[parent]];
+    if nnz > budget {
+        return false;
+    }
+    budget -= nnz;
+    for &side in &children[..children.len() - 1] {
+        let n = sym.sn_front_size(side) - sym.sn_ncols(side);
+        let packed = n.saturating_mul(n + 1) / 2;
+        if packed > budget {
+            return false;
+        }
+        budget -= packed;
+    }
+    true
+}
+
+/// Move the trailing triangle to a tight leading dimension in the same
+/// allocation. Destination offsets never exceed their source offsets,
+/// so a forward sequence of overlapping column copies is sufficient.
+fn compact_in_place(buf: &mut AlignedFrontBuffer, ld: usize, skip: usize) {
+    let n = ld - skip;
+    if skip != 0 {
+        let data = buf.as_mut_slice();
+        for j in 0..n {
+            let from = (j + skip) * (ld + 1);
+            data.copy_within(from..from + n - j, j * (n + 1));
+        }
+    }
+    buf.len = n * n;
+}
+
+/// Temporarily set aside only those inherited entries touched by the input
+/// matrix or a sibling. Repeated touches see zero until assembly starts.
+struct LastContribution {
+    saved: Vec<(usize, f64)>,
+    gamma: Vec<f64>,
+}
+
+impl LastContribution {
+    #[inline]
+    fn save(&mut self, data: &mut [f64], i: usize) {
+        self.saved.push((i, std::mem::take(&mut data[i])));
+    }
+
+    fn finish(self, data: &mut [f64], gamma: &mut [f64]) {
+        for (i, value) in self.saved.into_iter().rev() {
+            data[i] += value;
+        }
+        for (dst, src) in gamma.iter_mut().zip(self.gamma) {
+            *dst += src;
+        }
     }
 }
 
@@ -1900,10 +2236,10 @@ fn factor_supernode(
     s: usize,
     sym: &SymbolicAnalysis,
     perm_vals: &[f64],
+    guard: Option<&RankGuard>,
     opts: &SolverOptions,
     dispatch: Option<ParDispatch<'_>>,
     max_front_bytes: usize,
-    pivot_cache: &PivotSequenceCache,
     ws: &mut FrontWorkspace,
     cb_pool: &CbBufferPool,
     large_front_pool: &LargeFrontPool,
@@ -1934,20 +2270,9 @@ fn factor_supernode(
         // SAFETY: Child `c` completed before parent `s` was released by `execute_dag`,
         // and `s` is the unique parent of `c`.
         if let Some(cb) = unsafe { contribs.take(c) } {
-            match &cb {
-                ChildHandoff::Packed {
-                    num_delayed,
-                    update_order_preserved,
-                    ..
-                } => {
-                    if *num_delayed > 0 || !*update_order_preserved {
-                        all_fast_path = false;
-                    }
-                    num_child_delayed += *num_delayed;
-                }
-                ChildHandoff::DirectDense { .. } => {
-                    // DirectDense is only emitted when `num_delayed == 0 && update_order_preserved`.
-                }
+            if let ChildHandoff::Packed { num_delayed, .. } = &cb {
+                all_fast_path &= *num_delayed == 0;
+                num_child_delayed += *num_delayed;
             }
             ws.child_blocks.push((c, cb));
         }
@@ -1961,6 +2286,8 @@ fn factor_supernode(
 
     // SAFETY: Each supernode `s` is executed at most once; `fronts_slots[s]` is exclusively ours.
     let front_slot: &mut FrontFactorData = unsafe { fronts_slots.slot_mut(s) };
+    ws.replay
+        .capture(front_slot, col_start, base_ncols, n_elim_target, front_size);
     let mut front_rows = std::mem::take(&mut front_slot.front_rows);
     front_rows.clear();
     if front_rows.capacity() > front_size.saturating_mul(4).max(1024) {
@@ -1978,15 +2305,16 @@ fn factor_supernode(
     } else {
         front_rows.extend_from_slice(&base_rows[..base_ncols]);
         let mut cursor = base_ncols;
-        for &(_, ref cb) in &ws.child_blocks {
+        for &(c, ref cb) in &ws.child_blocks {
             ws.child_delayed_offsets.push(cursor);
-            if let ChildHandoff::Packed {
-                row_idx,
-                num_delayed,
-                ..
-            } = cb
+            if let ChildHandoff::Packed { num_delayed, .. } = cb
+                && *num_delayed != 0
             {
-                front_rows.extend_from_slice(&row_idx[..*num_delayed]);
+                // SAFETY: Each child writes its factor before this parent
+                // becomes runnable. Its slot is then immutable until join.
+                let child = unsafe { fronts_slots.completed(c) };
+                front_rows
+                    .extend_from_slice(&child.front_rows[child.nelim..child.nelim + num_delayed]);
                 cursor += *num_delayed;
             }
         }
@@ -1998,7 +2326,53 @@ fn factor_supernode(
     //    assemble child contribution blocks. Check B04 single-child `DirectDense` fast paths first!
     ws.front_gamma.clear();
     ws.front_gamma.resize(front_size, 0.0);
-    let used_direct_dense = if ws.child_blocks.len() == 1
+    let mut last = None;
+    if ws.child_blocks.len() > 1
+        && all_fast_path
+        && matches!(
+            ws.child_blocks.last().unwrap().1,
+            ChildHandoff::DirectDense { .. }
+        )
+    {
+        let (c, handoff) = ws.child_blocks.pop().unwrap();
+        let ChildHandoff::DirectDense {
+            mut buf,
+            gamma,
+            ld,
+            nelim,
+            size,
+        } = handoff
+        else {
+            unreachable!()
+        };
+        debug_assert_eq!(size, front_size);
+        debug_assert!(sym.sn_rel_map_of(c).iter().copied().eq(0..size));
+        compact_in_place(&mut buf, ld, nelim);
+        large_front_pool.release(std::mem::replace(&mut ws.front, buf));
+        ws.last_front_bytes = size * size * size_of::<f64>();
+        let mut count = sym.perm_col_ptr[col_end] - sym.perm_col_ptr[col_start];
+        for &(side, _) in &ws.child_blocks {
+            let n = sym.sn_rel_map_of(side).len();
+            count += n * (n + 1) / 2;
+        }
+        let mut pending = LastContribution {
+            saved: Vec::new(),
+            gamma,
+        };
+        pending.saved.try_reserve_exact(count).map_err(|_| {
+            SolverError::OutOfMemory(format!("cannot stage {count} sparse contributions"))
+        })?;
+        let data = ws.front.as_mut_slice();
+        for &(side, _) in &ws.child_blocks {
+            let map = sym.sn_rel_map_of(side);
+            for (j, &col) in map.iter().enumerate() {
+                for &row in &map[j..] {
+                    pending.save(data, col * front_size + row);
+                }
+            }
+        }
+        last = Some(pending);
+    } else if ws.child_blocks.len() == 1
         && matches!(ws.child_blocks[0].1, ChildHandoff::DirectDense { .. })
     {
         let (c, handoff) = ws.child_blocks.pop().unwrap();
@@ -2020,8 +2394,11 @@ fn factor_supernode(
             && rel_map[0] == 0
             && rel_map[cb_size - 1] == cb_size - 1;
 
-        if exact_match && child_nelim == 0 {
-            // TrueZeroCopyTight: child's dense buffer IS already the exact parent front (0 bytes copied)!
+        if exact_match
+            && (child_nelim == 0 || child_buf.capacity_bytes() > CALLER_ROOT_RETAIN_MAX_BYTES)
+        {
+            let mut child_buf = child_buf;
+            compact_in_place(&mut child_buf, child_ld, child_nelim);
             let old = std::mem::replace(&mut ws.front, child_buf);
             large_front_pool.release(old);
             ws.last_front_bytes = front_size * front_size * size_of::<f64>();
@@ -2060,12 +2437,10 @@ fn factor_supernode(
                 ws.front_gamma[p] += child_gamma[j];
             }
         }
-        true
     } else {
         ws.prepare_front(front_size, max_front_bytes, large_front_pool)?;
         zero_lower_triangle_par(ws.front.as_mut_slice(), front_size, dispatch);
-        false
-    };
+    }
 
     // 4. Assemble original matrix entries for `col in col_start..col_end` into lower triangle.
     {
@@ -2099,13 +2474,14 @@ fn factor_supernode(
                     lr
                 };
 
-                if local_row >= local_col {
-                    front[col_base + local_row] += val;
-                    if local_row == local_col {
-                        front_gamma[local_row] += val.abs();
-                    }
-                } else {
-                    front[local_row * front_size + local_col] += val;
+                debug_assert!(local_row >= local_col);
+                let pos = col_base + local_row;
+                if let Some(pending) = &mut last {
+                    pending.save(front, pos);
+                }
+                front[pos] += val;
+                if local_row == local_col {
+                    front_gamma[local_row] += val.abs();
                 }
             }
         }
@@ -2113,147 +2489,150 @@ fn factor_supernode(
 
     // 5. Extend-add any remaining packed child contribution blocks into `front` lower triangle,
     //    recycling each child's buffer immediately after its extend-add finishes.
-    if !used_direct_dense {
-        let mut child_blocks = std::mem::take(&mut ws.child_blocks);
-        if all_fast_path {
-            for (c, handoff) in child_blocks.drain(..) {
-                let rel_map = &sym.sn_rel_map[sym.sn_rel_map_ptr[c]..sym.sn_rel_map_ptr[c + 1]];
-                match handoff {
-                    ChildHandoff::Packed {
-                        data, gamma, size, ..
-                    } => {
-                        debug_assert_eq!(rel_map.len(), size);
-                        extend_add_fast_par(
+    ws.assembly_error.reset(front_size, children.len())?;
+    if !ws.child_blocks.is_empty() {
+        let mut blocks = std::mem::take(&mut ws.child_blocks);
+        for (i, (c, block)) in blocks.drain(..).enumerate() {
+            let delayed = match &block {
+                ChildHandoff::Packed { num_delayed, .. } => *num_delayed,
+                ChildHandoff::DirectDense { .. } => 0,
+            };
+            let rows = sym.sn_rel_map_of(c);
+            let map = if all_fast_path {
+                rows
+            } else {
+                // A sibling may have delayed pivots after this child was
+                // handed off. Offset only the symbolic update suffix.
+                let start = ws.child_delayed_offsets[i];
+                ws.map_buf.clear();
+                ws.map_buf.extend(start..start + delayed);
+                ws.map_buf.extend(rows.iter().map(|&u| {
+                    if u < base_ncols {
+                        u
+                    } else {
+                        u + num_child_delayed
+                    }
+                }));
+                &ws.map_buf
+            };
+            match block {
+                ChildHandoff::Packed { data, size, .. } => {
+                    let (packed, gamma) = data.split_at(data.len() - size);
+                    debug_assert_eq!(map.len(), size);
+                    if children.len() >= 16 && size <= SMALL_FAST_MAX {
+                        crate::numeric::compact::extend_add_many(
+                            &mut ws.assembly_error,
+                            ws.front.as_mut_slice(),
+                            &mut ws.front_gamma,
+                            front_size,
+                            packed,
+                            map,
+                        );
+                    } else {
+                        let extend = if delayed == 0 {
+                            extend_add_fast_par
+                        } else {
+                            extend_add_general_par
+                        };
+                        extend(
                             ws.front.as_mut_slice(),
                             front_size,
-                            &data,
+                            packed,
                             size,
-                            rel_map,
+                            map,
                             dispatch,
                         );
-                        for (j, &p) in rel_map.iter().enumerate() {
-                            ws.front_gamma[p] += gamma[j];
-                        }
-                        ws.recycle_cb_buf(data, cb_pool);
                     }
-                    ChildHandoff::DirectDense {
-                        buf,
-                        gamma,
+                    for (j, &p) in map.iter().enumerate() {
+                        ws.front_gamma[p] += gamma[j];
+                    }
+                    ws.recycle_cb_buf(data, cb_pool);
+                }
+                ChildHandoff::DirectDense {
+                    buf,
+                    gamma,
+                    ld,
+                    nelim,
+                    size,
+                } => {
+                    debug_assert_eq!(map.len(), size);
+                    extend_add_unpacked_fast_par(
+                        ws.front.as_mut_slice(),
+                        front_size,
+                        buf.as_slice(),
                         ld,
                         nelim,
                         size,
-                    } => {
-                        extend_add_unpacked_fast_par(
-                            ws.front.as_mut_slice(),
-                            front_size,
-                            buf.as_slice(),
-                            ld,
-                            nelim,
-                            size,
-                            rel_map,
-                            dispatch,
-                        );
-                        for (j, &p) in rel_map.iter().enumerate() {
-                            ws.front_gamma[p] += gamma[j];
-                        }
-                        large_front_pool.release(buf);
+                        map,
+                        dispatch,
+                    );
+                    for (j, &p) in map.iter().enumerate() {
+                        ws.front_gamma[p] += gamma[j];
                     }
+                    large_front_pool.release(buf);
                 }
-            }
-        } else {
-            for (child_i, (c, handoff)) in child_blocks.drain(..).enumerate() {
-                let delayed_start = ws.child_delayed_offsets[child_i];
-                let ChildHandoff::Packed {
-                    row_idx,
-                    data,
-                    gamma,
-                    size,
-                    num_delayed,
-                    update_order_preserved,
-                } = handoff
-                else {
-                    unreachable!("DirectDense only emitted on fast path")
-                };
-
-                ws.map_buf.clear();
-                ws.map_buf.reserve(size);
-
-                for k in 0..num_delayed {
-                    ws.map_buf.push(delayed_start + k);
-                }
-
-                if update_order_preserved {
-                    let rel_map = &sym.sn_rel_map[sym.sn_rel_map_ptr[c]..sym.sn_rel_map_ptr[c + 1]];
-                    debug_assert_eq!(rel_map.len(), size - num_delayed);
-                    for &p in rel_map {
-                        if p < base_ncols {
-                            ws.map_buf.push(p);
-                        } else {
-                            ws.map_buf.push(p + num_child_delayed);
-                        }
-                    }
-                } else {
-                    for &r in &row_idx[num_delayed..] {
-                        let pos = if r >= col_start && r < col_end {
-                            r - col_start
-                        } else {
-                            let rel = base_update_rows
-                                .binary_search(&r)
-                                .expect("child update row missing from parent symbolic pattern");
-                            n_elim_target + rel
-                        };
-                        ws.map_buf.push(pos);
-                    }
-                }
-
-                extend_add_general_par(
-                    ws.front.as_mut_slice(),
-                    front_size,
-                    &data,
-                    size,
-                    &ws.map_buf,
-                    dispatch,
-                );
-                for (j, &p) in ws.map_buf.iter().enumerate() {
-                    ws.front_gamma[p] += gamma[j];
-                }
-                ws.recycle_cb_buf(data, cb_pool);
             }
         }
-        ws.child_blocks = child_blocks;
+        ws.child_blocks = blocks;
     }
+    if let Some(pending) = last {
+        pending.finish(ws.front.as_mut_slice(), &mut ws.front_gamma);
+    }
+    ws.assembly_error.apply(ws.front.as_mut_slice());
 
     // 6. Factor the first `n_elim_target` columns of `front` and update the trailing Schur complement,
     //    permuting `front_rows` directly in place with zero `local_perm` allocation.
-    let eff_u = effective_pivot_threshold(opts.pivot_threshold, front_size, max_front_bytes);
+    // Memory pressure must not silently loosen the user's stability threshold.
+    let eff_u = guard.map_or(opts.pivot_threshold, |g| {
+        g.apply(
+            s,
+            col_start,
+            &mut ws.front_gamma[..base_ncols],
+            opts.pivot_threshold,
+        )
+    });
     let dense_pool = dispatch.and_then(|d| d.dense_pool_for(front_size));
     let is_nested = dispatch.is_some_and(ParDispatch::is_nested);
-    let hint: Option<PivotHintRef<'_>> = if num_child_delayed == 0 {
-        pivot_cache.hint_for(s, base_ncols)
+    let hint = ws.replay.hint(&front_rows[base_ncols..n_elim_target]);
+    let res = if front_size <= SMALL_FAST_MAX {
+        factor_front_small_buffered(
+            ws.front.as_mut_slice(),
+            &mut front_rows,
+            &mut ws.front_gamma[..front_size],
+            front_size,
+            n_elim_target,
+            is_root,
+            opts.pivot_strategy,
+            eff_u,
+            opts.small_pivot_tol,
+            opts.static_reg,
+            hint,
+            std::mem::take(&mut front_slot.d_diag),
+            std::mem::take(&mut front_slot.d_sub),
+            std::mem::take(&mut front_slot.pivot_type),
+        )
     } else {
-        None
+        factor_front_partial_in_place_with_gamma(
+            ws.front.as_mut_slice(),
+            &mut front_rows,
+            &mut ws.front_gamma[..front_size],
+            front_size,
+            n_elim_target,
+            is_root,
+            opts.pivot_strategy,
+            eff_u,
+            opts.small_pivot_tol,
+            opts.static_reg,
+            dense_pool,
+            is_nested,
+            hint,
+        )
     };
-    let res = factor_front_partial_in_place_with_gamma(
-        ws.front.as_mut_slice(),
-        &mut front_rows,
-        &mut ws.front_gamma[..front_size],
-        front_size,
-        n_elim_target,
-        is_root,
-        opts.pivot_strategy,
-        eff_u,
-        opts.small_pivot_tol,
-        opts.static_reg,
-        dense_pool,
-        is_nested,
-        hint,
-    );
 
     let nelim = res.nelim;
     debug_assert!(nelim <= n_elim_target);
     debug_assert!(!is_root || nelim == n_elim_target);
     // Update rows `n_elim_target..front_size` are never pivoted by `factor_front_partial_in_place`.
-    let update_order_preserved = true;
     debug_assert_eq!(&front_rows[n_elim_target..], base_update_rows);
 
     // 7. Extract `l_panel` (`front_size x nelim`, col-major) with unit diagonal & clean upper
@@ -2269,21 +2648,17 @@ fn factor_supernode(
     )?;
 
     // 8. If non-root and trailing Schur complement is non-empty, hand off to parent:
-    //    - B04 single-child `DirectDense` zero-pack handoff when eligible on large fronts
+    //    - Direct transfer for a sole child or a full final contribution with sparse siblings
     //    - Otherwise parallel adaptive-NT `pack_cb_into_par` with `CbBufferPool` + fast-path
     //      `row_idx` elision.
     if !is_root && front_size > nelim {
         let cb_size = front_size - nelim;
         let num_delayed = n_elim_target - nelim;
         let pu = parent as usize;
-        let parent_num_children = sym.sn_children_ptr[pu + 1] - sym.sn_children_ptr[pu];
-
         if cb_size >= DIRECT_REUSE_THRESHOLD
-            && parent_num_children == 1
             && num_delayed == 0
-            && update_order_preserved
+            && transfer_last_child(sym, s, pu, cb_size)
         {
-            // Zero-pack ownership transfer of the child's dense front buffer to its unique parent.
             let child_buf = std::mem::replace(&mut ws.front, AlignedFrontBuffer::new());
             let cb_gamma = ws.front_gamma[nelim..front_size].to_vec();
             // SAFETY: Task `s` is the sole writer to `contribs[s]`, and returns before its parent runs.
@@ -2301,7 +2676,7 @@ fn factor_supernode(
             }
         } else {
             let packed_len = cb_size * (cb_size + 1) / 2;
-            let mut cb_data = ws.acquire_cb_buf(packed_len, cb_pool)?;
+            let mut cb_data = ws.acquire_cb_buf(packed_len + cb_size, cb_pool)?;
             pack_cb_into_par(
                 ws.front.as_slice(),
                 front_size,
@@ -2309,28 +2684,16 @@ fn factor_supernode(
                 &mut cb_data,
                 dispatch,
             );
-            let cb_gamma = ws.front_gamma[nelim..front_size].to_vec();
-
-            // A12 fast-path `row_idx` elision: skip copying update rows when parent uses `sn_rel_map`.
-            let row_idx = if num_delayed == 0 && update_order_preserved {
-                Vec::new()
-            } else if update_order_preserved {
-                front_rows[nelim..nelim + num_delayed].to_vec()
-            } else {
-                front_rows[nelim..].to_vec()
-            };
+            cb_data.extend_from_slice(&ws.front_gamma[nelim..front_size]);
 
             // SAFETY: Task `s` is the sole writer to `contribs[s]`, and returns before its parent runs.
             unsafe {
                 contribs.write(
                     s,
                     Some(ChildHandoff::Packed {
-                        row_idx,
                         data: cb_data,
-                        gamma: cb_gamma,
                         size: cb_size,
                         num_delayed,
-                        update_order_preserved,
                     }),
                 );
             }
@@ -2389,7 +2752,7 @@ fn factor_supernode(
 
 /// Exact packed lower-triangular element offset of column `j` in a `size x size` block.
 #[inline(always)]
-fn packed_col_offset(size: usize, j: usize) -> usize {
+pub(crate) fn packed_col_offset(size: usize, j: usize) -> usize {
     debug_assert!(j <= size);
     j * size - (j * j.saturating_sub(1)) / 2
 }
@@ -2493,6 +2856,8 @@ fn zero_lower_triangle_par(front: &mut [f64], m: usize, dispatch: Option<ParDisp
 
 #[inline]
 fn zero_col_range(base: *mut f64, m: usize, j0: usize, j1: usize, use_nt: bool, simd: SimdLevel) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
     match simd {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx512 if use_nt => unsafe {
@@ -3039,6 +3404,8 @@ fn add_contiguous(dst: *mut f64, src: *const f64, len: usize, simd: SimdLevel) {
     match simd {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx512 => unsafe { add_contiguous_avx512(dst, src, len) },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe { crate::kernel::gemm_neon::axpy::<false>(dst, src, len, 1.0) },
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { add_contiguous_avx2(dst, src, len) },
         _ => {
@@ -3343,6 +3710,8 @@ fn pack_cb_slab(
     use_nt: bool,
     simd: SimdLevel,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
     match simd {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx512 if use_nt => unsafe {
@@ -3675,6 +4044,8 @@ fn direct_compact_slab(
     use_nt: bool,
     simd: SimdLevel,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
     match simd {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx512 if use_nt => unsafe {
@@ -4187,37 +4558,25 @@ pub(crate) fn compute_inertia_and_counts(
                     d_sub[k + 1]
                 };
 
-                // Scale by max entry magnitude to avoid overflow/underflow in determinant.
-                let s = d11.abs().max(d22.abs()).max(d21.abs());
-                if s == 0.0 {
-                    inertia.zero += 2;
-                    num_zero += 2;
+                let det = crate::kernel::pair::Pair::new(d11, d21, d22)
+                    .map_or(0., |p| p.determinant_sign());
+                if det < 0. {
+                    inertia.positive += 1;
+                    inertia.negative += 1;
                 } else {
-                    let a = d11 / s;
-                    let b = d21 / s;
-                    let c = d22 / s;
-                    let det = a * c - b * b;
-                    let tr = a + c;
-                    if det < 0.0 {
-                        inertia.positive += 1;
-                        inertia.negative += 1;
-                    } else if det > 0.0 {
-                        if tr > 0.0 {
-                            inertia.positive += 2;
-                        } else {
-                            inertia.negative += 2;
-                        }
-                    } else {
+                    if det == 0. {
                         inertia.zero += 1;
                         num_zero += 1;
-                        if tr > 0.0 {
-                            inertia.positive += 1;
-                        } else if tr < 0.0 {
-                            inertia.negative += 1;
-                        } else {
-                            inertia.zero += 1;
-                            num_zero += 1;
-                        }
+                    }
+                    let remaining = if det == 0. { 1 } else { 2 };
+                    let trace = d11 + d22;
+                    if trace > 0. {
+                        inertia.positive += remaining;
+                    } else if trace < 0. {
+                        inertia.negative += remaining;
+                    } else {
+                        inertia.zero += remaining;
+                        num_zero += remaining;
                     }
                 }
                 k += 2;
@@ -4284,6 +4643,64 @@ mod tests {
     }
 
     #[test]
+    fn exact_last_child_preserves_addition_order_and_survives_sibling_delays() {
+        let n = DIRECT_REUSE_THRESHOLD + 2;
+        let pool = DagThreadPool::new(2);
+        let opts = SolverOptions {
+            scaling: false,
+            num_threads: 2,
+            ..Default::default()
+        };
+        for delay in [false, true] {
+            // Column zero is the small sibling. Column one updates the
+            // entire separator. All three contributions touch A[2,2].
+            let mut rows: Vec<_> = (0..n).collect();
+            let mut cols = rows.clone();
+            let mut values = vec![1.; n];
+            if delay {
+                values[0] = 0.;
+            }
+            rows.push(2);
+            cols.push(0);
+            values.push(0.03);
+            for i in 2..n {
+                rows.push(i);
+                cols.push(1);
+                values.push(if i == 2 { 0.23 } else { 1. / 1024. });
+            }
+            let a = SymCscMatrix::from_triplets(n, &rows, &cols, &values).unwrap();
+            let sym = crate::symbolic::assembly::build_symbolic_analysis(
+                n,
+                (0..n).collect(),
+                (0..n).collect(),
+                vec![0, 1, 2, n],
+                vec![2, 2, -1],
+                a.col_ptr.clone(),
+                a.row_idx.clone(),
+                (0..a.values.len()).collect(),
+            );
+            assert_eq!(sym.pattern_hash, a.pattern_hash());
+            let num = factor_multifrontal(&a, &sym, &opts, &pool).unwrap();
+            assert_eq!(num.stats.num_delayed_pivots, usize::from(delay));
+            if !delay {
+                let first = 1.0_f64 - 0.03 * 0.03 - 0.23 * 0.23;
+                assert_ne!(first, 1.0_f64 - 0.23 * 0.23 - 0.03 * 0.03);
+                assert_eq!(num.fronts[2].d_diag[0], first);
+            }
+            let x: Vec<_> = (0..n).map(|i| (i as f64 + 0.5).sin()).collect();
+            let mut rhs = vec![0.; n];
+            a.spmv(&x, &mut rhs);
+            crate::numeric::solve::solve_in_place(&num, &sym, &mut rhs);
+            let error = x
+                .iter()
+                .zip(rhs)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0., f64::max);
+            assert!(error < 1e-11, "delay={delay}, error={error}");
+        }
+    }
+
+    #[test]
     fn test_direct_compact_and_zero_lower_triangle() {
         let child_ld = 6;
         let nelim = 2;
@@ -4309,6 +4726,25 @@ mod tests {
                 assert_eq!(parent[j * cb_size + i], 0.0);
             }
         }
+    }
+
+    #[test]
+    fn replay_uses_row_ids_and_never_forces_a_previous_delay() {
+        let mut old = FrontFactorData::empty();
+        old.front_rows = vec![21, 5, 20, 3, 22, 38, 40];
+        old.front_size = 7;
+        old.nelim = 3;
+        old.pivot_type = vec![2, -2, 1];
+        let mut replay = PivotReplay::default();
+        replay.capture(&old, 20, 3, 5, 7);
+        let hint = replay.hint(&[3, 5]).unwrap();
+        assert_eq!(hint.col_order, [1, 4, 0, 3, 2]);
+        assert_eq!(hint.pivot_type, [2, -2, 1, 0, 0]);
+        let hint = replay.hint(&[5, 3]).unwrap();
+        assert_eq!(hint.col_order, [1, 3, 0, 4, 2]);
+        assert!(replay.hint(&[3, 8]).is_none());
+        replay.capture(&old, 20, 3, 4, 6);
+        assert!(replay.hint(&[5]).is_none());
     }
 
     fn build_indefinite_grid_csc(nx: usize, ny: usize, shift: f64) -> SymCscMatrix {
@@ -4345,9 +4781,82 @@ mod tests {
     }
 
     #[test]
+    fn public_reuse_rejects_malformed_indices_even_with_a_cached_scale() {
+        let mut a =
+            SymCscMatrix::from_lower_csc(2, vec![0, 1, 2], vec![0, 1], vec![1., 2.]).unwrap();
+        let opts = SolverOptions::default();
+        let sym = crate::symbolic::analyze(&a, &opts).unwrap();
+        let pool = DagThreadPool::new(1);
+        let mut recycle = FactorBufferRecycle::default();
+        let mut factor = |a: &SymCscMatrix| {
+            factor_multifrontal_reuse(a, &sym, &opts, &pool, &mut recycle, true, true)
+        };
+        factor(&a).unwrap();
+        a.row_idx[0] = usize::MAX;
+        assert!(matches!(factor(&a), Err(SolverError::InvalidMatrix(_))));
+        a.row_idx[0] = 0;
+        a.col_ptr[1] = usize::MAX;
+        assert!(matches!(factor(&a), Err(SolverError::InvalidMatrix(_))));
+        a.col_ptr[1] = 1;
+        factor(&a).unwrap();
+    }
+
+    #[test]
+    fn scale_reuse_only_tolerates_structurally_forced_zeros() {
+        // Row 2 is empty, with either an explicit or an implicit zero.
+        // Making the first two rows equal adds a numerical dependency.
+        for explicit in [false, true] {
+            let mut a = SymCscMatrix::from_lower_csc(
+                3,
+                vec![0, 2, 3, 3 + usize::from(explicit)],
+                if explicit {
+                    vec![0, 1, 1, 2]
+                } else {
+                    vec![0, 1, 1]
+                },
+                if explicit {
+                    vec![1., 0.5, 1., 0.]
+                } else {
+                    vec![1., 0.5, 1.]
+                },
+            )
+            .unwrap();
+            let pool = DagThreadPool::new(1);
+            for static_reg in [0., 1e-10] {
+                let opts = SolverOptions {
+                    num_threads: 1,
+                    static_reg,
+                    ..Default::default()
+                };
+                let sym = crate::symbolic::analyze(&a, &opts).unwrap();
+                let mut recycle = FactorBufferRecycle::new();
+                for (value, missing) in [(0.5, 1), (0.25, 1), (0.5, 1), (1., 2), (0.5, 1)] {
+                    a.values[1] = value;
+                    let num = factor_multifrontal_reuse(
+                        &a,
+                        &sym,
+                        &opts,
+                        &pool,
+                        &mut recycle,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        num.stats.num_zero_pivots + num.stats.num_static_reg,
+                        missing
+                    );
+                    assert_eq!(recycle.has_cached_scale, missing == 1);
+                    recycle.stash_numeric(num);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_factor_buffer_recycle_zero_alloc_and_parity() {
-        let mat1 = build_indefinite_grid_csc(12, 12, 0.0);
-        let mat2 = build_indefinite_grid_csc(12, 12, 0.25);
+        let mat1 = build_indefinite_grid_csc(32, 32, 0.0);
+        let mat2 = build_indefinite_grid_csc(32, 32, 0.25);
         let opts = SolverOptions {
             num_threads: 2,
             ..SolverOptions::default()
@@ -4413,33 +4922,42 @@ mod tests {
     }
 
     #[test]
-    fn test_factor_buffer_recycle_oom_clears_state() {
-        let mat = build_indefinite_grid_csc(8, 8, 0.0);
-        let opts = SolverOptions {
-            num_threads: 1,
-            ..SolverOptions::default()
-        };
-        let sym = crate::symbolic::analyze(&mat, &opts).unwrap();
-        let pool = DagThreadPool::new(1);
-        let mut recycle = FactorBufferRecycle::default();
-
-        let num = factor_multifrontal_reuse(&mat, &sym, &opts, &pool, &mut recycle, false, false)
-            .unwrap();
-        recycle.stash_numeric(num);
-        assert!(!recycle.fronts.is_empty());
-
-        let err = factor_multifrontal_with_budget_reuse(
-            &mat,
-            &sym,
-            &opts,
-            &pool,
-            16,
-            &mut recycle,
-            false,
-            false,
-        )
-        .unwrap_err();
-        assert!(matches!(err, SolverError::OutOfMemory(_)));
+    fn factor_buffer_recovers_after_front_budget_rejection() {
+        let mat = build_indefinite_grid_csc(32, 32, 0.0);
+        for num_threads in [1, 2] {
+            let opts = SolverOptions {
+                num_threads,
+                ..SolverOptions::default()
+            };
+            let sym = crate::symbolic::analyze(&mat, &opts).unwrap();
+            let pool = DagThreadPool::new(num_threads);
+            let mut recycle = FactorBufferRecycle::default();
+            let num =
+                factor_multifrontal_reuse(&mat, &sym, &opts, &pool, &mut recycle, false, false)
+                    .unwrap();
+            let inertia = num.stats.inertia;
+            recycle.stash_numeric(num);
+            let err = factor_multifrontal_with_budget_reuse(
+                &mat,
+                &sym,
+                &opts,
+                &pool,
+                16,
+                &mut recycle,
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert!(matches!(err, SolverError::OutOfMemory(_)));
+            let recovered =
+                factor_multifrontal_reuse(&mat, &sym, &opts, &pool, &mut recycle, false, false)
+                    .unwrap();
+            assert_eq!(recovered.stats.inertia, inertia);
+            let mut b = vec![0.; mat.n];
+            mat.spmv(&vec![1.; mat.n], &mut b);
+            crate::numeric::solve::solve_in_place(&recovered, &sym, &mut b);
+            assert!(b.iter().all(|v| (v - 1.).abs() < 1e-12));
+        }
     }
 
     #[test]

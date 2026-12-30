@@ -11,6 +11,7 @@
 //! - AVX2 (`avx2,fma`):
 //!   - 8x6 YMM register-blocked microkernel (`NC = 240`, 15/16 YMM registers, zero spills)
 //!   - Small-front unpacked fast path (`m <= 24`) + shared parallel packing
+//! - AArch64 NEON: packed 8x6 tiles and triangular edge masks
 //! - Scalar fallback: 4x4 register-blocked cache-tiled microkernel
 //!
 //! Also exports B06's vectorized panel micro-ops (`simd_argmax_abs`, `simd_max_abs`,
@@ -24,7 +25,9 @@
 
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(target_arch = "x86_64")]
 use std::cell::RefCell;
+#[cfg(target_arch = "x86_64")]
 use std::sync::Mutex;
 
 use super::{SimdLevel, active_simd_level};
@@ -385,6 +388,8 @@ pub fn gemm_nt_rect_sub_par(
 fn simd_level_rank(level: SimdLevel) -> u8 {
     match level {
         SimdLevel::Scalar => 0,
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => 1,
         SimdLevel::Avx2 => 1,
         SimdLevel::Avx512 => 2,
     }
@@ -395,6 +400,10 @@ fn simd_level_rank(level: SimdLevel) -> u8 {
 #[inline]
 fn clamp_simd_level(level: SimdLevel) -> SimdLevel {
     let active = active_simd_level();
+    #[cfg(target_arch = "aarch64")]
+    if !matches!(level, SimdLevel::Scalar) {
+        return active;
+    }
     if simd_level_rank(level) <= simd_level_rank(active) {
         level
     } else {
@@ -421,22 +430,20 @@ pub fn gemm_nt_rect_sub_with_level(
     }
     check_rect_bounds(m, n, k, a, lda, b, ldb, c, ldc);
 
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let c_ptr = c.as_mut_ptr();
-
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => unsafe {
-            avx512::gemm_nt_rect_sub_avx512(m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            avx2::gemm_nt_rect_sub_avx2(m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc);
-        },
-        _ => unsafe {
-            gemm_nt_rect_sub_scalar(m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc);
-        },
+    // SAFETY: the strided extents are checked above and C is exclusively borrowed.
+    unsafe {
+        dispatch_rect_raw(
+            level,
+            m,
+            n,
+            k,
+            a.as_ptr(),
+            lda,
+            b.as_ptr(),
+            ldb,
+            c.as_mut_ptr(),
+            ldc,
+        );
     }
 }
 
@@ -458,22 +465,19 @@ pub fn gemm_nt_lower_sub_with_level(
     }
     check_rect_bounds(m, m, k, a, lda, b, ldb, c, ldc);
 
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let c_ptr = c.as_mut_ptr();
-
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => unsafe {
-            avx512::gemm_nt_lower_sub_avx512(m, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            avx2::gemm_nt_lower_sub_avx2(m, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc);
-        },
-        _ => unsafe {
-            gemm_nt_lower_sub_scalar(m, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc);
-        },
+    // SAFETY: the strided extents are checked above and C is exclusively borrowed.
+    unsafe {
+        dispatch_lower_raw(
+            level,
+            m,
+            k,
+            a.as_ptr(),
+            lda,
+            b.as_ptr(),
+            ldb,
+            c.as_mut_ptr(),
+            ldc,
+        );
     }
 }
 
@@ -623,6 +627,21 @@ pub fn gemm_nt_lower_sub_par_with_level(
         SimdLevel::Avx2 => unsafe {
             avx2::gemm_nt_lower_sub_par_avx2(m, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc, pool);
         },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            super::gemm_neon::update::<true>(
+                m,
+                m,
+                k,
+                a_ptr,
+                lda,
+                b_ptr,
+                ldb,
+                c_ptr,
+                ldc,
+                Some(pool),
+            );
+        },
         _ => unsafe {
             gemm_nt_lower_sub_par_scalar(m, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc, pool);
         },
@@ -671,6 +690,21 @@ pub fn gemm_nt_rect_sub_par_with_level(
         SimdLevel::Avx2 => unsafe {
             avx2::gemm_nt_rect_sub_par_avx2(m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc, pool);
         },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            super::gemm_neon::update::<false>(
+                m,
+                n,
+                k,
+                a_ptr,
+                lda,
+                b_ptr,
+                ldb,
+                c_ptr,
+                ldc,
+                Some(pool),
+            );
+        },
         _ => unsafe {
             gemm_nt_rect_sub_par_scalar(m, n, k, a_ptr, lda, b_ptr, ldb, c_ptr, ldc, pool);
         },
@@ -678,7 +712,7 @@ pub fn gemm_nt_rect_sub_par_with_level(
 }
 
 #[inline]
-unsafe fn dispatch_rect_raw(
+pub(super) unsafe fn dispatch_rect_raw(
     level: SimdLevel,
     m: usize,
     n: usize,
@@ -698,6 +732,10 @@ unsafe fn dispatch_rect_raw(
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe {
             avx2::gemm_nt_rect_sub_avx2(m, n, k, a, lda, b, ldb, c, ldc);
+        },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            super::gemm_neon::update::<false>(m, n, k, a, lda, b, ldb, c, ldc, None);
         },
         _ => unsafe {
             gemm_nt_rect_sub_scalar(m, n, k, a, lda, b, ldb, c, ldc);
@@ -725,6 +763,10 @@ unsafe fn dispatch_lower_raw(
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe {
             avx2::gemm_nt_lower_sub_avx2(m, k, a, lda, b, ldb, c, ldc);
+        },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            super::gemm_neon::update::<true>(m, m, k, a, lda, b, ldb, c, ldc, None);
         },
         _ => unsafe {
             gemm_nt_lower_sub_scalar(m, k, a, lda, b, ldb, c, ldc);
@@ -2988,7 +3030,7 @@ mod avx512 {
         if k == 1 || k == 2 {
             let chunk = 16usize;
             let n_chunks = m.div_ceil(chunk);
-            pool.parallel_for(n_chunks, |ci| {
+            pool.parallel_for_nested(n_chunks, |ci| {
                 let j0 = ci * chunk;
                 let j1 = (j0 + chunk).min(m);
                 unsafe {
@@ -3053,7 +3095,7 @@ mod avx512 {
             let kc = (k - pc).min(kc_step);
 
             // Phase 1: Shared once-only parallel TLB- & L1D-conflict-free packing of A and B panels.
-            pool.parallel_for(pack_tasks, |tid| unsafe {
+            pool.parallel_for_nested(pack_tasks, |tid| unsafe {
                 let a_s0 = tid * n_a / pack_tasks;
                 let a_s1 = (tid + 1) * n_a / pack_tasks;
                 if a_s0 < a_s1 {
@@ -3067,7 +3109,7 @@ mod avx512 {
             });
 
             // Phase 2: Dynamic 2D macro-tile execution across all worker threads.
-            pool.parallel_for(tiles_slice.len(), |ti| {
+            pool.parallel_for_nested(tiles_slice.len(), |ti| {
                 let (ic0, ic1, js0, js1) = tiles_slice[ti];
                 unsafe {
                     run_lower_macro_tile(
@@ -3109,7 +3151,7 @@ mod avx512 {
         if k == 1 || k == 2 {
             let chunk = 16usize;
             let n_chunks = n.div_ceil(chunk);
-            pool.parallel_for(n_chunks, |ci| {
+            pool.parallel_for_nested(n_chunks, |ci| {
                 let j0 = ci * chunk;
                 let j1 = (j0 + chunk).min(n);
                 unsafe {
@@ -3154,7 +3196,7 @@ mod avx512 {
         while pc < k {
             let kc = (k - pc).min(kc_step);
 
-            pool.parallel_for(pack_tasks, |tid| unsafe {
+            pool.parallel_for_nested(pack_tasks, |tid| unsafe {
                 let a_s0 = tid * n_a / pack_tasks;
                 let a_s1 = (tid + 1) * n_a / pack_tasks;
                 if a_s0 < a_s1 {
@@ -3167,7 +3209,7 @@ mod avx512 {
                 }
             });
 
-            pool.parallel_for(tiles_slice.len(), |ti| {
+            pool.parallel_for_nested(tiles_slice.len(), |ti| {
                 let (ic0, ic1, js0, js1) = tiles_slice[ti];
                 unsafe {
                     run_rect_macro_tile(
@@ -4237,7 +4279,7 @@ mod avx2 {
         if k == 1 || k == 2 {
             let chunk = 16usize;
             let n_chunks = m.div_ceil(chunk);
-            pool.parallel_for(n_chunks, |ci| {
+            pool.parallel_for_nested(n_chunks, |ci| {
                 let j0 = ci * chunk;
                 let j1 = (j0 + chunk).min(m);
                 unsafe {
@@ -4292,7 +4334,7 @@ mod avx2 {
         while pc < k {
             let kc = (k - pc).min(KC_AVX2);
 
-            pool.parallel_for(pack_tasks, |tid| unsafe {
+            pool.parallel_for_nested(pack_tasks, |tid| unsafe {
                 let a_s0 = tid * n_a / pack_tasks;
                 let a_s1 = (tid + 1) * n_a / pack_tasks;
                 if a_s0 < a_s1 {
@@ -4305,7 +4347,7 @@ mod avx2 {
                 }
             });
 
-            pool.parallel_for(tiles_slice.len(), |ti| {
+            pool.parallel_for_nested(tiles_slice.len(), |ti| {
                 let (ic0, ic1, js0, js1) = tiles_slice[ti];
                 unsafe {
                     run_lower_macro_tile_avx2(
@@ -4347,7 +4389,7 @@ mod avx2 {
         if k == 1 || k == 2 {
             let chunk = 16usize;
             let n_chunks = n.div_ceil(chunk);
-            pool.parallel_for(n_chunks, |ci| {
+            pool.parallel_for_nested(n_chunks, |ci| {
                 let j0 = ci * chunk;
                 let j1 = (j0 + chunk).min(n);
                 unsafe {
@@ -4392,7 +4434,7 @@ mod avx2 {
         while pc < k {
             let kc = (k - pc).min(KC_AVX2);
 
-            pool.parallel_for(pack_tasks, |tid| unsafe {
+            pool.parallel_for_nested(pack_tasks, |tid| unsafe {
                 let a_s0 = tid * n_a / pack_tasks;
                 let a_s1 = (tid + 1) * n_a / pack_tasks;
                 if a_s0 < a_s1 {
@@ -4405,7 +4447,7 @@ mod avx2 {
                 }
             });
 
-            pool.parallel_for(tiles_slice.len(), |ti| {
+            pool.parallel_for_nested(tiles_slice.len(), |ti| {
                 let (ic0, ic1, js0, js1) = tiles_slice[ti];
                 unsafe {
                     run_rect_macro_tile_avx2(
@@ -4701,7 +4743,7 @@ unsafe fn gemm_nt_lower_sub_par_scalar(
     let a_s = SyncConstPtr(a);
     let b_s = SyncConstPtr(b);
     let c_s = SyncMutPtr(c);
-    pool.parallel_for(tiles.len(), |ti| {
+    pool.parallel_for_nested(tiles.len(), |ti| {
         let (i0, i1, j0, j1) = tiles[ti];
         unsafe {
             if i0 >= j1 {
@@ -4761,7 +4803,7 @@ unsafe fn gemm_nt_rect_sub_par_scalar(
     let a_s = SyncConstPtr(a);
     let b_s = SyncConstPtr(b);
     let c_s = SyncMutPtr(c);
-    pool.parallel_for(tiles.len(), |ti| {
+    pool.parallel_for_nested(tiles.len(), |ti| {
         let (i0, i1, j0, j1) = tiles[ti];
         unsafe {
             gemm_nt_rect_sub_scalar(
@@ -5204,6 +5246,10 @@ pub fn simd_axpy_sub_with_level(level: SimdLevel, dst: &mut [f64], src: &[f64], 
         SimdLevel::Avx512 => unsafe { panel_avx512::axpy_sub(dst, src, alpha) },
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { panel_avx2::axpy_sub(dst, src, alpha) },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe {
+            super::gemm_neon::axpy::<true>(dst.as_mut_ptr(), src.as_ptr(), dst.len(), alpha)
+        },
         _ => panel_scalar::axpy_sub(dst, src, alpha),
     }
 }
@@ -7548,6 +7594,8 @@ mod tests {
             SimdLevel::Avx2 => {
                 levels.push(SimdLevel::Avx2);
             }
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => levels.push(SimdLevel::Neon),
             SimdLevel::Scalar => {}
         }
         levels

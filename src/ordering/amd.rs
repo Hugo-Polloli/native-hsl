@@ -364,19 +364,16 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
     }
 
     let mut dense_nodes: Vec<(u32, usize)> = Vec::new();
-    let mut core: Vec<Core<L>>;
+    let core: Vec<Core<L>>;
     let mut nv: Vec<i32>;
     let mut head: Vec<V>;
     let mut link: Vec<Link<V>>;
     let mut elim_order: Vec<V>;
     let mut iw: Vec<V>;
     let mut pfree: usize = 0;
-    let mut nel: usize = 0;
-    let n_active: usize;
 
     if dense_cand.is_empty() {
         // Fast path (`n_dense == 0` guaranteed): fused single reverse pass over `row_idx`.
-        n_active = n;
         let nnz_upper = col_ptr[n];
         if nnz_upper == 0 {
             return Some((0..n).collect());
@@ -415,7 +412,6 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
                     });
                     *nv.get_unchecked_mut(j) = -1;
                 }
-                nel += 1;
                 elim_order.push(V::from_usize(j));
                 continue;
             }
@@ -477,7 +473,6 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
                     });
                     *nv.get_unchecked_mut(j) = -1;
                 }
-                nel += 1;
                 elim_order.push(V::from_usize(j));
                 continue;
             }
@@ -540,7 +535,7 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
         }
 
         let n_dense = dense_nodes.len();
-        n_active = n - n_dense;
+        let n_active = n - n_dense;
         if n_active == 0 {
             dense_nodes.sort_unstable();
             return Some(dense_nodes.into_iter().map(|(_, v)| v).collect());
@@ -668,7 +663,6 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
                     });
                     *nv.get_unchecked_mut(j) = -1;
                 }
-                nel += 1;
                 elim_order.push(V::from_usize(j));
                 continue;
             }
@@ -717,6 +711,180 @@ fn compute_amd_core<V: VertexIdx, L: LenIdx>(
         core = core_buf;
     }
 
+    eliminate(AmdWorkspace {
+        pfree,
+        core,
+        nv,
+        head,
+        link,
+        elim_order,
+        iw,
+        dense_nodes,
+    })
+}
+
+// The lower CSC has already passed validation. A single forward pass
+// writes all upper neighbors (earlier columns) before the lower ones.
+// Allocate the graph directly in the AMD workspace, retaining holes
+// from dense vertices until the first garbage collection.
+pub(super) fn from_lower(mat: &crate::SymCscMatrix, ptr: &[usize]) -> Option<Vec<usize>> {
+    if mat.n < u16::MAX as usize {
+        lower_core::<u16>(mat, ptr)
+    } else {
+        lower_core::<u32>(mat, ptr)
+    }
+}
+
+fn lower_core<V: VertexIdx>(mat: &crate::SymCscMatrix, ptr: &[usize]) -> Option<Vec<usize>> {
+    let n = mat.n;
+    assert_eq!(ptr.len(), n + 1);
+    let pfree = ptr[n];
+    let capacity = pfree + pfree / 2 + 2 * n + 64;
+    if capacity > i32::MAX as usize {
+        return None;
+    }
+    let (threshold, max_degree) = compute_p99_dense_threshold_from_col_ptr(n, ptr);
+    if threshold > u16::MAX as usize {
+        return None;
+    }
+    let mut dense_nodes = Vec::new();
+    let mut dense = vec![false; n];
+    if max_degree > threshold {
+        for j in 0..n {
+            let d = ptr[j + 1] - ptr[j];
+            if d > threshold {
+                dense_nodes.push((d as u32, j));
+                dense[j] = true;
+            }
+        }
+    }
+    let mut iw = V::alloc_zeroed_vec(capacity);
+    // In a validated column all off-diagonal entries are strictly
+    // below the diagonal. Earlier columns have already written the
+    // upper neighbors at the start of this column.
+    let mut cursor = ptr[..n].to_vec();
+    for (j, p) in mat.col_ptr.windows(2).enumerate() {
+        if dense[j] {
+            continue;
+        }
+        let mut start = p[0];
+        if start < p[1] && mat.row_idx[start] == j {
+            start += 1;
+        }
+        let mut dst = cursor[j];
+        if dense_nodes.is_empty() {
+            let lower = &mat.row_idx[start..p[1]];
+            for (v, &i) in iw[dst..dst + lower.len()].iter_mut().zip(lower) {
+                *v = V::from_usize(i);
+            }
+            dst += lower.len();
+            for &i in lower {
+                iw[cursor[i]] = V::from_usize(j);
+                cursor[i] += 1;
+            }
+        } else {
+            for &i in &mat.row_idx[start..p[1]] {
+                if !dense[i] {
+                    iw[dst] = V::from_usize(i);
+                    dst += 1;
+                    iw[cursor[i]] = V::from_usize(j);
+                    cursor[i] += 1;
+                }
+            }
+        }
+        cursor[j] = dst;
+    }
+    let mut nv = vec![1i32; n];
+    let mut head = vec![V::NONE; n];
+    let mut link = vec![
+        Link {
+            next: V::NONE,
+            last: V::NONE
+        };
+        n
+    ];
+    let mut elim_order = Vec::with_capacity(n - dense_nodes.len());
+    let mut core = vec![
+        Core::<u16> {
+            pe: EMPTY_PE,
+            len: 0,
+            elen: 0,
+            degree: 0,
+            w: 0
+        };
+        n
+    ];
+    for j in (0..n).rev() {
+        let d = cursor[j] - ptr[j];
+        if dense[j] {
+            nv[j] = 0;
+        } else if d == 0 {
+            nv[j] = -1;
+            elim_order.push(V::from_usize(j));
+        } else {
+            core[j] = Core {
+                pe: ptr[j] as i32,
+                len: d as u16,
+                elen: 0,
+                degree: d as u32,
+                w: 0,
+            };
+            push_bucket(V::from_usize(j), j, d, &mut head, &mut link);
+        }
+    }
+    let n_active = n - dense_nodes.len();
+    if elim_order.len() == n_active {
+        elim_order.reverse();
+        dense_nodes.sort_unstable();
+        return Some(
+            elim_order
+                .into_iter()
+                .map(V::to_usize)
+                .chain(dense_nodes.into_iter().map(|(_, j)| j))
+                .collect(),
+        );
+    }
+    drop(cursor);
+    drop(dense);
+    eliminate(AmdWorkspace {
+        pfree,
+        core,
+        nv,
+        head,
+        link,
+        elim_order,
+        iw,
+        dense_nodes,
+    })
+}
+
+// Both the public adjacency API (which accepts unsorted or duplicate
+// neighbors) and the validated lower CSC path construct this same state.
+struct AmdWorkspace<V: VertexIdx, L: LenIdx> {
+    pfree: usize,
+    core: Vec<Core<L>>,
+    nv: Vec<i32>,
+    head: Vec<V>,
+    link: Vec<Link<V>>,
+    elim_order: Vec<V>,
+    iw: Vec<V>,
+    dense_nodes: Vec<(u32, usize)>,
+}
+
+fn eliminate<V: VertexIdx, L: LenIdx>(workspace: AmdWorkspace<V, L>) -> Option<Vec<usize>> {
+    let AmdWorkspace {
+        mut pfree,
+        mut core,
+        mut nv,
+        mut head,
+        mut link,
+        mut elim_order,
+        mut iw,
+        mut dense_nodes,
+    } = workspace;
+    let n = core.len();
+    let n_active = n - dense_nodes.len();
+    let mut nel = elim_order.len();
     // Generation-stamped L1-hot power-of-2 hash table (zero per-step clearing).
     const MAX_H_SIZE: usize = 65536;
     let max_h_cap = n.next_power_of_two().clamp(32, MAX_H_SIZE);

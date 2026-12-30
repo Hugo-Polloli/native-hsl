@@ -5,7 +5,8 @@ Builds `<output-dir>/native-hsl-<version>.zip` (top-level prefix `native-hsl-<ve
 and `<output-dir>/SHA256SUMS` using only the Python 3 standard library.
 
 Packaged contents:
-- Root crate: `Cargo.toml`, `Cargo.lock` (if present), `src/**`, `tests/**`, `include/native_hsl.h`
+- Root crate: `Cargo.toml`, `Cargo.lock`, `src/**`, `tests/**`, `examples/**`, `include/native_hsl.h`
+- Alpha report and data: `docs/ALPHA.md`, `benches/paired*.py`, `benches/*_alpha.csv`
 - CoinHSL ABI crate: `crates/native-hsl-coinhsl/Cargo.toml`, `Cargo.lock` (if present),
   `crates/native-hsl-coinhsl/src/**`
 - Adapters & bindings: `adapters/**`, `python/**`
@@ -101,6 +102,7 @@ EXECUTABLE_SUFFIXES = {".sh", ".py"}
 
 REQUIRED_EXACT_FILES = [
     ".gitattributes",
+    ".gitignore",
     "Cargo.toml",
     "Cargo.lock",
     "include/native_hsl.h",
@@ -115,6 +117,7 @@ REQUIRED_EXACT_FILES = [
     "paper/references.bib",
     "paper/main.pdf",
     "docs/SHOWCASE_v1.0.html",
+    "docs/ALPHA.md",
     "benches/sample_kkt_6x6.mtx",
     "benches/manifest_150.json",
     "benches/results_suitesparse_v20.csv",
@@ -128,6 +131,22 @@ REQUIRED_EXACT_FILES = [
     "benches/bench_ipm_50iter.py",
     "benches/bench_fp32_v2.py",
     "benches/README.md",
+    "benches/paired.py",
+    "benches/paired_ipopt.py",
+    "benches/paired_examples.py",
+    "benches/summarize_alpha.py",
+    "benches/paired_24_alpha.csv",
+    "benches/paired_refactor_alpha.csv",
+    "benches/selected_inverse_alpha.csv",
+    "benches/selected_checks_alpha.csv",
+    "benches/rank_checks_alpha.csv",
+    "benches/flagship_checks_alpha.csv",
+    "benches/scaling_checks_alpha.csv",
+    "benches/check_selected.py",
+    "benches/check_rank.py",
+    "benches/check_kkt.py",
+    "benches/check_rank.rs",
+    "benches/check_scaling.rs",
     "benches/manifest.json",
     "benches/verify_and_bench.py",
     "benches/hsl_baseline.py",
@@ -148,10 +167,12 @@ OPTIONAL_EXACT_FILES = [
 REQUIRED_TREES = [
     "src",
     "tests",
+    "examples",
     "crates/native-hsl-coinhsl/src",
     "adapters",
     "python",
     "benches/corpus_150",
+    "benches/intel_xeon_8581c",
 ]
 
 
@@ -437,7 +458,7 @@ def verify_release_offline(
     if cargo_exe is None:
         raise RuntimeError("`cargo` not found on PATH for offline release verification")
 
-    tmp_obj = tempfile.TemporaryDirectory(prefix="native_hsl_v10_verify_")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="native_hsl_verify_")
     tmp_dir = Path(tmp_obj.name)
     try:
         extract_dir = tmp_dir / "extracted"
@@ -485,6 +506,8 @@ def verify_release_offline(
         env["CARGO_HOME"] = str(isolated_cargo_home)
         env["CARGO_NET_OFFLINE"] = "true"
         env["CARGO_TERM_COLOR"] = "never"
+        # A caller's persistent target directory must not mask a missing source file.
+        env["CARGO_TARGET_DIR"] = str(tmp_dir / "target")
 
         root_res = run_cargo_offline_suite(
             cargo_exe=cargo_exe,
@@ -527,8 +550,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--version",
-        default="1.0.1",
-        help="Release version string (default: 1.0.1).",
+        help="Release version string (defaults to the root Cargo.toml version).",
     )
     parser.add_argument(
         "--output-dir",
@@ -555,6 +577,14 @@ def main(argv: List[str]) -> int:
     repo_root = args.repo_root.resolve() if args.repo_root else detect_repo_root(script_dir)
     out_dir = args.output_dir.resolve() if args.output_dir else (repo_root / "dist")
 
+    if args.version is None:
+        manifest = (repo_root / "Cargo.toml").read_text(encoding="utf-8")
+        version = re.search(r'^version\s*=\s*"([^"]+)"', manifest, re.MULTILINE)
+        if not version:
+            raise ValueError("Missing version in Cargo.toml")
+        args.version = version.group(1)
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+-]*", args.version):
+        raise ValueError(f"Invalid release version {args.version!r}")
     top_prefix = f"native-hsl-{args.version}"
     zip_path = out_dir / f"{top_prefix}.zip"
     external_sums_path = out_dir / "SHA256SUMS"
@@ -563,7 +593,7 @@ def main(argv: List[str]) -> int:
     write_deterministic_zip(zip_path, top_prefix, entries)
 
     zip_digest = sha256_file(zip_path)
-    external_sums_path.write_text(f"{zip_digest}  {zip_path.name}\n", encoding="utf-8")
+    external_sums_path.write_bytes(f"{zip_digest}  {zip_path.name}\n".encode("utf-8"))
 
     print(f"Packaged: {zip_path} ({zip_path.stat().st_size} bytes, {len(entries)} entries)")
     print(f"SHA256SUMS: {external_sums_path}")

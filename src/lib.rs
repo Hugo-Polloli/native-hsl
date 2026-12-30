@@ -1,5 +1,25 @@
-//! `native-hsl`: Pure-Rust AVX-512 + multi-threaded multifrontal symmetric indefinite LDL^T solver.
+//! Sparse symmetric indefinite factorization, solves and selected inversion.
+//!
+//! The real solver handles unit lower `L` and 1x1 or 2x2 diagonal blocks.
+//! Both inverse queries work in the caller's original, unscaled order.
+//!
+//! ```
+//! use native_hsl::{NativeHslSolver, SolverOptions, SymCscMatrix};
+//! let a = SymCscMatrix::from_lower_csc(2, vec![0, 1, 1], vec![1], vec![2.])?;
+//! let mut s = NativeHslSolver::new(SolverOptions { num_threads: 1, ..Default::default() });
+//! s.factor(&a)?;
+//! assert_eq!(s.inv_diag()?, vec![0., 0.]);
+//! let z = s.selected_inv()?;
+//! assert_eq!(z.col_ptr, vec![0, 2, 3]);
+//! assert_eq!(z.row_idx, vec![0, 1, 1]);
+//! assert!((z.values[1] - 0.5).abs() < 1e-14);
+//! # Ok::<(), native_hsl::SolverError>(())
+//! ```
+//!
+//! The independent [complex] solver distinguishes transposition from
+//! conjugate transposition and supports both symmetry conventions.
 
+pub mod complex;
 pub mod ffi;
 pub mod kernel;
 pub mod matrix;
@@ -8,6 +28,7 @@ pub mod ordering;
 pub mod parallel;
 pub mod symbolic;
 
+pub use complex::{Complex64, ComplexCscMatrix, ComplexMatrixType, ComplexSolver, ComplexStats};
 pub use matrix::{SolverError, SymCscMatrix};
 pub use numeric::multifrontal::{FactorStats, Inertia, NumericFactor};
 pub use numeric::solve::SolveWorkspace;
@@ -35,12 +56,18 @@ pub enum PrecisionMode {
 pub struct SolverOptions {
     pub ordering: OrderingStrategy,
     pub pivot_strategy: PivotStrategy,
+    /// Minimum threshold for accepting pivots. With positive rank
+    /// tolerance, deficient components and matrices with extreme units
+    /// may use stricter tests to limit numerical growth.
     pub pivot_threshold: f64,
     pub small_pivot_tol: f64,
     pub static_reg: f64,
     pub scaling: bool,
     pub nemin: usize,
     pub num_threads: usize,
+    /// Maximum refinement steps per ordinary solve. A positive value also
+    /// enables selected inverse refinement, with a separate cap of eight
+    /// corrections per sampled column. Zero disables both.
     pub max_ir_steps: usize,
     pub ir_tol: f64,
     pub precision_mode: PrecisionMode,
@@ -181,7 +208,9 @@ impl SolverOptionsBuilder {
         self
     }
 
-    /// Maximum iterative refinement steps (default: `2`).
+    /// Maximum refinement steps per solve (default `2`). A positive value
+    /// allows a separate check of up to eight corrections per sampled
+    /// inverse column. Zero selects the plain block inverse recurrence.
     #[inline]
     pub fn max_ir_steps(mut self, max_ir_steps: usize) -> Self {
         self.opts.max_ir_steps = max_ir_steps;
@@ -209,6 +238,23 @@ impl SolverOptionsBuilder {
     }
 }
 
+fn finite_solution(out: &[f64]) -> Result<(), SolverError> {
+    numeric::multifrontal::validate_finite_values(out)
+        .map_err(|_| SolverError::NumericFailure("non-finite solution".into()))
+}
+
+// Iterative refinement can restart at zero after an overflowing solve.
+// Zero is never a solution to a nonzero right-hand side.
+fn check_solution(rhs: &[f64], out: &[f64]) -> Result<(), SolverError> {
+    finite_solution(out)?;
+    if out.iter().all(|&x| x == 0.0) && rhs.iter().any(|&b| b != 0.0) {
+        return Err(SolverError::NumericFailure(
+            "zero solution for nonzero right-hand side".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Largest normwise backward error at which a solution from a singular factor is still accepted.
 const SINGULAR_SOLVE_BERR_MAX: f64 = 1e-6;
 
@@ -219,9 +265,13 @@ fn check_singular_solution(
     x: &[f64],
     rhs: &[f64],
     zero_pivots: usize,
+    scratch: &mut [f64],
 ) -> Result<(), SolverError> {
-    let mut ax = vec![0.0f64; mat.n];
-    let berr = numeric::solve::compute_backward_error(mat, x, rhs, &mut ax, mat.inf_norm());
+    // The triangular solve has already reserved n entries for its
+    // permuted RHS. Its contents are dead by the time we check x.
+    let ax = &mut scratch[..mat.n];
+    let norm = mat.inf_norm_with_buf(ax);
+    let berr = numeric::solve::compute_backward_error(mat, x, rhs, ax, norm);
     if berr <= SINGULAR_SOLVE_BERR_MAX {
         Ok(())
     } else {
@@ -277,6 +327,79 @@ impl NativeHslSolver {
         self.numeric.as_ref()
     }
 
+    /// Return the diagonal of the inverse in original variable order. This traverses
+    /// the factors once, keeping the inverse entries needed by descendant fronts.
+    /// A mixed-precision factor is first replaced with a fresh FP64 factor.
+    /// Singular or statically perturbed factors do not define the requested inverse.
+    /// With pivot tolerances enabled, an inverse that indicates rank loss
+    /// within the cancellation floor of a stored symmetric entry is rejected.
+    /// When refinement is enabled, isolated ill-conditioned directions
+    /// can receive a correction checked against separate inverse columns
+    /// when the remaining principal submatrix is definite.
+    /// A positive `max_ir_steps` enables up to eight residual corrections per
+    /// sampled column. Set it to zero to use only the block recurrence.
+    pub fn inv_diag(&mut self) -> Result<Vec<f64>, SolverError> {
+        self.prepare_inverse()?;
+        numeric::selected::diagonal(
+            self.numeric.as_ref().unwrap(),
+            self.symbolic.as_ref().unwrap(),
+            self.cached_matrix.as_ref().unwrap(),
+            self.opts.small_pivot_tol,
+            self.opts.max_ir_steps,
+            &self.pool,
+        )
+    }
+
+    /// Compute the selected entries of the inverse on the structural pattern of
+    /// the numeric panels of `L + L^T`, including fill, explicit zeros and 2x2
+    /// pivot partners. Returns sorted, zero-based lower CSC in original order.
+    /// Entries outside the pattern are unknown. See [Self::inv_diag] for errors
+    /// and the mixed-precision policy.
+    pub fn selected_inv(&mut self) -> Result<SymCscMatrix, SolverError> {
+        self.prepare_inverse()?;
+        numeric::selected::sparse(
+            self.numeric.as_ref().unwrap(),
+            self.symbolic.as_ref().unwrap(),
+            self.cached_matrix.as_ref().unwrap(),
+            self.opts.small_pivot_tol,
+            self.opts.max_ir_steps,
+            &self.pool,
+        )
+    }
+
+    fn prepare_inverse(&mut self) -> Result<usize, SolverError> {
+        if self.numeric_fp32.is_some() {
+            let fac = numeric::multifrontal::factor_known_pattern(
+                self.cached_matrix.as_ref().ok_or_else(|| {
+                    SolverError::InternalError("missing matrix for FP64 upgrade".into())
+                })?,
+                self.symbolic.as_ref().ok_or_else(|| {
+                    SolverError::InternalError("missing analysis for FP64 upgrade".into())
+                })?,
+                &self.opts,
+                &self.pool,
+                &mut self.factor_recycle,
+                true,
+            )?;
+            self.numeric_fp32 = None;
+            self.numeric = Some(fac);
+            self.solve_plan = None;
+        }
+        let fac = self.numeric.as_ref().ok_or_else(|| {
+            SolverError::InternalError("selected inversion requires a numeric factor".into())
+        })?;
+        let zero_pivots = fac.stats.num_zero_pivots;
+        if zero_pivots != 0 {
+            return Err(SolverError::SingularMatrix { zero_pivots });
+        }
+        if fac.stats.num_static_reg != 0 {
+            return Err(SolverError::NumericFailure(
+                "selected inversion requires an unperturbed factor".into(),
+            ));
+        }
+        Ok(fac.stats.nnz_l)
+    }
+
     pub fn analyze(&mut self, mat: &SymCscMatrix) -> Result<&SymbolicAnalysis, SolverError> {
         let sym = symbolic::analyze(mat, &self.opts)?;
         self.symbolic = Some(sym);
@@ -291,27 +414,19 @@ impl NativeHslSolver {
     pub fn factor(&mut self, mat: &SymCscMatrix) -> Result<&FactorStats, SolverError> {
         // Clear any prior numeric factor first so a failed factorization never leaves stale stats,
         // stashing its buffers for zero-alloc reuse when the matrix dimension is unchanged.
-        let mut prev_zero_delays = false;
         if let Some(prev) = self.numeric.take()
             && self.symbolic.as_ref().is_some_and(|s| s.n == mat.n)
         {
-            prev_zero_delays = prev.stats.num_delayed_pivots == 0;
             self.factor_recycle.stash_numeric(prev);
         }
         self.numeric_fp32 = None;
-        if !prev_zero_delays {
-            self.solve_plan = None;
-        }
-
         if self.symbolic.is_none() || self.symbolic.as_ref().unwrap().n != mat.n {
             self.analyze(mat)?;
-            prev_zero_delays = false;
         } else {
             let sym = self.symbolic.as_ref().unwrap();
-            let mat_hash = mat.pattern_hash();
+            // Exact slice equality avoids hashing the same CSC indices again.
             let pattern_ok = sym.nnz_lower == mat.values.len()
-                && sym.pattern_hash == mat_hash
-                && self.cached_matrix.as_ref().is_none_or(|c| {
+                && self.cached_matrix.as_ref().is_some_and(|c| {
                     c.n == mat.n && c.col_ptr == mat.col_ptr && c.row_idx == mat.row_idx
                 });
             if !pattern_ok {
@@ -336,13 +451,12 @@ impl NativeHslSolver {
                     self.numeric_fp32 = Some(f32_fac);
                 }
                 Err(SolverError::NumericFailure(_)) => {
-                    let num = numeric::multifrontal::factor_multifrontal_reuse(
+                    let num = numeric::multifrontal::factor_known_pattern(
                         mat,
                         sym,
                         &self.opts,
                         &self.pool,
                         &mut self.factor_recycle,
-                        true,
                         false,
                     )?;
                     self.numeric = Some(num);
@@ -350,13 +464,12 @@ impl NativeHslSolver {
                 Err(other) => return Err(other),
             }
         } else {
-            let num = match numeric::multifrontal::factor_multifrontal_reuse(
+            let num = match numeric::multifrontal::factor_known_pattern(
                 mat,
                 sym,
                 &self.opts,
                 &self.pool,
                 &mut self.factor_recycle,
-                true,
                 false,
             ) {
                 Ok(n) => n,
@@ -365,7 +478,7 @@ impl NativeHslSolver {
                     return Err(e);
                 }
             };
-            if !(prev_zero_delays && num.stats.num_delayed_pivots == 0) {
+            if self.solve_plan.as_mut().is_some_and(|p| !p.rebind(&num)) {
                 self.solve_plan = None;
             }
             self.numeric = Some(num);
@@ -391,18 +504,10 @@ impl NativeHslSolver {
     pub fn refactor_values(&mut self, values: &[f64]) -> Result<&FactorStats, SolverError> {
         // Stash prior numeric factor buffers for zero-alloc reuse while clearing `self.numeric`
         // so failures never expose stale statistics.
-        let prev_zero_delays = if let Some(prev) = self.numeric.take() {
-            let zero_del = prev.stats.num_delayed_pivots == 0;
+        if let Some(prev) = self.numeric.take() {
             self.factor_recycle.stash_numeric(prev);
-            zero_del
-        } else {
-            false
-        };
-        self.numeric_fp32 = None;
-        if !prev_zero_delays {
-            self.solve_plan = None;
         }
-
+        self.numeric_fp32 = None;
         let sym = self.symbolic.as_ref().ok_or_else(|| {
             self.solve_plan = None;
             SolverError::InternalError(
@@ -441,13 +546,12 @@ impl NativeHslSolver {
                     self.numeric_fp32 = Some(f32_fac);
                 }
                 Err(SolverError::NumericFailure(_)) => {
-                    let num = numeric::multifrontal::factor_multifrontal_reuse(
+                    let num = numeric::multifrontal::factor_known_pattern(
                         cached,
                         sym,
                         &self.opts,
                         &self.pool,
                         &mut self.factor_recycle,
-                        true,
                         true,
                     )?;
                     self.numeric = Some(num);
@@ -455,13 +559,12 @@ impl NativeHslSolver {
                 Err(other) => return Err(other),
             }
         } else {
-            let num = match numeric::multifrontal::factor_multifrontal_reuse(
+            let num = match numeric::multifrontal::factor_known_pattern(
                 cached,
                 sym,
                 &self.opts,
                 &self.pool,
                 &mut self.factor_recycle,
-                true,
                 true,
             ) {
                 Ok(n) => n,
@@ -470,7 +573,7 @@ impl NativeHslSolver {
                     return Err(e);
                 }
             };
-            if !(prev_zero_delays && num.stats.num_delayed_pivots == 0) {
+            if self.solve_plan.as_mut().is_some_and(|p| !p.rebind(&num)) {
                 self.solve_plan = None;
             }
             self.numeric = Some(num);
@@ -511,10 +614,12 @@ impl NativeHslSolver {
                 {
                     let (ir_steps, berr) =
                         numeric::fp32::solve_with_ir_f32(mat, f32_fac, sym, rhs, out, &self.opts);
-                    if numeric::fp32::fp32_ir_converged(berr, self.opts.ir_tol) {
-                        f32_fac.stats.ir_steps = ir_steps;
-                        f32_fac.stats.backward_error = berr;
-                        f32_fac.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    if numeric::fp32::fp32_ir_converged(berr, self.opts.ir_tol)
+                        && check_solution(rhs, out).is_ok()
+                    {
+                        f32_fac.data.stats.ir_steps = ir_steps;
+                        f32_fac.data.stats.backward_error = berr;
+                        f32_fac.data.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
                         return Ok(());
                     } else {
                         need_fp64_fallback = true;
@@ -522,23 +627,25 @@ impl NativeHslSolver {
                 } else {
                     out.copy_from_slice(rhs);
                     numeric::fp32::solve_in_place_f32(f32_fac, sym, out);
-                    f32_fac.stats.ir_steps = 0;
-                    f32_fac.stats.backward_error = 0.0;
-                    f32_fac.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-                    return Ok(());
+                    if check_solution(rhs, out).is_ok() {
+                        f32_fac.data.stats.ir_steps = 0;
+                        f32_fac.data.stats.backward_error = 0.0;
+                        f32_fac.data.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+                        return Ok(());
+                    }
+                    need_fp64_fallback = true;
                 }
             }
             if need_fp64_fallback {
                 let mat = self.cached_matrix.as_ref().ok_or_else(|| {
                     SolverError::InternalError("cached matrix unavailable for FP64 fallback".into())
                 })?;
-                let num64 = numeric::multifrontal::factor_multifrontal_reuse(
+                let num64 = numeric::multifrontal::factor_known_pattern(
                     mat,
                     sym,
                     &self.opts,
                     &self.pool,
                     &mut self.factor_recycle,
-                    true,
                     true,
                 )?;
                 self.numeric_fp32 = None;
@@ -560,19 +667,18 @@ impl NativeHslSolver {
         if self.opts.max_ir_steps > 0
             && let Some(mat) = self.cached_matrix.as_ref()
         {
-            let (ir_steps, berr) = numeric::solve::solve_with_ir_par_ws(
+            let (ir_steps, berr) = numeric::solve::solve_with_ir_original(
                 mat,
                 num,
                 sym,
                 rhs,
                 out,
                 &self.opts,
-                &self.pool,
-                Some(plan),
+                Some((&self.pool, plan)),
                 &mut self.solve_ws,
             );
-            num.stats.ir_steps = ir_steps;
-            num.stats.backward_error = berr;
+            num.data.stats.ir_steps = ir_steps;
+            num.data.stats.backward_error = berr;
         } else {
             out.copy_from_slice(rhs);
             numeric::solve::solve_in_place_par_ws(
@@ -583,18 +689,18 @@ impl NativeHslSolver {
                 Some(plan),
                 &mut self.solve_ws,
             );
-            num.stats.ir_steps = 0;
-            num.stats.backward_error = 0.0;
+            num.data.stats.ir_steps = 0;
+            num.data.stats.backward_error = 0.0;
         }
-        num.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+        num.data.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
         let zero_pivots = num.stats.num_zero_pivots;
         if zero_pivots > 0
             && self.opts.static_reg == 0.0
             && let Some(mat) = self.cached_matrix.as_ref()
         {
-            check_singular_solution(mat, out, rhs, zero_pivots)?;
+            check_singular_solution(mat, out, rhs, zero_pivots, &mut self.solve_ws.y)?;
         }
-        Ok(())
+        check_solution(rhs, out)
     }
 
     pub fn solve(&mut self, rhs: &[f64]) -> Result<Vec<f64>, SolverError> {
@@ -618,57 +724,87 @@ impl NativeHslSolver {
     /// Lock-free, thread-safe concurrent solve taking `&self` and caller-owned [`SolveWorkspace`].
     ///
     /// Multiple threads may invoke this concurrently on a shared `&NativeHslSolver`
-    /// with zero heap allocations once each thread's `ws` is warmed up.
+    /// with reusable FP64 buffers. Failed mixed refinement may need a temporary
+    /// FP64 factor because a shared handle cannot replace its own factor.
     pub fn solve_with_workspace(
         &self,
         rhs: &[f64],
         out: &mut [f64],
         ws: &mut SolveWorkspace,
     ) -> Result<(), SolverError> {
-        let sym = self
-            .symbolic
-            .as_ref()
-            .ok_or_else(|| SolverError::InternalError("analyze() not called".into()))?;
-        if rhs.len() != sym.n || out.len() != sym.n {
-            return Err(SolverError::InvalidDimensions(format!(
-                "solve_with_workspace length mismatch: rhs={}, out={}, n={}",
-                rhs.len(),
-                out.len(),
-                sym.n
-            )));
-        }
-        if let Some((idx, &v)) = rhs.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(SolverError::NonFiniteInput(format!(
-                "non-finite RHS entry {v} at index {idx}"
-            )));
-        }
+        self.solve_batch_with_workspace(rhs, out, 1, ws)
+    }
 
-        if let Some(f32_fac) = self.numeric_fp32.as_ref() {
-            if self.opts.max_ir_steps > 0
-                && let Some(mat) = self.cached_matrix.as_ref()
+    /// Check all columns against the original data. Refine only those
+    /// that miss the requested target after batched substitution.
+    fn finish_batch(
+        mat: &SymCscMatrix,
+        opts: &SolverOptions,
+        num: &NumericFactor,
+        sym: &SymbolicAnalysis,
+        rhs: &[f64],
+        out: &mut [f64],
+        ws: &mut SolveWorkspace,
+    ) -> Result<(usize, f64), SolverError> {
+        let n = sym.n;
+        ws.ensure_ir(n, num.stats.max_front_size);
+        let norm = ws.original_matrix_norm(mat, num);
+        let singular = num.stats.num_zero_pivots > 0 && opts.static_reg == 0.;
+        let mut steps = 0;
+        let mut worst = 0.0_f64;
+        for (b, x) in rhs.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+            let mut err =
+                numeric::solve::compute_backward_error(mat, x, b, &mut ws.ax_buf[..n], norm);
+            if opts.max_ir_steps > 0
+                && (!err.is_finite()
+                    || err > opts.ir_tol
+                    || (singular && err > SINGULAR_SOLVE_BERR_MAX))
             {
-                let _ = numeric::fp32::solve_with_ir_f32(mat, f32_fac, sym, rhs, out, &self.opts);
-            } else {
-                out.copy_from_slice(rhs);
-                numeric::fp32::solve_in_place_f32(f32_fac, sym, out);
+                let (used, berr) =
+                    numeric::solve::solve_with_ir_original(mat, num, sym, b, x, opts, None, ws);
+                steps = steps.max(used);
+                err = if singular {
+                    numeric::solve::compute_backward_error(mat, x, b, &mut ws.ax_buf[..n], norm)
+                } else {
+                    berr
+                };
             }
-            return Ok(());
+            if singular && !(err <= SINGULAR_SOLVE_BERR_MAX) {
+                return Err(SolverError::SingularMatrix {
+                    zero_pivots: num.stats.num_zero_pivots,
+                });
+            }
+            check_solution(b, x)?;
+            worst = worst.max(err);
         }
+        Ok((steps, worst))
+    }
 
-        let num = self
-            .numeric
-            .as_ref()
-            .ok_or_else(|| SolverError::InternalError("factor() not called".into()))?;
-
-        if self.opts.max_ir_steps > 0
+    fn solve_shared_fp64(
+        &self,
+        sym: &SymbolicAnalysis,
+        num: &NumericFactor,
+        rhs: &[f64],
+        out: &mut [f64],
+        ws: &mut SolveWorkspace,
+    ) -> Result<(usize, f64), SolverError> {
+        let metrics = if self.opts.max_ir_steps > 0
             && let Some(mat) = self.cached_matrix.as_ref()
         {
-            let _ = numeric::solve::solve_with_ir_ws(mat, num, sym, rhs, out, &self.opts, ws);
+            numeric::solve::solve_with_ir_original(mat, num, sym, rhs, out, &self.opts, None, ws)
         } else {
             out.copy_from_slice(rhs);
             numeric::solve::solve_in_place_ws(num, sym, out, ws);
+            (0, 0.0)
+        };
+        if num.stats.num_zero_pivots > 0
+            && self.opts.static_reg == 0.0
+            && let Some(mat) = self.cached_matrix.as_ref()
+        {
+            check_singular_solution(mat, out, rhs, num.stats.num_zero_pivots, &mut ws.y)?;
         }
-        Ok(())
+        check_solution(rhs, out)?;
+        Ok(metrics)
     }
 
     /// Lock-free, thread-safe concurrent solve taking `&self`.
@@ -692,6 +828,101 @@ impl NativeHslSolver {
         let mut ws = SolveWorkspace::new();
         self.solve_with_workspace(rhs, &mut x, &mut ws)?;
         Ok(x)
+    }
+
+    /// Concurrent column-major batch solve with caller-owned scratch. For
+    /// FP64, check a single batched triangular solve and refine only columns
+    /// above the requested tolerance. The factor and its statistics stay shared.
+    pub fn solve_batch_with_workspace(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        nrhs: usize,
+        ws: &mut SolveWorkspace,
+    ) -> Result<(), SolverError> {
+        self.solve_batch_with_metrics(rhs, out, nrhs, ws).map(drop)
+    }
+
+    // Shared handles publish solve metrics separately from their immutable
+    // factors. Report the two maxima independently across the batch.
+    fn solve_batch_with_metrics(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        nrhs: usize,
+        ws: &mut SolveWorkspace,
+    ) -> Result<(usize, f64), SolverError> {
+        let sym = self
+            .symbolic
+            .as_ref()
+            .ok_or_else(|| SolverError::InternalError("analyze() not called".into()))?;
+        let n = sym.n;
+        if n.checked_mul(nrhs) != Some(rhs.len()) || out.len() != rhs.len() {
+            return Err(SolverError::InvalidDimensions(
+                "batch solve length mismatch".into(),
+            ));
+        }
+        if self.numeric.is_none() && self.numeric_fp32.is_none() {
+            return Err(SolverError::InternalError("factor() not called".into()));
+        }
+        if rhs.is_empty() {
+            return Ok((0, 0.0));
+        }
+        // Validate the entire input before any output is written. If mixed
+        // refinement stalls, retry the batch with one shared FP64 factor.
+        numeric::multifrontal::validate_finite_values(rhs)?;
+        let temporary;
+        let num = if let Some(f32_fac) = self.numeric_fp32.as_ref() {
+            let mat = self.cached_matrix.as_ref().ok_or_else(|| {
+                SolverError::InternalError("missing matrix for mixed solve".into())
+            })?;
+            let mut steps = 0;
+            let mut worst = 0.0_f64;
+            let ok = rhs
+                .chunks_exact(n)
+                .zip(out.chunks_exact_mut(n))
+                .all(|(rhs, out)| {
+                    let converged = if self.opts.max_ir_steps > 0 {
+                        let (used, berr) = numeric::fp32::solve_with_ir_f32(
+                            mat, f32_fac, sym, rhs, out, &self.opts,
+                        );
+                        steps = steps.max(used);
+                        worst = worst.max(berr);
+                        numeric::fp32::fp32_ir_converged(berr, self.opts.ir_tol)
+                    } else {
+                        out.copy_from_slice(rhs);
+                        numeric::fp32::solve_in_place_f32(f32_fac, sym, out);
+                        true
+                    };
+                    converged && check_solution(rhs, out).is_ok()
+                });
+            if ok {
+                return Ok((steps, worst));
+            }
+            temporary =
+                numeric::multifrontal::factor_multifrontal(mat, sym, &self.opts, &self.pool)?;
+            &temporary
+        } else {
+            self.numeric.as_ref().unwrap()
+        };
+        let verify = self.opts.max_ir_steps > 0
+            || (num.stats.num_zero_pivots > 0 && self.opts.static_reg == 0.);
+        ws.try_reserve_solve(num, nrhs, verify)?;
+        if nrhs == 1 {
+            return self.solve_shared_fp64(sym, num, rhs, out, ws);
+        }
+        out.copy_from_slice(rhs);
+        numeric::solve::solve_batch_in_place_ws(num, sym, out, nrhs, ws);
+        if verify {
+            let mat = self.cached_matrix.as_ref().ok_or_else(|| {
+                SolverError::InternalError("missing matrix for batch refinement".into())
+            })?;
+            return Self::finish_batch(mat, &self.opts, num, sym, rhs, out, ws);
+        }
+        for (b, x) in rhs.chunks_exact(n).zip(out.chunks_exact(n)) {
+            check_solution(b, x)?;
+        }
+        Ok((0, 0.0))
     }
 
     /// Solve `A X = B` in-place for `nrhs` right-hand sides stored in column-major `n x nrhs`
@@ -742,19 +973,28 @@ impl NativeHslSolver {
             let n = sym.n;
             let mut need_fp64_fallback = false;
             if let Some(f32_fac) = self.numeric_fp32.as_mut() {
+                // Keep the original right-hand sides intact until all
+                // columns converge, so a failed trial can restart in FP64.
+                let trial = &mut self.solve_ws.batch_rhs;
+                trial.clear();
+                trial.try_reserve_exact(expected_len).map_err(|_| {
+                    SolverError::OutOfMemory("allocating mixed batch workspace".into())
+                })?;
                 if self.opts.max_ir_steps > 0
                     && let Some(mat) = self.cached_matrix.as_ref()
                 {
-                    let mut out_batch = vec![0.0f64; expected_len];
+                    trial.resize(expected_len, 0.);
                     let mut max_ir_steps_used = 0usize;
                     let mut max_berr = 0.0f64;
                     for k in 0..nrhs {
                         let rhs_k = &rhs_col_major[k * n..(k + 1) * n];
-                        let out_k = &mut out_batch[k * n..(k + 1) * n];
+                        let out_k = &mut trial[k * n..(k + 1) * n];
                         let (ir_steps, berr) = numeric::fp32::solve_with_ir_f32(
                             mat, f32_fac, sym, rhs_k, out_k, &self.opts,
                         );
-                        if !numeric::fp32::fp32_ir_converged(berr, self.opts.ir_tol) {
+                        if !numeric::fp32::fp32_ir_converged(berr, self.opts.ir_tol)
+                            || check_solution(rhs_k, out_k).is_err()
+                        {
                             need_fp64_fallback = true;
                             break;
                         }
@@ -764,34 +1004,41 @@ impl NativeHslSolver {
                         }
                     }
                     if !need_fp64_fallback {
-                        rhs_col_major.copy_from_slice(&out_batch);
-                        f32_fac.stats.ir_steps = max_ir_steps_used;
-                        f32_fac.stats.backward_error = max_berr;
-                        f32_fac.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+                        rhs_col_major.copy_from_slice(trial);
+                        f32_fac.data.stats.ir_steps = max_ir_steps_used;
+                        f32_fac.data.stats.backward_error = max_berr;
+                        f32_fac.data.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
                         return Ok(());
                     }
                 } else {
-                    for k in 0..nrhs {
-                        let col = &mut rhs_col_major[k * n..(k + 1) * n];
+                    trial.extend_from_slice(rhs_col_major);
+                    for col in trial.chunks_exact_mut(n) {
                         numeric::fp32::solve_in_place_f32(f32_fac, sym, col);
                     }
-                    f32_fac.stats.ir_steps = 0;
-                    f32_fac.stats.backward_error = 0.0;
-                    f32_fac.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-                    return Ok(());
+                    if rhs_col_major
+                        .chunks_exact(n)
+                        .zip(trial.chunks_exact(n))
+                        .all(|(b, x)| check_solution(b, x).is_ok())
+                    {
+                        rhs_col_major.copy_from_slice(trial);
+                        f32_fac.data.stats.ir_steps = 0;
+                        f32_fac.data.stats.backward_error = 0.0;
+                        f32_fac.data.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+                        return Ok(());
+                    }
+                    need_fp64_fallback = true;
                 }
             }
             if need_fp64_fallback {
                 let mat = self.cached_matrix.as_ref().ok_or_else(|| {
                     SolverError::InternalError("cached matrix unavailable for FP64 fallback".into())
                 })?;
-                let num64 = numeric::multifrontal::factor_multifrontal_reuse(
+                let num64 = numeric::multifrontal::factor_known_pattern(
                     mat,
                     sym,
                     &self.opts,
                     &self.pool,
                     &mut self.factor_recycle,
-                    true,
                     true,
                 )?;
                 self.numeric_fp32 = None;
@@ -809,10 +1056,26 @@ impl NativeHslSolver {
             numeric::solve::SolvePlan::build(num, sym, self.pool.num_threads())
         });
 
-        let zero_pivots = num.stats.num_zero_pivots;
-        let singular_rhs =
-            (zero_pivots > 0 && self.opts.static_reg == 0.0).then(|| rhs_col_major.to_vec());
-
+        let verify = self.opts.max_ir_steps > 0
+            || (num.stats.num_zero_pivots > 0 && self.opts.static_reg == 0.);
+        self.solve_ws.try_reserve_solve(num, nrhs, verify)?;
+        // Iterative refinement needs the original RHS. Reuse this buffer
+        // between calls. With refinement off only retain a zero-column flag.
+        let mut original = std::mem::take(&mut self.solve_ws.batch_rhs);
+        original.clear();
+        let size = if verify { expected_len } else { nrhs };
+        original.try_reserve_exact(size).map_err(|_| {
+            SolverError::OutOfMemory("allocating batch refinement workspace".into())
+        })?;
+        if verify {
+            original.extend_from_slice(rhs_col_major);
+        } else {
+            original.extend(
+                rhs_col_major
+                    .chunks_exact(sym.n)
+                    .map(|b| if b.iter().all(|&x| x == 0.) { 0. } else { 1. }),
+            );
+        }
         let t0 = std::time::Instant::now();
         numeric::solve::solve_batch_in_place_with_plan(
             num,
@@ -823,15 +1086,29 @@ impl NativeHslSolver {
             Some(plan),
             &mut self.solve_ws,
         );
-        num.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if let (Some(rhs), Some(mat)) = (singular_rhs, self.cached_matrix.as_ref()) {
-            for (x_k, rhs_k) in rhs_col_major
+        let outcome = if verify {
+            let mat = self.cached_matrix.as_ref().ok_or_else(|| {
+                SolverError::InternalError("missing matrix for batch refinement".into())
+            })?;
+            Self::finish_batch(
+                mat,
+                &self.opts,
+                num,
+                sym,
+                &original,
+                rhs_col_major,
+                &mut self.solve_ws,
+            )
+        } else {
+            rhs_col_major
                 .chunks_exact(sym.n)
-                .zip(rhs.chunks_exact(sym.n))
-            {
-                check_singular_solution(mat, x_k, rhs_k, zero_pivots)?;
-            }
-        }
+                .zip(&original)
+                .try_for_each(|(x, b)| check_solution(std::slice::from_ref(b), x))
+                .map(|_| (0, 0.0))
+        };
+        self.solve_ws.batch_rhs = original;
+        num.data.stats.solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+        (num.data.stats.ir_steps, num.data.stats.backward_error) = outcome?;
         Ok(())
     }
 
@@ -886,7 +1163,186 @@ mod tests {
         for ir in [0, 2] {
             let err = singular_solver(ir).solve(&[1.0, -1.0]).unwrap_err();
             assert_eq!(err, SolverError::SingularMatrix { zero_pivots: 1 });
+            assert_eq!(
+                singular_solver(ir)
+                    .solve_immutable(&[1.0, -1.0])
+                    .unwrap_err(),
+                err
+            );
         }
+    }
+
+    #[test]
+    fn original_matrix_norm_follows_numeric_factor_across_shared_solves() {
+        let a = SymCscMatrix::from_triplets(2, &[0], &[0], &[1e14]).unwrap();
+        let mut s = NativeHslSolver::new(SolverOptions {
+            num_threads: 1,
+            ..Default::default()
+        });
+        let mut ws = SolveWorkspace::new();
+        let mut out = [0.; 4];
+        s.factor(&a).unwrap();
+        s.solve_with_workspace(&[1e14, 0.], &mut out[..2], &mut ws)
+            .unwrap();
+        s.refactor_values(&[1.]).unwrap();
+        let bad = [1., 0., 1., 1.];
+        assert_eq!(
+            s.solve_batch_with_workspace(&bad, &mut out, 2, &mut ws),
+            Err(SolverError::SingularMatrix { zero_pivots: 1 })
+        );
+        // A public low-level call may deliberately use the factor as
+        // a preconditioner for some other input. It cannot change the
+        // original-matrix norm associated with this workspace.
+        let opts = SolverOptions {
+            max_ir_steps: 1,
+            ir_tol: 1.0,
+            ..Default::default()
+        };
+        let (_, err) = numeric::solve::solve_with_ir_ws(
+            &a,
+            s.numeric().unwrap(),
+            s.symbolic().unwrap(),
+            &[1., 0.],
+            &mut out[..2],
+            &opts,
+            &mut ws,
+        );
+        assert!(err > 0.99 && err < 1.);
+        assert_eq!(
+            s.solve_batch_with_workspace(&bad, &mut out, 2, &mut ws),
+            Err(SolverError::SingularMatrix { zero_pivots: 1 })
+        );
+    }
+
+    #[test]
+    fn large_finite_norms_do_not_hide_inconsistent_singular_rhs() {
+        let mat = SymCscMatrix::from_triplets(2, &[0], &[0], &[1e308]).unwrap();
+        let bad = [1e308, 1e307];
+        let good = [1e308, 0.];
+        let mut ax = [0.; 2];
+        let mut low = [0.; 2];
+        let x = [1., 0.];
+        let berr = numeric::solve::compute_backward_error(&mat, &x, &bad, &mut ax, mat.inf_norm());
+        let dd = numeric::solve::compute_backward_error_dd(
+            &mat,
+            &x,
+            &bad,
+            &mut ax,
+            &mut low,
+            mat.inf_norm(),
+            1e308,
+        );
+        assert!((berr - 0.05).abs() < 1e-15 && (dd - 0.05).abs() < 1e-15);
+
+        for max_ir_steps in [0, 2] {
+            let mut s = NativeHslSolver::new(SolverOptions {
+                num_threads: 1,
+                max_ir_steps,
+                ..Default::default()
+            });
+            assert_eq!(s.factor(&mat).unwrap().num_zero_pivots, 1);
+            let err = SolverError::SingularMatrix { zero_pivots: 1 };
+            assert!((s.solve(&good).unwrap()[0] - 1.).abs() < 1e-14);
+            assert_eq!(s.solve(&bad).unwrap_err(), err);
+            assert_eq!(s.solve_immutable(&bad).unwrap_err(), err);
+            let mut batch = [good[0], good[1], bad[0], bad[1]];
+            assert_eq!(s.solve_batch(&mut batch, 2).unwrap_err(), err);
+        }
+    }
+
+    #[test]
+    fn finite_backward_error_when_the_matrix_norm_itself_overflows() {
+        let a = SymCscMatrix::from_triplets(2, &[0, 1, 1], &[0, 0, 1], &[1e308, 1e308, -1e308])
+            .unwrap();
+        let mut ax = [0.; 2];
+        assert!(a.inf_norm().is_infinite());
+        for t in [1., 1e-200, 1e-308] {
+            let b = [5e307 * t, 1e308 * t];
+            let x = [0.5 * t, -0.5 * t];
+            let berr = numeric::solve::compute_backward_error(&a, &x, &b, &mut ax, a.inf_norm());
+            assert!((berr - 0.25).abs() < 1e-14, "{t} {berr}");
+        }
+    }
+
+    #[test]
+    fn solve_plan_recovers_after_a_delayed_front() {
+        // Dense independent subtrees share one separator. Only the first
+        // pivot loses its diagonal, with no possible local partner.
+        let b = 168;
+        let n = 12 * b + 1;
+        let mut a = SymCscMatrix {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+            values: Vec::new(),
+        };
+        for j in 0..n - 1 {
+            for i in j..(j / b + 1) * b {
+                a.row_idx.push(i);
+                a.values.push(if j == 0 {
+                    0.0
+                } else if i == j {
+                    4.0
+                } else {
+                    -0.001
+                });
+            }
+            a.row_idx.push(n - 1);
+            a.values.push(if j == 0 { 1.0 } else { 0.01 });
+            a.col_ptr.push(a.values.len());
+        }
+        a.row_idx.push(n - 1);
+        a.values.push(-2.0);
+        a.col_ptr.push(a.values.len());
+        let mut s = NativeHslSolver::new(SolverOptions {
+            num_threads: 2,
+            ordering: OrderingStrategy::Natural,
+            scaling: false,
+            ..Default::default()
+        });
+        let rhs = vec![1.0; n];
+        assert!(s.factor(&a).unwrap().num_delayed_pivots > 0);
+        s.solve(&rhs).unwrap();
+        a.values[0] = 4.0;
+        assert_eq!(s.refactor_values(&a.values).unwrap().num_delayed_pivots, 0);
+        let x = s.solve(&rhs).unwrap();
+        assert!(s.solve_plan.as_ref().unwrap().summary().0);
+        let mut ax = vec![0.0; n];
+        a.spmv(&x, &mut ax);
+        assert!(ax.into_iter().all(|v| (v - 1.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn solve_plan_survives_numeric_refactor_and_pivot_changes() {
+        let mut a = build_indef_tridiag(2000);
+        let mut s = NativeHslSolver::new(SolverOptions {
+            num_threads: 2,
+            ..Default::default()
+        });
+        let rhs = vec![1.0; a.n];
+        s.factor(&a).unwrap();
+        s.solve(&rhs).unwrap();
+        for i in 0..a.n {
+            a.values[a.col_ptr[i]] *= -1.5;
+        }
+        s.refactor_values(&a.values).unwrap();
+        assert!(
+            s.solve_plan
+                .as_ref()
+                .unwrap()
+                .matches_factor(s.numeric().unwrap())
+        );
+        let x = s.solve(&rhs).unwrap();
+        let mut y = vec![0.0; a.n];
+        a.spmv(&x, &mut y);
+        assert!(y.iter().all(|v| (v - 1.0).abs() < 1e-12));
+        s.factor(&a).unwrap();
+        assert!(
+            s.solve_plan
+                .as_ref()
+                .unwrap()
+                .matches_factor(s.numeric().unwrap())
+        );
     }
 
     #[test]
@@ -904,6 +1360,36 @@ mod tests {
         solver.solve_batch(&mut ok, 2).unwrap();
         let mut bad = [2.0, 2.0, 1.0, -1.0];
         assert!(solver.solve_batch(&mut bad, 2).is_err());
+    }
+
+    #[test]
+    fn batch_refines_a_cancelling_column_and_reports_the_error() {
+        let a = SymCscMatrix::from_lower_csc(2, vec![0, 2, 3], vec![0, 1, 1], vec![1e-8, 1., 1.])
+            .unwrap();
+        let mut s = NativeHslSolver::new(SolverOptions {
+            num_threads: 1,
+            scaling: false,
+            ordering: OrderingStrategy::Natural,
+            pivot_threshold: 1e-10,
+            ir_tol: 1e-14,
+            ..Default::default()
+        });
+        s.factor(&a).unwrap();
+        let rhs = [0., 0., 1.23456789012345, 0.2];
+        let mut x = rhs;
+        s.solve_batch(&mut x, 2).unwrap();
+        let stats = s.stats().unwrap();
+        assert!(stats.ir_steps > 0, "{stats:?} {x:?}");
+        assert!(stats.backward_error <= 1e-14);
+        assert_eq!(&x[..2], &[0., 0.]);
+        let mut b = [0.; 2];
+        a.spmv(&x[2..], &mut b);
+        assert!((b[0] - rhs[2]).abs() < 1e-14 && (b[1] - rhs[3]).abs() < 1e-14);
+        let mut ws = SolveWorkspace::new();
+        assert!(matches!(
+            ws.try_reserve_solve(s.numeric().unwrap(), usize::MAX, true),
+            Err(SolverError::OutOfMemory(_))
+        ));
     }
 
     #[test]
@@ -975,6 +1461,26 @@ mod tests {
         rhs_upgrade[0..n].fill(0.0);
         let mut x_expected = x_true.clone();
         x_expected[0..n].fill(0.0);
+
+        let mut ws = SolveWorkspace::new();
+        let mut output = vec![2.0; rhs_upgrade.len()];
+        let mut invalid = rhs_upgrade.clone();
+        invalid[n] = f64::NAN;
+        assert!(matches!(
+            solver2.solve_batch_with_workspace(&invalid, &mut output, nrhs, &mut ws),
+            Err(SolverError::NonFiniteInput(_))
+        ));
+        assert!(output.iter().all(|&x| x == 2.0));
+        solver2
+            .solve_batch_with_workspace(&rhs_upgrade, &mut output, nrhs, &mut ws)
+            .unwrap();
+        assert!(solver2.numeric_fp32.is_some() && solver2.numeric.is_none());
+        assert!(
+            output
+                .iter()
+                .zip(&x_expected)
+                .all(|(x, y)| (x - y).abs() < 1e-11)
+        );
 
         solver2.solve_batch(&mut rhs_upgrade, nrhs).unwrap();
         assert!(

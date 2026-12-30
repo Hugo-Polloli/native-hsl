@@ -921,7 +921,12 @@ pub mod ma27 {
                 match res {
                     Ok(nf) => {
                         let plan = if prev_zero_delays && nf.stats.num_delayed_pivots == 0 {
-                            bundle.cached_solve_plan.take()
+                            // This cache belongs to one immutable symbolic
+                            // analysis and only stores plans from undelayed factors.
+                            bundle
+                                .cached_solve_plan
+                                .take()
+                                .and_then(|mut plan| plan.rebind_undelayed(&nf).then_some(plan))
                         } else {
                             bundle.cached_solve_plan = None;
                             None
@@ -1560,8 +1565,8 @@ pub mod ma57 {
         FactorBufferRecycle, NumericFactor, factor_multifrontal_reuse,
     };
     use native_hsl::numeric::solve::{
-        SolvePlan, SolveWorkspace, compute_backward_error, solve_batch_in_place_with_plan,
-        solve_in_place_par_ws, solve_with_ir_par_ws,
+        SolvePlan, SolveWorkspace, compute_backward_error, solve_2x2_sym,
+        solve_batch_in_place_with_plan, solve_in_place_par_ws, solve_with_ir_par_ws,
     };
     use native_hsl::symbolic;
     use native_hsl::symbolic::assembly::SymbolicAnalysis;
@@ -1598,6 +1603,7 @@ pub mod ma57 {
         sym: Arc<SymbolicState>,
         factor: NumericFactor,
         matrix: SymCscMatrix,
+        a_inf: f64,
         opts: SolverOptions,
         solve_plan: OnceLock<SolvePlan>,
     }
@@ -1675,32 +1681,46 @@ pub mod ma57 {
             g
         }
 
-        fn take_overlapping(&mut self, owner_addr: usize, byte_len: usize) -> Option<Arc<T>> {
+        // A caller can resize a workspace in place or move it onto a
+        // previously used address. Keep the handle being moved alive while
+        // reclaiming every other slot that owned part of the destination.
+        fn reclaim(
+            &mut self,
+            owner_addr: usize,
+            byte_len: usize,
+            keep: Option<usize>,
+        ) -> Option<(usize, Arc<T>)> {
             let owner_end = owner_addr.saturating_add(byte_len.max(1));
             let mut first = None;
-            for slot in &mut self.slots {
-                if slot.value.is_some()
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                if Some(idx) != keep
                     && Self::ranges_overlap(slot.owner_addr, slot.owner_end, owner_addr, owner_end)
+                    && let Some(old) = slot.value.take()
                 {
                     slot.generation = 0;
                     slot.owner_addr = 0;
                     slot.owner_end = 0;
-                    let old = slot.value.take();
                     if first.is_none() {
-                        first = old;
+                        first = Some((idx, old));
                     }
                 }
             }
             first
         }
 
+        fn take_overlapping(&mut self, owner_addr: usize, byte_len: usize) -> Option<Arc<T>> {
+            self.reclaim(owner_addr, byte_len, None).map(|(_, old)| old)
+        }
+
         fn update_owner(&mut self, buf: &[i32], new_addr: usize, new_byte_len: usize) {
-            if let Some((idx, gen_val)) = self.decode_handle(buf) {
+            if let Some((idx, gen_val)) = self.decode_handle(buf)
+                && self.slots[idx].generation == gen_val
+                && self.slots[idx].value.is_some()
+            {
+                self.reclaim(new_addr, new_byte_len, Some(idx));
                 let slot = &mut self.slots[idx];
-                if slot.value.is_some() && slot.generation == gen_val {
-                    slot.owner_addr = new_addr;
-                    slot.owner_end = new_addr.saturating_add(new_byte_len.max(1));
-                }
+                slot.owner_addr = new_addr;
+                slot.owner_end = new_addr.saturating_add(new_byte_len.max(1));
             }
         }
 
@@ -1708,36 +1728,7 @@ pub mod ma57 {
             self.tick = self.tick.wrapping_add(1);
             let now = self.tick;
             let owner_end = owner_addr.saturating_add(byte_len.max(1));
-
-            // Reclaim any live slots whose backing memory overlaps this caller buffer
-            // (re-analysis/re-factorization or OS-reused heap memory after a prior IPOPT solve).
-            let mut reclaimed_idx: Option<usize> = None;
-            for (idx, slot) in self.slots.iter_mut().enumerate() {
-                if slot.value.is_some()
-                    && Self::ranges_overlap(slot.owner_addr, slot.owner_end, owner_addr, owner_end)
-                {
-                    slot.generation = 0;
-                    slot.owner_addr = 0;
-                    slot.owner_end = 0;
-                    slot.value = None;
-                    if reclaimed_idx.is_none() {
-                        reclaimed_idx = Some(idx);
-                    }
-                }
-            }
-
-            let target_slot = reclaimed_idx.or_else(|| {
-                if let Some((idx, gen_val)) = self.decode_handle(buf) {
-                    let slot = &self.slots[idx];
-                    if slot.value.is_some()
-                        && slot.generation == gen_val
-                        && slot.owner_addr == owner_addr
-                    {
-                        return Some(idx);
-                    }
-                }
-                None
-            });
+            let target_slot = self.reclaim(owner_addr, byte_len, None).map(|(idx, _)| idx);
 
             let slot_idx = match target_slot {
                 Some(idx) => idx,
@@ -1789,6 +1780,25 @@ pub mod ma57 {
                 None
             }
         }
+    }
+
+    #[test]
+    fn ma57_workspace_move_reclaims_only_overlapping_owners() {
+        let mut reg = HandleRegistry::new(FAC_MAGIC);
+        let mut moved = [0; 4];
+        let mut stale = [0; 4];
+        let mut neighbor = [0; 4];
+        reg.insert(&mut moved, 100, 32, Arc::new(1));
+        reg.insert(&mut stale, 140, 32, Arc::new(2));
+        reg.insert(&mut neighbor, 172, 32, Arc::new(3));
+        reg.update_owner(&moved, 112, 60);
+        assert_eq!(reg.get(&moved).as_deref(), Some(&1));
+        assert!(reg.get(&stale).is_none());
+        assert_eq!(reg.get(&neighbor).as_deref(), Some(&3));
+        // Reusing the retired header cannot evict the live factor.
+        reg.update_owner(&stale, 112, 60);
+        assert_eq!(reg.take_overlapping(112, 60).as_deref(), Some(&1));
+        assert!(reg.get(&moved).is_none());
     }
 
     static SYM_REGISTRY: OnceLock<Mutex<HandleRegistry<SymbolicState>>> = OnceLock::new();
@@ -1844,26 +1854,6 @@ pub mod ma57 {
             4 => OrderingStrategy::NestedDissection,
             _ => OrderingStrategy::Auto,
         }
-    }
-
-    #[inline]
-    fn solve_2x2_sym(d11: f64, d21: f64, d22: f64, z1: f64, z2: f64) -> (f64, f64) {
-        let s = d11.abs().max(d21.abs()).max(d22.abs());
-        if s == 0.0 || !s.is_finite() {
-            return (0.0, 0.0);
-        }
-        let a11 = d11 / s;
-        let a21 = d21 / s;
-        let a22 = d22 / s;
-        let det = a11 * a22 - a21 * a21;
-        if det == 0.0 || !det.is_finite() {
-            return (0.0, 0.0);
-        }
-        let b1 = z1 / s;
-        let b2 = z2 / s;
-        let w1 = (a22 * b1 - a21 * b2) / det;
-        let w2 = (a11 * b2 - a21 * b1) / det;
-        (w1, w2)
     }
 
     #[inline]
@@ -2601,7 +2591,12 @@ pub mod ma57 {
                     }
                 };
                 let plan = if prev_zero_delays && fac.stats.num_delayed_pivots == 0 {
-                    bundle.cached_solve_plan.take()
+                    // This cache belongs to one immutable symbolic
+                    // analysis and only stores plans from undelayed factors.
+                    bundle
+                        .cached_solve_plan
+                        .take()
+                        .and_then(|mut plan| plan.rebind_undelayed(&fac).then_some(plan))
                 } else {
                     bundle.cached_solve_plan = None;
                     None
@@ -2610,24 +2605,7 @@ pub mod ma57 {
                 if bundle.solve_ws.row_sums.len() < mat.n {
                     bundle.solve_ws.row_sums.resize(mat.n, 0.0);
                 }
-                let rs = &mut bundle.solve_ws.row_sums[..mat.n];
-                rs.fill(0.0);
-                for j in 0..mat.n {
-                    let mut k = mat.col_ptr[j];
-                    let end = mat.col_ptr[j + 1];
-                    let mut col_sum = 0.0f64;
-                    if k < end && mat.row_idx[k] == j {
-                        col_sum += mat.values[k].abs();
-                        k += 1;
-                    }
-                    for idx in k..end {
-                        let av = mat.values[idx].abs();
-                        col_sum += av;
-                        rs[mat.row_idx[idx]] += av;
-                    }
-                    rs[j] += col_sum;
-                }
-                let a_inf = rs.iter().copied().fold(0.0f64, f64::max);
+                let a_inf = mat.inf_norm_with_buf(&mut bundle.solve_ws.row_sums);
                 (fac, plan, a_inf)
             };
 
@@ -2655,6 +2633,7 @@ pub mod ma57 {
                 sym: Arc::clone(&sym_state),
                 factor,
                 matrix: mat,
+                a_inf,
                 opts,
                 solve_plan,
             });
@@ -3010,7 +2989,7 @@ pub mod ma57 {
             );
 
             ws.ensure_ir(n_usize, num_state.factor.stats.max_front_size.max(1));
-            let a_inf = num_state.matrix.inf_norm();
+            let a_inf = num_state.a_inf;
             let final_berr = compute_backward_error(
                 &num_state.matrix,
                 x_slice,
@@ -3078,9 +3057,9 @@ pub mod ma57 {
                         unsafe { set_info_err(info, -1, 0) };
                         return;
                     }
-                    let src = unsafe { std::slice::from_raw_parts(fact, lf as usize) };
-                    let dst = unsafe { std::slice::from_raw_parts_mut(newfac, ln as usize) };
-                    dst[..lf as usize].copy_from_slice(src);
+                    // Workspaces may overlap after a resize. Avoid forming
+                    // aliased slices or reading uninitialized spare capacity.
+                    unsafe { std::ptr::copy(fact, newfac, lf as usize) };
                 }
             } else {
                 if lifact.is_null() || linew.is_null() {
@@ -3098,13 +3077,12 @@ pub mod ma57 {
                         unsafe { set_info_err(info, -1, 0) };
                         return;
                     }
-                    let src = unsafe { std::slice::from_raw_parts(ifact, lif as usize) };
-                    let dst = unsafe { std::slice::from_raw_parts_mut(newifc, lin as usize) };
-                    dst[..lif as usize].copy_from_slice(src);
+                    unsafe { std::ptr::copy(ifact, newifc, lif as usize) };
                     if lif >= 4 {
                         let new_bytes = (lin as usize).saturating_mul(std::mem::size_of::<c_int>());
                         let mut reg = fac_registry().lock().unwrap_or_else(|e| e.into_inner());
-                        reg.update_owner(&dst[..4], newifc as usize, new_bytes);
+                        let header = unsafe { std::slice::from_raw_parts(newifc, 4) };
+                        reg.update_owner(header, newifc as usize, new_bytes);
                     }
                 }
             }

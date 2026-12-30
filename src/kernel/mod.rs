@@ -2,14 +2,47 @@
 
 pub mod dense_ldlt;
 pub mod gemm_avx512;
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod gemm_neon;
+pub(crate) mod pair;
 
 use std::sync::OnceLock;
+
+/// Unbiased exponent of a finite value, including subnormals.
+/// A zero returns a sentinel smaller than any nonzero product exponent.
+#[inline]
+pub(crate) fn exponent(x: f64) -> i32 {
+    // The subnormal mantissa can have up to 52 additional leading zeros.
+    let bits = x.abs().to_bits();
+    let raw = ((bits >> 52) & 0x7ff) as i32;
+    if raw != 0 {
+        raw - 1023
+    } else if bits == 0 {
+        -4096
+    } else {
+        bits.ilog2() as i32 - 1074
+    }
+}
+
+#[inline]
+pub(crate) fn power_of_two(e: i32) -> f64 {
+    debug_assert!(e <= 1023);
+    if e >= -1022 {
+        f64::from_bits(((e + 1023) as u64) << 52)
+    } else if e >= -1074 {
+        f64::from_bits(1u64 << (e + 1074))
+    } else {
+        0.0
+    }
+}
 
 /// Active SIMD instruction set level detected at runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimdLevel {
     Avx512,
     Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
     Scalar,
 }
 
@@ -38,6 +71,10 @@ fn detect_simd_level() -> SimdLevel {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return SimdLevel::Neon;
+        }
         SimdLevel::Scalar
     }
 }

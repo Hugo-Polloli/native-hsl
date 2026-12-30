@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 
+# CMake's project version must be numeric. Keep the prerelease suffix for pkg-config.
+set(NATIVE_HSL_VERSION "2.0.0-alpha.1")
+string(REGEX MATCH "^[0-9]+[.][0-9]+[.][0-9]+" NATIVE_HSL_VERSION_CORE "${NATIVE_HSL_VERSION}")
 project(NativeHSL
-    VERSION 1.0.1
+    VERSION ${NATIVE_HSL_VERSION_CORE}
     DESCRIPTION "C++20 RAII wrapper and Eigen3 SparseSolverBase adapter for native-hsl"
     LANGUAGES CXX
 )

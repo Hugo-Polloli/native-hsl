@@ -25,7 +25,9 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use super::gemm_avx512::{gemm_nt_lower_sub, gemm_nt_lower_sub_par, gemm_nt_rect_sub};
+use super::gemm_avx512::{
+    dispatch_rect_raw, gemm_nt_lower_sub, gemm_nt_lower_sub_par, gemm_nt_rect_sub,
+};
 use super::{SimdLevel, active_simd_level};
 use crate::PivotStrategy;
 use crate::parallel::dag_pool::DagThreadPool;
@@ -52,7 +54,8 @@ pub(crate) struct SmallFrontStats {
 pub(crate) struct PivotHintRef<'a> {
     /// Local column order (`len == 0` means identity `0..n_elim_target`, else permutation of `0..n_elim_target`).
     pub col_order: &'a [u16],
-    /// Expected pivot types (`1`, `2`, `-2`) in elimination order (`len == n_elim_target`).
+    /// Expected pivot types (`1`, `2`, `-2`) in elimination order. A zero
+    /// ends replay and resumes ordinary pivoting on the remaining columns.
     pub pivot_type: &'a [i8],
 }
 
@@ -2165,12 +2168,24 @@ fn store_2x2_cols(
     w1: &mut [f64],
     l0: &mut [f64],
     l1: &mut [f64],
-    inv_s: f64,
-    d_s11: f64,
-    d_s21: f64,
-    d_s22: f64,
+    blk: Scaled2x2,
 ) {
     let len = src1.len();
+    if blk.delicate {
+        for i in 0..len {
+            w0[i] = src1[i];
+            w1[i] = src2[i];
+            (l0[i], l1[i]) = blk.multipliers(src1[i], src2[i]);
+        }
+        return;
+    }
+    let Scaled2x2 {
+        inv_s,
+        d_s11,
+        d_s21,
+        d_s22,
+        ..
+    } = blk;
     #[cfg(target_arch = "x86_64")]
     if level == SimdLevel::Avx512 && len >= 8 {
         unsafe {
@@ -2438,7 +2453,12 @@ pub(crate) fn pivot_tol_diag(eff_tol: f64, cancel_scale: f64, gamma_k: f64) -> f
 
 #[inline(always)]
 fn pivot_tol_pair(eff_tol: f64, cancel_scale: f64, gamma_p: f64, gamma_q: f64) -> f64 {
-    let c = cancel_scale * (gamma_p * gamma_q).sqrt();
+    let product = gamma_p * gamma_q;
+    let c = if product.is_normal() {
+        cancel_scale * product.sqrt()
+    } else {
+        (cancel_scale * gamma_p.sqrt()) * gamma_q.sqrt()
+    };
     if c > eff_tol && c.is_finite() {
         c
     } else {
@@ -2579,6 +2599,82 @@ fn passes_1x1_for_strategy(
     }
 }
 
+// Test the same scaled 2x2 block in the cheap partner screen and
+// the full APTP check. If two products nearly cancel, normalizing by
+// an arbitrary peak already perturbs the block before forming det.
+struct PairTrial {
+    scale: f64,
+    inv_s: f64,
+    s11: f64,
+    s21: f64,
+    s22: f64,
+    s_det: f64,
+    delicate: bool,
+}
+
+impl PairTrial {
+    #[inline]
+    fn new(d11: f64, d21: f64, d22: f64, eff_tol: f64, tol_p: f64, tol_q: f64) -> Option<Self> {
+        if !d11.is_finite() || !d21.is_finite() || !d22.is_finite() {
+            return None;
+        }
+        let peak = d11.abs().max(d21.abs()).max(d22.abs());
+        if peak == 0. {
+            return None;
+        }
+        let mut scale = peak.max(f64::MIN_POSITIVE);
+        let mut inv_s = 1. / scale;
+        let (mut s11, mut s21, mut s22) = (d11 * inv_s, d21 * inv_s, d22 * inv_s);
+        let mut s_det = s11 * s22 - s21 * s21;
+        let delicate = s_det.abs() <= (1. / 256.) * (s21 * s21);
+        if delicate {
+            scale = super::pair::row_scale(peak);
+            inv_s = 1. / scale;
+            (s11, s21, s22) = (d11 * inv_s, d21 * inv_s, d22 * inv_s);
+            s_det = super::pair::difference(s11, s22, s21, s21);
+        }
+        let det = s_det.abs();
+        // Keep saddle blocks with a zero diagonal. Reject catastrophic
+        // cancellation and respect both the absolute and row-wise floors.
+        if det == 0.
+            || !det.is_finite()
+            || scale * det.sqrt() <= eff_tol
+            || det <= 1e-13 * (s11 * s22).abs().min(s21 * s21)
+        {
+            return None;
+        }
+        let floor = (tol_p * s22.abs()).max(tol_q * s11.abs());
+        if floor > 0. && scale * det <= floor {
+            return None;
+        }
+        Some(Self {
+            scale,
+            inv_s,
+            s11,
+            s21,
+            s22,
+            s_det,
+            delicate,
+        })
+    }
+
+    /// The Duff-Reid criterion is u * required <= available. For
+    /// very large or subnormal pivots compare in scaled coordinates.
+    #[inline]
+    fn margin(&self, gp: f64, gq: f64) -> (f64, f64) {
+        let det = self.s_det.abs();
+        let available = self.scale * det;
+        let (p, q, available) = if available.is_normal() && gp.max(gq) < f64::MAX * 0.25 {
+            (gp, gq, available)
+        } else {
+            (gp * self.inv_s, gq * self.inv_s, det)
+        };
+        let a = self.s22.abs() * p + self.s21.abs() * q;
+        let b = self.s21.abs() * p + self.s11.abs() * q;
+        (available, a.max(b))
+    }
+}
+
 /// Scalar Duff-Reid margin estimator used for O(1) doomed-partner pruning in KKT cached mode.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -2592,47 +2688,12 @@ fn dr_margin_scalar(
     tol_p: f64,
     tol_q: f64,
 ) -> Option<f64> {
-    if !d11.is_finite()
-        || !d21.is_finite()
-        || !d22.is_finite()
-        || !gamma_p.is_finite()
-        || !gamma_q.is_finite()
-    {
+    if !gamma_p.is_finite() || !gamma_q.is_finite() {
         return None;
     }
-    let scale = d11.abs().max(d21.abs()).max(d22.abs());
-    if scale == 0.0 || !scale.is_finite() {
-        return None;
-    }
-    let inv_s = 1.0 / scale;
-    let s11 = d11 * inv_s;
-    let s21 = d21 * inv_s;
-    let s22 = d22 * inv_s;
-    let s_det = s11 * s22 - s21 * s21;
-    let abs_s_det = s_det.abs();
-    if abs_s_det == 0.0 || !abs_s_det.is_finite() {
-        return None;
-    }
-    if scale * abs_s_det.sqrt() <= eff_tol {
-        return None;
-    }
-    let det_floor = (tol_p * s22.abs()).max(tol_q * s11.abs());
-    if scale * abs_s_det <= det_floor {
-        return None;
-    }
-    let cancel_ref = (s11 * s22).abs().min(s21 * s21);
-    if abs_s_det <= 1e-13 * cancel_ref {
-        return None;
-    }
-    let rhs = scale * abs_s_det;
-    let req1 = s22.abs() * gamma_p + s21.abs() * gamma_q;
-    let req2 = s21.abs() * gamma_p + s11.abs() * gamma_q;
-    let denom = req1.max(req2);
-    if denom == 0.0 {
-        Some(1.0)
-    } else {
-        Some(rhs / denom)
-    }
+    let trial = PairTrial::new(d11, d21, d22, eff_tol, tol_p, tol_q)?;
+    let (rhs, denom) = trial.margin(gamma_p, gamma_q);
+    Some(if denom == 0. { 1. } else { rhs / denom })
 }
 
 /// Precomputed scale-invariant 2x2 pivot block parameters.
@@ -2646,6 +2707,32 @@ struct Scaled2x2 {
     d_s11: f64,
     d_s21: f64,
     d_s22: f64,
+    delicate: bool,
+}
+
+impl Scaled2x2 {
+    // Dividing the coefficients by det before subtracting can corrupt
+    // both multipliers of an almost rank-one pair. Compute the two
+    // numerators accurately, then divide. APTP and commit must agree.
+    #[inline]
+    fn multipliers(self, w1: f64, w2: f64) -> (f64, f64) {
+        let u = w1 * self.inv_s;
+        let v = w2 * self.inv_s;
+        if self.delicate {
+            let a = self.d11 * self.inv_s;
+            let b = self.d21 * self.inv_s;
+            let d = self.d22 * self.inv_s;
+            (
+                super::pair::difference(d, u, b, v) / self.s_det,
+                super::pair::difference(a, v, b, u) / self.s_det,
+            )
+        } else {
+            (
+                self.d_s22 * u - self.d_s21 * v,
+                self.d_s11 * v - self.d_s21 * u,
+            )
+        }
+    }
 }
 
 /// Evaluates whether the 2x2 block `(p, q)` is nonsingular, free of catastrophic cancellation,
@@ -2668,52 +2755,23 @@ fn evaluate_2x2_pivot(
     verify_aposteriori: bool,
 ) -> Option<Scaled2x2> {
     let d11 = col_p[p];
-    let d21 = 0.5 * (col_p[q] + col_q[p]);
+    let d21 = col_p[q].midpoint(col_q[p]);
     let d22 = col_q[q];
 
-    if !d11.is_finite() || !d21.is_finite() || !d22.is_finite() {
-        return None;
-    }
-
-    let scale = d11.abs().max(d21.abs()).max(d22.abs());
-    if scale == 0.0 || !scale.is_finite() {
-        return None;
-    }
-
-    let inv_s = 1.0 / scale;
-    let s11 = d11 * inv_s;
-    let s21 = d21 * inv_s;
-    let s22 = d22 * inv_s;
-    let s_det = s11 * s22 - s21 * s21;
-    let abs_s_det = s_det.abs();
-
-    if abs_s_det == 0.0 || !abs_s_det.is_finite() {
-        return None;
-    }
-
-    // Overflow-free equivalent of `|det| > eff_tol^2`: `scale * sqrt(|s_det|) > eff_tol`.
-    if scale * abs_s_det.sqrt() <= eff_tol {
-        return None;
-    }
-
-    // Per-pivot cancellation floor for 2x2 blocks: rejects numerically rank-1 blocks whose
-    // smaller eigenvalue lies inside the diagonal cancellation noise floor.
-    let det_floor = (tol_p * s22.abs()).max(tol_q * s11.abs());
-    if scale * abs_s_det <= det_floor {
-        return None;
-    }
-
-    // Guard against catastrophic cancellation in `s11 * s22 - s21^2` (using `.min` so valid
-    // saddle-point blocks like `[[1e8, 1], [1, 0]]` with `s11 * s22 == 0` are never rejected).
-    let cancel_ref = (s11 * s22).abs().min(s21 * s21);
-    if abs_s_det <= 1e-13 * cancel_ref {
-        return None;
-    }
-
-    let d_s11 = s11 / s_det;
-    let d_s21 = s21 / s_det;
-    let d_s22 = s22 / s_det;
-    if !d_s11.is_finite() || !d_s21.is_finite() || !d_s22.is_finite() {
+    let trial = PairTrial::new(d11, d21, d22, eff_tol, tol_p, tol_q)?;
+    let s_det = trial.s_det;
+    let blk = Scaled2x2 {
+        d11,
+        d21,
+        d22,
+        inv_s: trial.inv_s,
+        s_det,
+        d_s11: trial.s11 / s_det,
+        d_s21: trial.s21 / s_det,
+        d_s22: trial.s22 / s_det,
+        delicate: trial.delicate,
+    };
+    if !blk.d_s11.is_finite() || !blk.d_s21.is_finite() || !blk.d_s22.is_finite() {
         return None;
     }
 
@@ -2724,13 +2782,8 @@ fn evaluate_2x2_pivot(
             return None;
         }
 
-        // Scale-invariant Duff-Reid 2x2 threshold:
-        // u * (|s22| * gamma_p + |s21| * gamma_q) <= scale * |s_det|
-        // u * (|s21| * gamma_p + |s11| * gamma_q) <= scale * |s_det|
-        let rhs = scale * abs_s_det;
-        let lhs1 = u * (s22.abs() * gamma_p + s21.abs() * gamma_q);
-        let lhs2 = u * (s21.abs() * gamma_p + s11.abs() * gamma_q);
-        let dr_ok = lhs1 <= rhs && lhs2 <= rhs;
+        let (rhs, required) = trial.margin(gamma_p, gamma_q);
+        let dr_ok = u * required <= rhs;
 
         if verify_aposteriori {
             // True APTP: Duff-Reid implies |L| <= 1/u by triangle inequality whenever gamma_p/q
@@ -2742,10 +2795,7 @@ fn evaluate_2x2_pivot(
                     if r == p || r == q {
                         continue;
                     }
-                    let sw1 = col_p[r] * inv_s;
-                    let sw2 = col_q[r] * inv_s;
-                    let l1 = d_s22 * sw1 - d_s21 * sw2;
-                    let l2 = -d_s21 * sw1 + d_s11 * sw2;
+                    let (l1, l2) = blk.multipliers(col_p[r], col_q[r]);
                     if !l1.is_finite() || !l2.is_finite() || l1.abs() > max_l || l2.abs() > max_l {
                         return None;
                     }
@@ -2756,16 +2806,7 @@ fn evaluate_2x2_pivot(
         }
     }
 
-    Some(Scaled2x2 {
-        d11,
-        d21,
-        d22,
-        inv_s,
-        s_det,
-        d_s11,
-        d_s21,
-        d_s22,
-    })
+    Some(blk)
 }
 
 // ============================================================================
@@ -2802,62 +2843,8 @@ unsafe fn gemm_rect_l3_chunked(
     }
 }
 
-/// Stack-allocated equal-area triangular column slab boundaries (zero heap allocation).
-struct DenseSlabBounds {
-    data: [usize; 65],
-    len: usize,
-}
-
-impl DenseSlabBounds {
-    fn compute(m: usize, target_slabs: usize) -> Self {
-        let mut out = Self {
-            data: [0; 65],
-            len: 0,
-        };
-        if m == 0 {
-            out.data[0] = 0;
-            out.len = 1;
-            return out;
-        }
-        let slabs = target_slabs.clamp(1, m.min(64));
-        if slabs == 1 {
-            out.data[0] = 0;
-            out.data[1] = m;
-            out.len = 2;
-            return out;
-        }
-
-        let total = (m as f64) * ((m + 1) as f64) * 0.5;
-        let b = (2 * m + 1) as f64;
-        let b2 = b * b;
-
-        out.data[0] = 0;
-        let mut len = 1usize;
-        let mut prev = 0usize;
-
-        for t in 1..slabs {
-            let target_area = total * (t as f64) / (slabs as f64);
-            let disc = (b2 - 8.0 * target_area).max(0.0);
-            let j = ((b - disc.sqrt()) * 0.5).round() as usize;
-            let j = j.clamp(prev, m);
-            if j > prev && j < m {
-                out.data[len] = j;
-                len += 1;
-                prev = j;
-            }
-        }
-        if out.data[len - 1] != m {
-            out.data[len] = m;
-            len += 1;
-        }
-        out.len = len;
-        out
-    }
-}
-
-/// Applies the trailing lower-triangular Schur complement update `C_lower <- C_lower - A * B^T`
-/// using top-level shared-pack `gemm_nt_lower_sub_par` (for deferred roots) or deadlock-free
-/// idle-aware `parallel_for_nested` equal-area column slabs (for non-root fronts inside `execute_dag`).
+/// Share one packed pair of panels for an entire Schur update. The pool
+/// lets idle DAG workers help an inner update and runs deeper calls inline.
 #[allow(clippy::too_many_arguments)]
 fn trailing_schur_update_opt(
     m: usize,
@@ -2881,54 +2868,13 @@ fn trailing_schur_update_opt(
         && work_ok
         && pool.num_threads() > 1
     {
-        if !is_nested {
+        if !is_nested
+            || m >= 1024
+            || (m >= 512 && k >= PARALLEL_K_THRESHOLD)
+            || pool.has_idle_workers()
+        {
             gemm_nt_lower_sub_par(m, k, a, lda, b, ldb, c, ldc, pool);
             return;
-        }
-
-        if m >= 1024 || (m >= 512 && k >= PARALLEL_K_THRESHOLD) || pool.has_idle_workers() {
-            let slabs_mult = if m >= 3072 { 4 } else { 2 };
-            let target_slabs = (pool.num_threads() * slabs_mult).min(m / 48).clamp(2, 64);
-            let bounds = DenseSlabBounds::compute(m, target_slabs);
-            let num_tasks = bounds.len - 1;
-            if num_tasks >= 2 {
-                let c_ptr = SyncMutPtr(c.as_mut_ptr());
-                pool.parallel_for_nested(num_tasks, |t| {
-                    let j0 = bounds.data[t];
-                    let j1 = bounds.data[t + 1];
-                    let mut s0 = j0;
-                    while s0 < j1 {
-                        let s1 = (s0 + MAX_SLAB_WIDTH).min(j1);
-                        let w = s1 - s0;
-                        // SAFETY: Distinct `t` owns strictly disjoint column ranges `[j0..j1)`
-                        // in the lower triangle of `c`.
-                        unsafe {
-                            let diag_len = (w - 1) * ldc + w;
-                            let c_diag = std::slice::from_raw_parts_mut(
-                                c_ptr.as_ptr().add(s0 * ldc + s0),
-                                diag_len,
-                            );
-                            gemm_nt_lower_sub(w, k, &a[s0..], lda, &b[s0..], ldb, c_diag, ldc);
-                            if s1 < m {
-                                let rm = m - s1;
-                                gemm_rect_l3_chunked(
-                                    rm,
-                                    w,
-                                    k,
-                                    &a[s1..],
-                                    lda,
-                                    &b[s0..],
-                                    ldb,
-                                    c_ptr.as_ptr().add(s0 * ldc + s1),
-                                    ldc,
-                                );
-                            }
-                        }
-                        s0 = s1;
-                    }
-                });
-                return;
-            }
         }
     }
 
@@ -2970,7 +2916,7 @@ fn trailing_schur_update_opt(
 // Small-Front Zero-Alloc Stack-Backed Micro-Factorizer (`ld <= SMALL_FAST_MAX`)
 // ============================================================================
 
-/// Tight 4-column unrolled AVX-512F (zero `avx512dq`) / scalar lower-triangular rank-1 update:
+/// Lower triangular rank-one update.
 /// `C[i, j] -= l[i] * w[j]` for `0 <= j <= i < m`.
 #[inline]
 fn small_rank1_lower(m: usize, l: &[f64], w: &[f64], c: &mut [f64], ldc: usize, simd: SimdLevel) {
@@ -2980,7 +2926,15 @@ fn small_rank1_lower(m: usize, l: &[f64], w: &[f64], c: &mut [f64], ldc: usize, 
     #[cfg(target_arch = "x86_64")]
     if simd == SimdLevel::Avx512 {
         unsafe {
-            small_rank1_lower_avx512(m, l.as_ptr(), w.as_ptr(), c.as_mut_ptr(), ldc);
+            small_rank_avx512::<false>(
+                m,
+                l.as_ptr(),
+                l.as_ptr(),
+                w.as_ptr(),
+                w.as_ptr(),
+                c.as_mut_ptr(),
+                ldc,
+            );
         }
         return;
     }
@@ -3003,107 +2957,84 @@ fn small_rank1_lower(m: usize, l: &[f64], w: &[f64], c: &mut [f64], ldc: usize, 
 }
 
 #[cfg(target_arch = "x86_64")]
+// Share each eight-row slice of L across all columns of its strip.
+// Work up from the bottom. This leaves only the small top triangle
+// masked at both ends. The fixed eight diagonal masks are unrolled.
+// The caller supplies m values per active input and m columns of C
+// with leading dimension ldc >= m. Only the lower triangle is read
+// and written. The second input pair is unused for rank one.
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn small_rank1_lower_avx512(
+unsafe fn small_rank_avx512<const TWO: bool>(
     m: usize,
-    l: *const f64,
-    w: *const f64,
+    l0: *const f64,
+    l1: *const f64,
+    w0: *const f64,
+    w1: *const f64,
     c: *mut f64,
     ldc: usize,
 ) {
     use std::arch::x86_64::*;
-
     unsafe {
-        let mut j = 0usize;
-        while j + 4 <= m {
-            let w0 = *w.add(j);
-            let w1 = *w.add(j + 1);
-            let w2 = *w.add(j + 2);
-            let w3 = *w.add(j + 3);
-            let c0 = c.add(j * ldc);
-            let c1 = c.add((j + 1) * ldc);
-            let c2 = c.add((j + 2) * ldc);
-            let c3 = c.add((j + 3) * ldc);
-
-            // Top 3x3 strictly above row j+3 (6 scalar FMAs).
-            let l0 = *l.add(j);
-            let l1 = *l.add(j + 1);
-            let l2 = *l.add(j + 2);
-            *c0.add(j) = (-l0).mul_add(w0, *c0.add(j));
-            *c0.add(j + 1) = (-l1).mul_add(w0, *c0.add(j + 1));
-            *c0.add(j + 2) = (-l2).mul_add(w0, *c0.add(j + 2));
-            *c1.add(j + 1) = (-l1).mul_add(w1, *c1.add(j + 1));
-            *c1.add(j + 2) = (-l2).mul_add(w1, *c1.add(j + 2));
-            *c2.add(j + 2) = (-l2).mul_add(w2, *c2.add(j + 2));
-
-            let vw0 = _mm512_set1_pd(w0);
-            let vw1 = _mm512_set1_pd(w1);
-            let vw2 = _mm512_set1_pd(w2);
-            let vw3 = _mm512_set1_pd(w3);
-
-            let mut i = j + 3;
-            while i + 8 <= m {
-                let lv = _mm512_loadu_pd(l.add(i));
-                _mm512_storeu_pd(
-                    c0.add(i),
-                    _mm512_fnmadd_pd(lv, vw0, _mm512_loadu_pd(c0.add(i))),
-                );
-                _mm512_storeu_pd(
-                    c1.add(i),
-                    _mm512_fnmadd_pd(lv, vw1, _mm512_loadu_pd(c1.add(i))),
-                );
-                _mm512_storeu_pd(
-                    c2.add(i),
-                    _mm512_fnmadd_pd(lv, vw2, _mm512_loadu_pd(c2.add(i))),
-                );
-                _mm512_storeu_pd(
-                    c3.add(i),
-                    _mm512_fnmadd_pd(lv, vw3, _mm512_loadu_pd(c3.add(i))),
-                );
-                i += 8;
+        let mut end = m;
+        while end >= 8 {
+            let start = end - 8;
+            let x = _mm512_loadu_pd(l0.add(start));
+            let y = if TWO {
+                _mm512_loadu_pd(l1.add(start))
+            } else {
+                x
+            };
+            for j in 0..start {
+                let p = c.add(start + j * ldc);
+                let z = _mm512_fnmadd_pd(x, _mm512_set1_pd(*w0.add(j)), _mm512_loadu_pd(p));
+                let out = if TWO {
+                    _mm512_fnmadd_pd(y, _mm512_set1_pd(*w1.add(j)), z)
+                } else {
+                    z
+                };
+                _mm512_storeu_pd(p, out);
             }
-            if i < m {
-                let mask: __mmask8 = ((1u32 << (m - i)) - 1) as __mmask8;
-                let lv = _mm512_maskz_loadu_pd(mask, l.add(i));
-                _mm512_mask_storeu_pd(
-                    c0.add(i),
-                    mask,
-                    _mm512_fnmadd_pd(lv, vw0, _mm512_maskz_loadu_pd(mask, c0.add(i))),
-                );
-                _mm512_mask_storeu_pd(
-                    c1.add(i),
-                    mask,
-                    _mm512_fnmadd_pd(lv, vw1, _mm512_maskz_loadu_pd(mask, c1.add(i))),
-                );
-                _mm512_mask_storeu_pd(
-                    c2.add(i),
-                    mask,
-                    _mm512_fnmadd_pd(lv, vw2, _mm512_maskz_loadu_pd(mask, c2.add(i))),
-                );
-                _mm512_mask_storeu_pd(
-                    c3.add(i),
-                    mask,
-                    _mm512_fnmadd_pd(lv, vw3, _mm512_maskz_loadu_pd(mask, c3.add(i))),
-                );
+            // Diagonal block. Mask out entries above the diagonal.
+            for k in 0..8 {
+                let j = start + k;
+                let p = c.add(start + j * ldc);
+                let valid = 255u8 << k;
+                let a = _mm512_set1_pd(*w0.add(j));
+                let b = if TWO { _mm512_set1_pd(*w1.add(j)) } else { a };
+                let z = _mm512_fnmadd_pd(x, a, _mm512_maskz_loadu_pd(valid, p));
+                let out = if TWO { _mm512_fnmadd_pd(y, b, z) } else { z };
+                _mm512_mask_storeu_pd(p, valid, out);
             }
-            j += 4;
+            end = start;
         }
-        while j < m {
-            let w0 = *w.add(j);
-            if w0 != 0.0 {
-                let c0 = c.add(j * ldc);
-                let mut i = j;
-                while i < m {
-                    *c0.add(i) = (-*l.add(i)).mul_add(w0, *c0.add(i));
-                    i += 1;
-                }
+        if end != 0 {
+            let mask = (1u8 << end) - 1;
+            let x = _mm512_maskz_loadu_pd(mask, l0);
+            let y = if TWO {
+                _mm512_maskz_loadu_pd(mask, l1)
+            } else {
+                x
+            };
+            for j in 0..end {
+                let p = c.add(j * ldc);
+                let valid = mask & (255u8 << j);
+                let z = _mm512_fnmadd_pd(
+                    x,
+                    _mm512_set1_pd(*w0.add(j)),
+                    _mm512_maskz_loadu_pd(valid, p),
+                );
+                let out = if TWO {
+                    _mm512_fnmadd_pd(y, _mm512_set1_pd(*w1.add(j)), z)
+                } else {
+                    z
+                };
+                _mm512_mask_storeu_pd(p, valid, out);
             }
-            j += 1;
         }
     }
 }
 
-/// Tight 2-column unrolled AVX-512F (zero `avx512dq`) / scalar lower-triangular rank-2 update:
+/// Lower triangular rank-two update.
 /// `C[i, j] -= l0[i] * w0[j] + l1[i] * w1[j]` for `0 <= j <= i < m`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -3123,7 +3054,7 @@ fn small_rank2_lower(
     #[cfg(target_arch = "x86_64")]
     if simd == SimdLevel::Avx512 {
         unsafe {
-            small_rank2_lower_avx512(
+            small_rank_avx512::<true>(
                 m,
                 l0.as_ptr(),
                 l1.as_ptr(),
@@ -3153,84 +3084,6 @@ fn small_rank2_lower(
                 let v = (-*lp0.add(i)).mul_add(a0, *cj.add(i));
                 *cj.add(i) = (-*lp1.add(i)).mul_add(a1, v);
             }
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
-unsafe fn small_rank2_lower_avx512(
-    m: usize,
-    l0: *const f64,
-    l1: *const f64,
-    w0: *const f64,
-    w1: *const f64,
-    c: *mut f64,
-    ldc: usize,
-) {
-    use std::arch::x86_64::*;
-
-    unsafe {
-        let mut j = 0usize;
-        while j + 2 <= m {
-            let a00 = *w0.add(j);
-            let a10 = *w1.add(j);
-            let a01 = *w0.add(j + 1);
-            let a11 = *w1.add(j + 1);
-            let c0 = c.add(j * ldc);
-            let c1 = c.add((j + 1) * ldc);
-
-            let v = (-*l0.add(j)).mul_add(a00, *c0.add(j));
-            *c0.add(j) = (-*l1.add(j)).mul_add(a10, v);
-
-            let va00 = _mm512_set1_pd(a00);
-            let va10 = _mm512_set1_pd(a10);
-            let va01 = _mm512_set1_pd(a01);
-            let va11 = _mm512_set1_pd(a11);
-
-            let mut i = j + 1;
-            while i + 8 <= m {
-                let lv0 = _mm512_loadu_pd(l0.add(i));
-                let lv1 = _mm512_loadu_pd(l1.add(i));
-                let y0 = _mm512_fnmadd_pd(
-                    lv1,
-                    va10,
-                    _mm512_fnmadd_pd(lv0, va00, _mm512_loadu_pd(c0.add(i))),
-                );
-                let y1 = _mm512_fnmadd_pd(
-                    lv1,
-                    va11,
-                    _mm512_fnmadd_pd(lv0, va01, _mm512_loadu_pd(c1.add(i))),
-                );
-                _mm512_storeu_pd(c0.add(i), y0);
-                _mm512_storeu_pd(c1.add(i), y1);
-                i += 8;
-            }
-            if i < m {
-                let mask: __mmask8 = ((1u32 << (m - i)) - 1) as __mmask8;
-                let lv0 = _mm512_maskz_loadu_pd(mask, l0.add(i));
-                let lv1 = _mm512_maskz_loadu_pd(mask, l1.add(i));
-                let y0 = _mm512_fnmadd_pd(
-                    lv1,
-                    va10,
-                    _mm512_fnmadd_pd(lv0, va00, _mm512_maskz_loadu_pd(mask, c0.add(i))),
-                );
-                let y1 = _mm512_fnmadd_pd(
-                    lv1,
-                    va11,
-                    _mm512_fnmadd_pd(lv0, va01, _mm512_maskz_loadu_pd(mask, c1.add(i))),
-                );
-                _mm512_mask_storeu_pd(c0.add(i), mask, y0);
-                _mm512_mask_storeu_pd(c1.add(i), mask, y1);
-            }
-            j += 2;
-        }
-        if j < m {
-            let a00 = *w0.add(j);
-            let a10 = *w1.add(j);
-            let c0 = c.add(j * ldc);
-            let v = (-*l0.add(j)).mul_add(a00, *c0.add(j));
-            *c0.add(j) = (-*l1.add(j)).mul_add(a10, v);
         }
     }
 }
@@ -3534,10 +3387,7 @@ pub(crate) fn factor_front_small_into(
                 let s0 = &self.w0[k + 2..ld];
                 let s1 = &self.w1[k + 2..ld];
                 for i in 0..m {
-                    let sw1 = s0[i] * blk.inv_s;
-                    let sw2 = s1[i] * blk.inv_s;
-                    l0[i] = blk.d_s22 * sw1 - blk.d_s21 * sw2;
-                    l1[i] = -blk.d_s21 * sw1 + blk.d_s11 * sw2;
+                    (l0[i], l1[i]) = blk.multipliers(s0[i], s1[i]);
                 }
                 update_gamma_2x2(&mut self.gamma[..ld], k, l0, l1, s0, s1);
                 let (left, right) = self.front.split_at_mut((k + 2) * ld);
@@ -4119,7 +3969,7 @@ pub(crate) fn factor_front_small_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn factor_front_small_stack(
+pub(crate) fn factor_front_small_buffered(
     front: &mut [f64],
     front_rows: &mut [usize],
     gamma: &mut [f64],
@@ -4131,10 +3981,13 @@ fn factor_front_small_stack(
     small_pivot_tol: f64,
     static_reg: f64,
     pivot_hint: Option<PivotHintRef<'_>>,
+    mut d_diag: Vec<f64>,
+    mut d_sub: Vec<f64>,
+    mut pivot_type: Vec<i8>,
 ) -> FrontFactorResult {
-    let mut d_diag = [0.0f64; SMALL_FAST_MAX];
-    let mut d_sub = [0.0f64; SMALL_FAST_MAX];
-    let mut pivot_type = [0i8; SMALL_FAST_MAX];
+    d_diag.resize(n_elim_target, 0.0);
+    d_sub.resize(n_elim_target, 0.0);
+    pivot_type.resize(n_elim_target, 0);
     let st = factor_front_small_into(
         front,
         front_rows,
@@ -4151,12 +4004,15 @@ fn factor_front_small_stack(
         &mut d_sub[..n_elim_target],
         &mut pivot_type[..n_elim_target],
     );
+    d_diag.truncate(st.nelim);
+    d_sub.truncate(st.nelim);
+    pivot_type.truncate(st.nelim);
     FrontFactorResult {
         nelim: st.nelim,
         local_perm: Vec::new(),
-        d_diag: d_diag[..st.nelim].to_vec(),
-        d_sub: d_sub[..st.nelim].to_vec(),
-        pivot_type: pivot_type[..st.nelim].to_vec(),
+        d_diag,
+        d_sub,
+        pivot_type,
         num_2x2: st.num_2x2,
         num_delayed: st.num_delayed,
         num_zero: st.num_zero,
@@ -4334,35 +4190,33 @@ fn update_remaining_panel_blas3(
             && bot_m.saturating_mul(rem_p) >= 16_384
             && nested_should_par(pool, is_nested, bot_m, 1024)
         {
-            let num_bands = bot_m.div_ceil(PBUF_BAND_ROWS);
-            if num_bands >= 2 {
-                let a_base = &left[s0 * ld + p1..];
-                let b_base = &w_buf[w_off + s1..];
-                let c_ptr = SyncMutPtr(right[p1..].as_mut_ptr());
-                pool.parallel_for_nested(num_bands, |bi| {
-                    let r0 = bi * PBUF_BAND_ROWS;
-                    let r1 = (r0 + PBUF_BAND_ROWS).min(bot_m);
-                    let bh = r1 - r0;
-                    // SAFETY: Distinct `bi` owns strictly disjoint row ranges `[r0..r1)` across
-                    // columns `0..rem_p` of `right[p1..]`.
-                    unsafe {
-                        let clen = (rem_p - 1) * ld + bh;
-                        let c_band = std::slice::from_raw_parts_mut(c_ptr.as_ptr().add(r0), clen);
-                        gemm_nt_rect_sub(
-                            bh,
-                            rem_p,
-                            sub_w,
-                            &a_base[r0..],
-                            ld,
-                            b_base,
-                            w_ld,
-                            c_band,
-                            ld,
-                        );
-                    }
-                });
-                return;
-            }
+            let level = active_simd_level();
+            let a = &left[s0 * ld + p1..];
+            let b = &w_buf[w_off + s1..];
+            let c = SyncMutPtr(right[p1..].as_mut_ptr());
+            pool.parallel_for_nested(bot_m.div_ceil(PBUF_BAND_ROWS), |i| {
+                let row = i * PBUF_BAND_ROWS;
+                let rows = PBUF_BAND_ROWS.min(bot_m - row);
+                // SAFETY: each worker owns [row, row+rows) in the rem_p
+                // columns, all below p1 in the ld by ld front. A mutable
+                // slice spanning those strided columns would also borrow
+                // the gaps, which belong to other workers.
+                unsafe {
+                    dispatch_rect_raw(
+                        level,
+                        rows,
+                        rem_p,
+                        sub_w,
+                        a.as_ptr().add(row),
+                        ld,
+                        b.as_ptr(),
+                        w_ld,
+                        c.as_ptr().add(row),
+                        ld,
+                    );
+                }
+            });
+            return;
         }
 
         gemm_nt_rect_sub(
@@ -4427,6 +4281,243 @@ fn flush_partial_subblock_from(
     }
 }
 
+// Solve four neighboring columns together. Each previously computed L
+// vector contributes to all four W columns, in pivot order, before
+// the four triangular pivots and their cancellation bounds are applied.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn solve_tile_avx512(
+    a: *const f64,
+    ld: usize,
+    w_out: *mut f64,
+    l_out: *mut f64,
+    stride: usize,
+    w: &[[f64; 24]; 24],
+    inv: &[f64; 24],
+    max_l: f64,
+    width: usize,
+    len: usize,
+    gamma: *const f64,
+    g_out: *mut f64,
+) -> bool {
+    use std::arch::x86_64::*;
+    debug_assert!(width.is_multiple_of(4) && len.is_multiple_of(16));
+    unsafe {
+        let abs = _mm512_set1_epi64(i64::MAX);
+        let limit = _mm512_set1_pd(max_l.min(f64::MAX));
+        let mut bad: __mmask8 = 0;
+        for r in (0..len).step_by(16) {
+            let mut g0 = _mm512_loadu_pd(gamma.add(r));
+            let mut g1 = _mm512_loadu_pd(gamma.add(r + 8));
+            for j in (0..width).step_by(4) {
+                let mut x = [_mm512_setzero_pd(); 4];
+                let mut y = x;
+                for c in 0..4 {
+                    let p = a.add((j + c) * ld + r);
+                    x[c] = _mm512_loadu_pd(p);
+                    y[c] = _mm512_loadu_pd(p.add(8));
+                }
+                for q in 0..j {
+                    let p = l_out.add(q * stride + r);
+                    let prev0 = _mm512_loadu_pd(p);
+                    let prev1 = _mm512_loadu_pd(p.add(8));
+                    for c in 0..4 {
+                        let z = _mm512_set1_pd(w[j + c][q]);
+                        x[c] = _mm512_fnmadd_pd(prev0, z, x[c]);
+                        y[c] = _mm512_fnmadd_pd(prev1, z, y[c]);
+                    }
+                }
+                for c in 0..4 {
+                    let off = (j + c) * stride + r;
+                    let vi = _mm512_set1_pd(inv[j + c]);
+                    let lx = _mm512_mul_pd(x[c], vi);
+                    let ly = _mm512_mul_pd(y[c], vi);
+                    _mm512_storeu_pd(w_out.add(off), x[c]);
+                    _mm512_storeu_pd(w_out.add(off + 8), y[c]);
+                    _mm512_storeu_pd(l_out.add(off), lx);
+                    _mm512_storeu_pd(l_out.add(off + 8), ly);
+                    let mag =
+                        |z| _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(z), abs));
+                    bad |= _mm512_cmp_pd_mask::<_CMP_NLE_UQ>(mag(lx), limit);
+                    bad |= _mm512_cmp_pd_mask::<_CMP_NLE_UQ>(mag(ly), limit);
+                    g0 = _mm512_add_pd(g0, mag(_mm512_mul_pd(x[c], lx)));
+                    g1 = _mm512_add_pd(g1, mag(_mm512_mul_pd(y[c], ly)));
+                    for t in c + 1..4 {
+                        let z = _mm512_set1_pd(w[j + t][j + c]);
+                        x[t] = _mm512_fnmadd_pd(lx, z, x[t]);
+                        y[t] = _mm512_fnmadd_pd(ly, z, y[t]);
+                    }
+                }
+            }
+            _mm512_storeu_pd(g_out.add(r), g0);
+            _mm512_storeu_pd(g_out.add(r + 8), g1);
+        }
+        bad == 0
+    }
+}
+
+/// Speculate on a diagonal tile, then solve its below-diagonal rows in
+/// independent bands. Stage both L and W = L D until every multiplier
+/// passes the threshold. On rejection the input front and gamma are intact
+/// and the ordinary column search resumes at the same pivot.
+#[allow(clippy::too_many_arguments)]
+fn try_diagonal_tile(
+    front: &mut [f64],
+    gamma: &mut [f64],
+    scratch: &mut PanelScratch,
+    diag: &mut Vec<f64>,
+    ld: usize,
+    w_ld: usize,
+    p0: usize,
+    start: usize,
+    end: usize,
+    sign: f64,
+    max_l: f64,
+    eff_tol: f64,
+    cancel_scale: f64,
+    pool: &DagThreadPool,
+    simd: SimdLevel,
+) -> bool {
+    const TILE: usize = 24;
+    let width = end - start;
+    assert!(width <= TILE && end <= ld && start >= p0);
+    let mut l = [[0.0_f64; TILE]; TILE];
+    let mut w = [[0.0_f64; TILE]; TILE];
+    let mut d = [0.0; TILE];
+    let mut inv = [0.0; TILE];
+    for j in 0..width {
+        let k = start + j;
+        let mut v = front[k * ld + k];
+        let mut g = gamma[k];
+        for q in 0..j {
+            let term: f64 = l[j][q] * w[j][q];
+            v -= term;
+            g += term.abs();
+        }
+        let tol = pivot_tol_diag(eff_tol, cancel_scale, g);
+        if !v.is_finite() || !(v * sign > tol) {
+            return false;
+        }
+        d[j] = v;
+        inv[j] = v.recip();
+        if !inv[j].is_finite() {
+            return false;
+        }
+        for i in j + 1..width {
+            let mut t = front[k * ld + start + i];
+            for q in 0..j {
+                t = if simd == SimdLevel::Avx512 {
+                    (-l[i][q]).mul_add(w[j][q], t)
+                } else {
+                    t - l[i][q] * w[j][q]
+                };
+            }
+            w[i][j] = t;
+            l[i][j] = t * inv[j];
+            if !l[i][j].is_finite() || l[i][j].abs() > max_l {
+                return false;
+            }
+        }
+    }
+
+    let use_simd =
+        cfg!(target_arch = "x86_64") && simd == SimdLevel::Avx512 && width.is_multiple_of(4);
+    let last = if use_simd { ld - (ld - end) % 16 } else { end };
+    scratch.ensure_two_level(w_ld, width, if use_simd { ld } else { 0 });
+    #[cfg(target_arch = "x86_64")]
+    let gp = SyncMutPtr(scratch.p_buf.as_mut_ptr());
+    let base = (start - p0) * w_ld;
+    let w_buf = &mut scratch.w_buf[base..base + width * w_ld];
+    let l_buf = &mut scratch.l_inner[..width * w_ld];
+    let wp = SyncMutPtr(w_buf.as_mut_ptr());
+    let lp = SyncMutPtr(l_buf.as_mut_ptr());
+    let ok = AtomicBool::new(true);
+    pool.parallel_for_nested((ld - end).div_ceil(PBUF_BAND_ROWS), |band| {
+        let row = end + band * PBUF_BAND_ROWS;
+        let len = (ld - row).min(PBUF_BAND_ROWS);
+        let bulk = last.saturating_sub(row).min(len);
+        // SAFETY: bulk is a multiple of 16 contained in this worker's
+        // disjoint row band. L, W and the gamma scratch have independent
+        // allocations. All source columns are read-only until commit.
+        #[cfg(target_arch = "x86_64")]
+        if bulk > 0
+            && !unsafe {
+                solve_tile_avx512(
+                    front.as_ptr().add(start * ld + row),
+                    ld,
+                    wp.as_ptr().add(row),
+                    lp.as_ptr().add(row),
+                    w_ld,
+                    &w,
+                    &inv,
+                    max_l,
+                    width,
+                    bulk,
+                    gamma.as_ptr().add(row),
+                    gp.as_ptr().add(row),
+                )
+            }
+        {
+            ok.store(false, AtomicOrdering::Relaxed);
+            return;
+        }
+        if len == bulk {
+            return;
+        }
+        let len = len - bulk;
+        let row = row + bulk;
+        let mut prev = [std::ptr::null(); TILE];
+        for j in 0..width {
+            // SAFETY: the two staging panels are distinct, with w_ld >= ld.
+            // Each worker reads only its previously written rows, and writes
+            // only [row,row+len) of its own column in each staging panel.
+            unsafe {
+                let col = lp.as_ptr().add(j * w_ld + row);
+                if !fused_src_gemv_scale_check(
+                    front.as_ptr().add((start + j) * ld + row),
+                    wp.as_ptr().add(j * w_ld + row),
+                    col,
+                    len,
+                    &prev[..j],
+                    &w[j][..j],
+                    inv[j],
+                    max_l,
+                    simd,
+                ) {
+                    ok.store(false, AtomicOrdering::Relaxed);
+                    return;
+                }
+                prev[j] = col;
+            }
+        }
+    });
+    if !ok.load(AtomicOrdering::Relaxed) {
+        return false;
+    }
+    for j in 0..width {
+        let k = start + j;
+        let col = &mut front[k * ld..(k + 1) * ld];
+        let wc = &mut w_buf[j * w_ld..j * w_ld + ld];
+        col[k] = 1.0;
+        wc[k] = 0.0;
+        for i in j + 1..width {
+            col[start + i] = l[i][j];
+            wc[start + i] = w[i][j];
+        }
+        col[end..].copy_from_slice(&l_buf[j * w_ld + end..j * w_ld + ld]);
+        update_gamma_1x1(&mut gamma[..end], k, &col[k + 1..end], &wc[k + 1..end]);
+        for i in last..ld {
+            gamma[i] += (col[i] * wc[i]).abs();
+        }
+    }
+    if last > end {
+        gamma[end..last].copy_from_slice(&scratch.p_buf[end..last]);
+    }
+    diag.extend_from_slice(&d[..width]);
+    true
+}
+
 /// Pure definite (SPD / NSD) no-swap sub-blocked LDL^T factorization with single-pass fused
 /// AVX-512F GEMV + scaling + `|L| <= 1/u` + sign + Inf/NaN verification and wide `NB_OUTER`.
 ///
@@ -4466,7 +4557,29 @@ fn try_pure_definite_no_swap(
         while s0 < p1 {
             let s1 = (s0 + sub_nb).min(p1);
 
-            for k in s0..s1 {
+            let accepted = pool.is_some_and(|p| {
+                s1 - s0 >= 8
+                    && ld - s1 >= 1536
+                    && nested_should_par(p, is_nested, ld - s1, 2048)
+                    && try_diagonal_tile(
+                        front,
+                        gamma,
+                        scratch,
+                        &mut d_diag,
+                        ld,
+                        w_ld,
+                        p0,
+                        s0,
+                        s1,
+                        sign,
+                        max_l,
+                        eff_tol,
+                        cancel_scale,
+                        p,
+                        simd,
+                    )
+            });
+            for k in (if accepted { s1 } else { s0 })..s1 {
                 let panel_col = k - p0;
                 let sub_len = k - s0;
                 let front_col_off = k * ld;
@@ -6032,10 +6145,7 @@ impl<'a> FrontState<'a> {
                 &mut w_right[k + 2..ld],
                 &mut front_left[f0 + k + 2..f0 + ld],
                 &mut front_right[k + 2..ld],
-                blk.inv_s,
-                blk.d_s11,
-                blk.d_s21,
-                blk.d_s22,
+                blk,
             );
             update_gamma_2x2(
                 &mut self.gamma[..ld],
@@ -8158,7 +8268,7 @@ pub(crate) fn factor_front_partial_in_place_with_gamma(
 
     // V2-D Small-Front Zero-Alloc Stack-Backed Micro-Factorizer (`front_size <= SMALL_FAST_MAX`).
     if front_size <= SMALL_FAST_MAX {
-        return factor_front_small_stack(
+        return factor_front_small_buffered(
             front,
             front_rows,
             gamma,
@@ -8170,6 +8280,9 @@ pub(crate) fn factor_front_partial_in_place_with_gamma(
             small_pivot_tol,
             static_reg,
             pivot_hint,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
         );
     }
 
@@ -8470,6 +8583,85 @@ mod tests {
             }
         }
         a
+    }
+
+    #[test]
+    fn small_rank_updates_preserve_the_upper_triangle_and_edges() {
+        let simd = active_simd_level();
+        for m in 1..=SMALL_FAST_MAX {
+            for ld in [m, m + 3] {
+                let x: Vec<_> = (0..m).map(|i| (i as f64 + 0.5) / 7.).collect();
+                let y: Vec<_> = (0..m).map(|i| (i as f64 - 2.) / 11.).collect();
+                let mut a = vec![2.; ld * m];
+                let mut b = a.clone();
+                let mut c = a.clone();
+                let mut d = a.clone();
+                small_rank1_lower(m, &x, &y, &mut a, ld, simd);
+                small_rank1_lower(m, &x, &y, &mut b, ld, SimdLevel::Scalar);
+                small_rank2_lower(m, &x, &y, &y, &x, &mut c, ld, simd);
+                small_rank2_lower(m, &x, &y, &y, &x, &mut d, ld, SimdLevel::Scalar);
+                assert_eq!(a, b, "rank one, m={m}, ld={ld}");
+                assert_eq!(c, d, "rank two, m={m}, ld={ld}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_diagonal_tile_does_not_modify_the_front() {
+        let m = 547;
+        let pool = DagThreadPool::new(2);
+        let mut f = vec![0.0; m * m];
+        for i in 0..m {
+            f[i * m + i] = 4.0;
+        }
+        let mut scratch = PanelScratch::default();
+        let w_ld = padded_ld(m);
+        scratch.ensure_w(w_ld * 24);
+        let mut g = vec![0.0; m];
+        let mut diag = Vec::new();
+        // Last pivot passes the diagonal tile but fails on a remote row.
+        f[23 * m + m - 1] = 100.0;
+        let initial = f.clone();
+        assert!(!try_diagonal_tile(
+            &mut f,
+            &mut g,
+            &mut scratch,
+            &mut diag,
+            m,
+            w_ld,
+            0,
+            0,
+            24,
+            1.0,
+            10.0,
+            1e-15,
+            0.0,
+            &pool,
+            active_simd_level()
+        ));
+        assert_eq!(f, initial);
+        assert!(diag.is_empty() && g.iter().all(|&x| x == 0.0));
+        f[23 * m + m - 1] = 2.0;
+        assert!(try_diagonal_tile(
+            &mut f,
+            &mut g,
+            &mut scratch,
+            &mut diag,
+            m,
+            w_ld,
+            0,
+            0,
+            24,
+            1.0,
+            10.0,
+            1e-15,
+            0.0,
+            &pool,
+            active_simd_level()
+        ));
+        assert_eq!(diag, [4.0; 24]);
+        assert_eq!(g[m - 1], 1.0);
+        assert_eq!(f[23 * m + m - 1], 0.5);
     }
 
     #[test]
@@ -8791,6 +8983,32 @@ mod tests {
             err_par < 1e-12,
             "parallel multi-panel reconstruction error {err_par:e}"
         );
+    }
+
+    #[test]
+    fn nearly_rank_one_pair_preserves_accurate_aptp_multipliers() {
+        let c = 1. / 3. + 1e-9;
+        let x = 0.625;
+        let y = x / 3. - 0.25e-9;
+        let p = [3., 1., x];
+        let q = [1., c, y];
+        let level = crate::kernel::active_simd_level();
+        let blk = evaluate_2x2_pivot(level, &p, &q, 0, 3, 0, 1, 0.5, 0., 0., 0., true, true)
+            .expect("true multipliers are below one");
+        // The unit off-diagonal lets each subtraction, including the
+        // determinant, be evaluated exactly up to the final rounding.
+        let det = 3.0_f64.mul_add(c, -1.);
+        let first = c.mul_add(x, -y) / det;
+        let second = 3.0_f64.mul_add(y, -x) / det;
+        let (mut w0, mut w1, mut l0, mut l1) = ([0.; 16], [0.; 16], [0.; 16], [0.; 16]);
+        store_2x2_cols(
+            level, &[x; 16], &[y; 16], &mut w0, &mut w1, &mut l0, &mut l1, blk,
+        );
+        for i in 0..16 {
+            assert_eq!((w0[i], w1[i]), (x, y));
+            assert!((l0[i] - first).abs() < 1e-15);
+            assert!((l1[i] - second).abs() < 1e-15);
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Core symmetric sparse matrix representation, Matrix Market I/O, equilibration,
 //! permutation mapping, and error types for `native-hsl`.
 
+pub(crate) mod balance;
+
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -189,11 +191,30 @@ impl SymCscMatrix {
         row_idx: Vec<usize>,
         values: Vec<f64>,
     ) -> Result<Self, SolverError> {
-        if col_ptr.len() != n + 1 {
+        let mat = Self {
+            n,
+            col_ptr,
+            row_idx,
+            values,
+        };
+        mat.validate()?;
+        Ok(mat)
+    }
+
+    /// Check lower CSC invariants before indexing untrusted public fields.
+    pub fn validate(&self) -> Result<(), SolverError> {
+        let Self {
+            n,
+            col_ptr,
+            row_idx,
+            values,
+        } = self;
+        let n = *n;
+        if Some(col_ptr.len()) != n.checked_add(1) {
             return Err(SolverError::InvalidDimensions(format!(
                 "col_ptr.len() = {} != n + 1 ({})",
                 col_ptr.len(),
-                n + 1
+                n.saturating_add(1)
             )));
         }
         if col_ptr[0] != 0 {
@@ -253,12 +274,7 @@ impl SymCscMatrix {
             }
         }
 
-        Ok(Self {
-            n,
-            col_ptr,
-            row_idx,
-            values,
-        })
+        Ok(())
     }
 
     /// Reads a symmetric sparse matrix from a Matrix Market (`.mtx`) file using a
@@ -511,18 +527,36 @@ impl SymCscMatrix {
     /// # Panics
     /// Panics if `x.len() != self.n` or `y.len() != self.n`.
     pub fn spmv(&self, x: &[f64], y: &mut [f64]) {
+        self.spmv_impl::<false>(x, y, &mut []);
+    }
+
+    /// The initial residual of an uncached solve also needs ||A||_inf.
+    /// Accumulate the two products in one pass over the CSC indices.
+    pub(crate) fn spmv_and_inf_norm(&self, x: &[f64], y: &mut [f64], sums: &mut [f64]) -> f64 {
+        self.spmv_impl::<true>(x, y, &mut sums[..self.n])
+    }
+
+    fn spmv_impl<const NORM: bool>(&self, x: &[f64], y: &mut [f64], sums: &mut [f64]) -> f64 {
         assert_eq!(x.len(), self.n, "spmv: x.len() != n");
         assert_eq!(y.len(), self.n, "spmv: y.len() != n");
 
-        y.fill(0.0);
+        y.fill(0.);
+        if NORM {
+            sums.fill(0.);
+        }
+        let mut norm = 0.0_f64;
         for j in 0..self.n {
             let mut k = self.col_ptr[j];
             let end = self.col_ptr[j + 1];
             let xj = x[j];
-            let mut acc = 0.0f64;
+            let mut acc = 0.;
+            let mut col = 0.;
 
             if k < end && self.row_idx[k] == j {
                 acc = self.values[k] * xj;
+                if NORM {
+                    col = self.values[k].abs();
+                }
                 k += 1;
             }
             for idx in k..end {
@@ -530,9 +564,18 @@ impl SymCscMatrix {
                 let v = self.values[idx];
                 y[i] += v * xj;
                 acc += v * x[i];
+                if NORM {
+                    col += v.abs();
+                    sums[i] += v.abs();
+                }
             }
             y[j] += acc;
+            if NORM {
+                // In lower CSC no later column can affect row j.
+                norm = norm.max(sums[j] + col);
+            }
         }
+        norm
     }
 
     /// Infinity norm `||A||_inf = max_i sum_j |A_ij|` of the full symmetric matrix,
@@ -542,6 +585,11 @@ impl SymCscMatrix {
     /// # Panics
     /// Panics if `row_sums.len() < self.n`.
     pub fn inf_norm_with_buf(&self, row_sums: &mut [f64]) -> f64 {
+        self.scaled_inf_norm(row_sums, 1.)
+    }
+
+    #[inline]
+    pub(crate) fn scaled_inf_norm(&self, row_sums: &mut [f64], scale: f64) -> f64 {
         if self.n == 0 {
             return 0.0;
         }
@@ -558,11 +606,11 @@ impl SymCscMatrix {
             let end = self.col_ptr[j + 1];
             let mut col_sum = 0.0f64;
             if k < end && self.row_idx[k] == j {
-                col_sum += self.values[k].abs();
+                col_sum += self.values[k].abs() * scale;
                 k += 1;
             }
             for idx in k..end {
-                let a = self.values[idx].abs();
+                let a = self.values[idx].abs() * scale;
                 col_sum += a;
                 sums[self.row_idx[idx]] += a;
             }
@@ -584,19 +632,23 @@ impl SymCscMatrix {
     /// independent of numerical values, for fast pattern-compatibility checks across
     /// symbolic-analysis reuse.
     pub fn pattern_hash(&self) -> u64 {
+        Self::hash_pattern(self.n, &self.col_ptr, &self.row_idx)
+    }
+
+    pub(crate) fn hash_pattern(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> u64 {
         const FNV_OFFSET: u64 = 0xcbf29ce484222325;
         const FNV_PRIME: u64 = 0x00000100000001b3;
 
         let mut h = FNV_OFFSET;
-        h ^= self.n as u64;
+        h ^= n as u64;
         h = h.wrapping_mul(FNV_PRIME);
-        h ^= self.row_idx.len() as u64;
+        h ^= row_idx.len() as u64;
         h = h.wrapping_mul(FNV_PRIME);
-        for &p in &self.col_ptr {
+        for &p in col_ptr {
             h ^= p as u64;
             h = h.wrapping_mul(FNV_PRIME);
         }
-        for &r in &self.row_idx {
+        for &r in row_idx {
             h ^= r as u64;
             h = h.wrapping_mul(FNV_PRIME);
         }
@@ -655,11 +707,22 @@ impl SymCscMatrix {
         let mut adj_col_ptr = vec![0usize; n + 1];
         for j in 0..n {
             adj_col_ptr[j + 1] = adj_col_ptr[j] + counts[j];
+            counts[j] = adj_col_ptr[j];
         }
 
+        let rows = self.expand_rows_with_ptr(&adj_col_ptr, counts);
+        (adj_col_ptr, rows)
+    }
+
+    pub(crate) fn expand_rows_with_ptr(
+        &self,
+        adj_col_ptr: &[usize],
+        mut counts: Vec<usize>,
+    ) -> Vec<usize> {
+        let n = self.n;
         let total = adj_col_ptr[n];
         let mut adj_row_idx = vec![0usize; total];
-        let mut cursor = adj_col_ptr[..n].to_vec();
+        let cursor = &mut counts;
 
         // Visiting columns j = 0..n in order and strictly increasing i > j places all
         // upper neighbors (< j) in increasing order first, followed by all lower
@@ -670,35 +733,26 @@ impl SymCscMatrix {
             if k < end && self.row_idx[k] == j {
                 k += 1;
             }
-            for idx in k..end {
-                let i = self.row_idx[idx];
-                let dst_j = cursor[j];
-                adj_row_idx[dst_j] = i;
-                cursor[j] = dst_j + 1;
-
+            let lower = &self.row_idx[k..end];
+            adj_row_idx[cursor[j]..adj_col_ptr[j + 1]].copy_from_slice(lower);
+            for &i in lower {
                 let dst_i = cursor[i];
                 adj_row_idx[dst_i] = j;
                 cursor[i] = dst_i + 1;
             }
         }
 
-        (adj_col_ptr, adj_row_idx)
+        adj_row_idx
     }
 
-    /// Adaptive 2-tier inertia-preserving symmetric equilibration computing a strictly
-    /// positive diagonal scaling `scale` (`scale[i] > 0.0`) and scaled matrix
-    /// `B = D_s * A * D_s`.
+    /// Symmetric equilibration returns a strictly positive diagonal
+    /// scale and the congruent matrix `B = D_s * A * D_s`.
     ///
-    /// - **Tier 1 (definite-diagonal: all diagonals nonzero and same sign):** pure
-    ///   symmetric Ruiz `l_inf` equilibration (10 iters, tol `1e-2`) followed by exact
-    ///   power-of-two rounding on `scale` so `fl(D_s * A * D_s) == D_s * A * D_s`
-    ///   with zero mantissa rounding error on near-singular Neumann modes.
-    /// - **Tier 2 (indefinite / KKT / saddle-point: mixed-sign or zero diagonals):**
-    ///   arrow-aware `ruiz4_mc64` (4 sweeps pure Ruiz warm-start followed by exact
-    ///   Duff-Koster MC64 with zero-slack stack `q0`, arrow-row sparse-first guard,
-    ///   and Duff-Pralet symmetrization), with clean fallback to guarded KKT
-    ///   pre-scaling (`|A_jj| >= 1e-8 * ||A_{:,j}||_inf`) + Ruiz on heavily singular
-    ///   or over-budget inputs.
+    /// The initial scale uses Ruiz equilibration for same-sign nonzero
+    /// diagonals. Other patterns can use guarded KKT scaling or matching.
+    /// If weak entries are needed for a full matching, the solver can
+    /// fit the logarithms subject to the matching constraints. Final
+    /// powers of two preserve significands within the normal range.
     pub fn equilibrate_auto(&self) -> (Vec<f64>, Self) {
         self.equilibrate_two_tier(10, 1e-2)
     }
@@ -706,13 +760,9 @@ impl SymCscMatrix {
     /// Inertia-preserving symmetric equilibration computing a strictly positive diagonal
     /// scaling `scale` (`scale[i] > 0.0`) and scaled matrix `B = D_s * A * D_s`.
     ///
-    /// Because `D_s = diag(scale)` is real, nonsingular, and symmetric, Sylvester's law
-    /// of inertia guarantees that `B` has the exact same inertia as `A`.
-    /// Uses the 2-tier inertia-preserving scaler (power-of-two rounded pure Ruiz on
-    /// definite-diagonal matrices; arrow-aware `ruiz4_mc64` with guarded KKT + Ruiz
-    /// fallback on indefinite/KKT/saddle-point matrices).
-    /// Tiny or zero row norms are clamped safely to `1.0` so zero rows never produce
-    /// `NaN` or `Inf`.
+    /// Uses the strategy of [`Self::equilibrate_auto`]. Positive
+    /// diagonal congruence preserves inertia in exact arithmetic.
+    /// Zero rows receive a unit scale.
     pub fn ruiz_equilibrate(&self, max_iters: usize, tol: f64) -> (Vec<f64>, Self) {
         self.equilibrate_two_tier(max_iters, tol)
     }
@@ -737,22 +787,21 @@ impl SymCscMatrix {
         tol: f64,
         pool: &crate::parallel::dag_pool::DagThreadPool,
     ) -> Vec<f64> {
+        self.validate()
+            .expect("invalid CSC in parallel equilibration");
         self.compute_equilibrate_scale_impl(max_iters, tol, Some(pool))
     }
 
-    /// Fast zero-allocation verification (and definite-diagonal Ruiz polish) of a cached
-    /// symmetric scaling vector from a previous IPM iteration on the same sparsity pattern.
-    ///
-    /// Returns `true` if `scale` is already well-equilibrated on `self` (every active row's
-    /// scaled infinity norm lies in `[0.25, 4.0]`), or on definite-diagonal matrices becomes
-    /// well-equilibrated after up to 2 power-of-2 Ruiz polish sweeps. On indefinite /
-    /// zero-diagonal KKT saddle-point systems where active-set barrier terms shift sharply,
-    /// unguarded Ruiz polish is never applied; if `sweep == 0` drifts outside `[0.25, 4.0]`,
-    /// this returns `false` so the caller runs full MC64 / guarded KKT equilibration.
+    /// Verify a cached symmetric scaling against the current numerical
+    /// entries. Allow two power-of-two Ruiz updates for moderate drift.
+    /// This applies to saddle points too. A successful return always
+    /// follows a measured [0.25,4] norm check on every active row.
+    /// The caller replaces the cache with a fresh scale on failure.
     pub(crate) fn verify_or_polish_cached_scale(
         &self,
         scale: &mut [f64],
         row_inf: &mut Vec<f64>,
+        coverage: &mut balance::Coverage,
     ) -> bool {
         let n = self.n;
         if n == 0 || scale.len() != n || self.values.is_empty() {
@@ -766,81 +815,62 @@ impl SymCscMatrix {
         let row_idx = &self.row_idx;
         let values = &self.values;
 
-        let mut pos_diag = 0usize;
-        let mut neg_diag = 0usize;
-        let mut zero_diag = 0usize;
-        for j in 0..n {
-            let start = unsafe { *col_ptr.get_unchecked(j) };
-            let end = unsafe { *col_ptr.get_unchecked(j + 1) };
-            if start < end && unsafe { *row_idx.get_unchecked(start) } == j {
-                let d = unsafe { *values.get_unchecked(start) };
-                if d > SCALE_MIN_NORM && d.is_finite() {
-                    pos_diag += 1;
-                } else if d < -SCALE_MIN_NORM && d.is_finite() {
-                    neg_diag += 1;
-                } else {
-                    zero_diag += 1;
-                }
-            } else {
-                zero_diag += 1;
-            }
-        }
-        let is_definite_diag = zero_diag == 0 && !(pos_diag > 0 && neg_diag > 0);
-        let max_sweeps = if is_definite_diag { 3usize } else { 1usize };
-
-        for sweep in 0..max_sweeps {
+        for sweep in 0..3 {
             rinf.fill(0.0);
+            let mut tiny = false;
             for j in 0..n {
-                let sj = unsafe { *scale.get_unchecked(j) };
+                let sj = scale[j];
                 if !sj.is_finite() || sj <= 0.0 {
                     return false;
                 }
-                let start = unsafe { *col_ptr.get_unchecked(j) };
-                let end = unsafe { *col_ptr.get_unchecked(j + 1) };
-                let mut col_max = unsafe { *rinf.get_unchecked(j) };
+                let start = col_ptr[j];
+                let end = col_ptr[j + 1];
+                let mut col_max = rinf[j];
                 for k in start..end {
-                    let i = unsafe { *row_idx.get_unchecked(k) };
-                    let si = unsafe { *scale.get_unchecked(i) };
-                    let v = (unsafe { *values.get_unchecked(k) } * (si * sj)).abs();
-                    if !v.is_finite() {
+                    let i = row_idx[k];
+                    let si = scale[i];
+                    let v = (values[k] * (si * sj)).abs();
+                    if !v.is_finite() || (v == 0.0 && values[k] != 0.0) {
                         return false;
                     }
+                    tiny |= v != 0. && v < crate::kernel::power_of_two(2 - balance::MATCH_BITS);
                     if v > col_max {
                         col_max = v;
                     }
-                    if i != j {
-                        let ri = unsafe { *rinf.get_unchecked(i) };
-                        if v > ri {
-                            unsafe {
-                                *rinf.get_unchecked_mut(i) = v;
-                            }
-                        }
+                    if i != j && v > rinf[i] {
+                        rinf[i] = v;
                     }
                 }
-                unsafe {
-                    *rinf.get_unchecked_mut(j) = col_max;
-                }
+                rinf[j] = col_max;
             }
 
             let mut min_r = f64::INFINITY;
             let mut max_r = 0.0f64;
-            for &r in rinf.iter() {
-                if r > SCALE_MIN_NORM {
+            for (i, &r) in rinf.iter().enumerate() {
+                if r > 0.0 {
                     if r < min_r {
                         min_r = r;
                     }
                     if r > max_r {
                         max_r = r;
                     }
+                } else {
+                    // The scan rejected underflow of nonzero entries.
+                    // This row is now empty, so discard its old units
+                    // before choosing pivots or applying regularization.
+                    scale[i] = 1.0;
                 }
             }
             if max_r == 0.0 {
                 return true;
             }
             if min_r >= 0.25 && max_r <= 4.0 {
-                return true;
+                // A new weak edge can leave every row maximum unchanged
+                // and still eliminate the last viable pivot in a saddle.
+                return !tiny
+                    || !balance::missing_scaled(col_ptr, row_idx, values, scale, max_r, coverage);
             }
-            if sweep + 1 >= max_sweeps || (sweep == 0 && (min_r < 1e-12 || max_r > 1e12)) {
+            if sweep == 2 || (sweep == 0 && (min_r < 1e-12 || max_r > 1e12)) {
                 return false;
             }
             for i in 0..n {
@@ -872,6 +902,8 @@ impl SymCscMatrix {
         tol: f64,
         pool: &crate::parallel::dag_pool::DagThreadPool,
     ) -> (Vec<f64>, Vec<f64>) {
+        self.validate()
+            .expect("invalid CSC in parallel equilibration");
         let scale = self.compute_equilibrate_scale_impl(max_iters, tol, Some(pool));
         let values = self.apply_symmetric_scale_values_impl(&scale, Some(pool));
         (scale, values)
@@ -1704,19 +1736,68 @@ impl SymCscMatrix {
         (counts, col_max, diag_abs, None)
     }
 
-    /// Computes the 2-tier inertia-preserving diagonal scaling vector `scale` without
-    /// materializing intermediate copies of `self`.
     fn compute_equilibrate_scale_impl(
         &self,
         max_iters: usize,
         tol: f64,
         pool: Option<&crate::parallel::dag_pool::DagThreadPool>,
     ) -> Vec<f64> {
+        self.factor_scale(max_iters, tol, pool, &mut balance::Coverage::default())
+    }
+
+    pub(crate) fn matched_scale(&self, deficit: usize, prior: Option<&[f64]>) -> Option<Vec<f64>> {
+        balance::matched_scale(
+            &self.col_ptr,
+            &self.row_idx,
+            &self.values,
+            deficit,
+            (-498, 498),
+            prior,
+        )
+    }
+
+    /// Check the rank available at the working precision against
+    /// the analyzed pattern even in the presence of redundant rows.
+    pub(crate) fn factor_scale(
+        &self,
+        max_iters: usize,
+        tol: f64,
+        pool: Option<&crate::parallel::dag_pool::DagThreadPool>,
+        coverage: &mut balance::Coverage,
+    ) -> Vec<f64> {
         let n = self.n;
         if n == 0 || max_iters == 0 || self.values.is_empty() {
             return vec![1.0f64; n];
         }
+        let ordinary = self.ordinary_scale(max_iters, tol, pool);
+        if balance::needs_matching(
+            &self.col_ptr,
+            &self.row_idx,
+            &self.values,
+            &ordinary,
+            coverage,
+        ) {
+            coverage.searched = true;
+            if let Some(scale) = self.matched_scale(coverage.deficit, None) {
+                // A caller asking for close-to-unit row norms still
+                // gets a continuous Ruiz polish after binary balancing.
+                if tol < 1e-3 {
+                    return self.ruiz_scale_from(scale, false, max_iters, tol);
+                }
+                return scale;
+            }
+        }
 
+        ordinary
+    }
+
+    fn ordinary_scale(
+        &self,
+        max_iters: usize,
+        tol: f64,
+        pool: Option<&crate::parallel::dag_pool::DagThreadPool>,
+    ) -> Vec<f64> {
+        let n = self.n;
         // O(n) diagonal sign classification + diagonal magnitude capture (zero extra pass).
         let mut pos_diag = 0usize;
         let mut neg_diag = 0usize;
@@ -1821,9 +1902,17 @@ impl SymCscMatrix {
             return scale;
         }
 
-        // Small Tier-2 matrices (n <= 2048): exact f64 ruiz4_mc64 (sub-millisecond, 1e-13 duals).
+        // A unit scaling already satisfies the cached-scale acceptance
+        // test on many small KKT and adjacency matrices. Avoid matching
+        // when all active rows already lie in a narrow band around one.
         if n <= 2048 {
-            drop(diag_seed);
+            if tol >= 1e-3 {
+                let mut norms = self.compute_row_inf_impl(Some(diag_seed), pool);
+                if norms.iter().all(|&r| r == 0.0 || (0.5..=2.0).contains(&r)) {
+                    norms.fill(1.0);
+                    return norms;
+                }
+            }
             let warm_iters = max_iters.min(4);
             let warm_tol = tol.min(1e-2);
             let s0 = self.ruiz_scale_from(vec![1.0f64; n], true, warm_iters, warm_tol);
@@ -3468,6 +3557,12 @@ fn fast_ln(x: f64) -> f64 {
 /// with `m in [1, 2)`, `round(log2(s)) == e + (m >= sqrt(2))`.
 #[inline(always)]
 fn round_pow2_scale(s: f64) -> f64 {
+    round_pow2_in_range(s, -498, 498)
+}
+
+#[inline]
+pub(crate) fn round_pow2_in_range(s: f64, lo: i32, hi: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&lo) && (lo..=1023).contains(&hi));
     if !s.is_finite() || s <= 0.0 {
         return 1.0;
     }
@@ -3475,11 +3570,10 @@ fn round_pow2_scale(s: f64) -> f64 {
     let bits = s.to_bits();
     let be = ((bits >> 52) & 0x7ff) as i32;
     if be == 0 {
-        // Subnormal (< 2^-1022) clamps directly to 2^-498.
-        return f64::from_bits(((-498 + 1023) as u64) << 52);
+        return f64::from_bits(((lo + 1023) as u64) << 52);
     }
     let mant = bits & 0x000f_ffff_ffff_ffff;
-    let exp = (be - 1023 + i32::from(mant >= SQRT2_MANT)).clamp(-498, 498);
+    let exp = (be - 1023 + i32::from(mant >= SQRT2_MANT)).clamp(lo, hi);
     f64::from_bits(((exp + 1023) as u64) << 52)
 }
 
@@ -3595,29 +3689,53 @@ impl IndexedMinHeap {
 /// greedy matching, Hopcroft-Karp maximum tight-edge matching before Dijkstra, and
 /// BFS (`q0` FIFO) shortest augmenting paths with exact Hall-set `dead_row` pruning.
 fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, usize, usize)> {
-    let n = mat.n;
+    matching_scale::<false>(&mat.col_ptr, &mat.row_idx, &mat.values, s0, |_, _, _| {})
+        .map(|m| (m.scale, m.matched, m.active))
+}
+
+struct Matching {
+    scale: Vec<f64>,
+    matched: usize,
+    active: usize,
+    mate: Vec<u32>,
+}
+
+// Ordinary mode returns a multiplicative scale. Log mode keeps the
+// unrounded binary duals, including coefficients below SCALE_MIN_NORM.
+fn matching_scale<const LOG: bool>(
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[f64],
+    s0: &[f64],
+    mut observe: impl FnMut(usize, usize, f64),
+) -> Option<Matching> {
+    let n = col_ptr.len() - 1;
+    let initial = |i: usize| if LOG { 1. } else { s0[i] };
+    let cutoff = if LOG { 0. } else { SCALE_MIN_NORM };
+    let log = |x: f64| if LOG { x.log2() } else { fast_ln(x) };
     if n == 0 {
-        return Some((Vec::new(), 0, 0));
+        return Some(Matching {
+            scale: Vec::new(),
+            matched: 0,
+            active: 0,
+            mate: Vec::new(),
+        });
     }
-    if n >= u32::MAX as usize || mat.values.len().saturating_mul(2) >= u32::MAX as usize {
+    if n >= u32::MAX as usize || values.len().saturating_mul(2) >= u32::MAX as usize {
         return None;
     }
-
-    let col_ptr = &mat.col_ptr;
-    let row_idx = &mat.row_idx;
-    let values = &mat.values;
 
     let mut counts = vec![0u32; n];
     let mut col_max = vec![0.0f64; n];
     for j in 0..n {
         let mut k = col_ptr[j];
         let end = col_ptr[j + 1];
-        let sj = s0[j];
+        let sj = initial(j);
         let mut c_cnt = counts[j];
         let mut c_max = col_max[j];
         if k < end && row_idx[k] == j {
             let a = (values[k].abs() * sj) * sj;
-            if a > SCALE_MIN_NORM && a.is_finite() {
+            if a > cutoff && a.is_finite() {
                 c_cnt += 1;
                 c_max = fmax_fast(c_max, a);
             }
@@ -3625,8 +3743,8 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
         }
         for idx in k..end {
             let i = row_idx[idx];
-            let a = (values[idx].abs() * sj) * s0[i];
-            if a > SCALE_MIN_NORM && a.is_finite() {
+            let a = (values[idx].abs() * sj) * initial(i);
+            if a > cutoff && a.is_finite() {
                 c_cnt += 1;
                 counts[i] += 1;
                 c_max = fmax_fast(c_max, a);
@@ -3652,16 +3770,28 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
     f_ptr[n] = acc;
     let total_nnz = acc as usize;
     if total_nnz == 0 {
-        return Some((vec![1.0; n], 0, 0));
+        if LOG {
+            return None;
+        }
+        return Some(Matching {
+            scale: vec![1.; n],
+            matched: 0,
+            active: 0,
+            mate: Vec::new(),
+        });
     }
 
     let mut log_col_max = vec![0.0f64; n];
     let mut n_active = 0usize;
     for j in 0..n {
-        if col_max[j] > SCALE_MIN_NORM {
-            log_col_max[j] = fast_ln(col_max[j]);
+        if col_max[j] > cutoff {
+            log_col_max[j] = log(col_max[j]);
             n_active += 1;
         }
+    }
+
+    if LOG && n_active != n {
+        return None;
     }
 
     // Build full symmetric CSC (u32 rows, f64 log-weights) and simultaneously compute
@@ -3674,13 +3804,15 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
     for j in 0..n {
         let mut k = col_ptr[j];
         let end = col_ptr[j + 1];
-        let sj = s0[j];
+        let sj = initial(j);
         let lcm_j = log_col_max[j];
         let mut cj = cursor[j] as usize;
         if k < end && row_idx[k] == j {
             let a = (values[k].abs() * sj) * sj;
-            if a > SCALE_MIN_NORM && a.is_finite() {
-                let w = fmax_fast(lcm_j - fast_ln(a), 0.0);
+            if a > cutoff && a.is_finite() {
+                let la = log(a);
+                observe(j, j, la);
+                let w = fmax_fast(lcm_j - la, 0.0);
                 f_row[cj] = j as u32;
                 f_w[cj] = w;
                 cj += 1;
@@ -3692,9 +3824,10 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
         }
         for idx in k..end {
             let i = row_idx[idx];
-            let a = (values[idx].abs() * sj) * s0[i];
-            if a > SCALE_MIN_NORM && a.is_finite() {
-                let la = fast_ln(a);
+            let a = (values[idx].abs() * sj) * initial(i);
+            if a > cutoff && a.is_finite() {
+                let la = log(a);
+                observe(i, j, la);
                 let wj = fmax_fast(lcm_j - la, 0.0);
                 f_row[cj] = i as u32;
                 f_w[cj] = wj;
@@ -3782,10 +3915,10 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
     // Hopcroft-Karp maximum matching on the tight-edge subgraph (`rc <= TIGHT_EPS`).
     // Matches all zero-slack-augmentable columns in O(|E_tight| * sqrt(n)) with zero dual edits.
     if matched < n_active {
-        let mut t_ptr = vec![0u32; n + 1];
+        let mut t_ptr = vec![0usize; n + 1];
         let mut t_row = Vec::<u32>::with_capacity(n.saturating_mul(2));
         for j in 0..n {
-            t_ptr[j] = t_row.len() as u32;
+            t_ptr[j] = t_row.len();
             let vj = v[j];
             let start = f_ptr[j] as usize;
             let end = f_ptr[j + 1] as usize;
@@ -3796,123 +3929,16 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
                 }
             }
         }
-        t_ptr[n] = t_row.len() as u32;
+        t_ptr[n] = t_row.len();
 
-        let mut hk_dist = vec![u32::MAX; n];
-        let mut hk_cur = vec![0u32; n];
-        let mut hk_q = Vec::<u32>::with_capacity(n.min(4096));
-        let mut path_col = Vec::<u32>::with_capacity(64);
-        let mut path_row = Vec::<u32>::with_capacity(64);
-
-        loop {
-            hk_q.clear();
-            for &j_u32 in &col_order {
-                let j = j_u32 as usize;
-                if col_match[j] == u32::MAX && t_ptr[j] < t_ptr[j + 1] {
-                    hk_dist[j] = 0;
-                    hk_q.push(j_u32);
-                }
-            }
-            if hk_q.is_empty() {
-                break;
-            }
-
-            let mut found_dist = u32::MAX;
-            let mut q_head = 0usize;
-            while q_head < hk_q.len() {
-                let j = hk_q[q_head] as usize;
-                q_head += 1;
-                let dj = hk_dist[j];
-                if dj >= found_dist {
-                    break;
-                }
-                let start = t_ptr[j] as usize;
-                let end = t_ptr[j + 1] as usize;
-                for &i_u32 in &t_row[start..end] {
-                    let j2 = row_match[i_u32 as usize];
-                    if j2 == u32::MAX {
-                        found_dist = dj + 1;
-                    } else if hk_dist[j2 as usize] == u32::MAX {
-                        hk_dist[j2 as usize] = dj + 1;
-                        hk_q.push(j2);
-                    }
-                }
-            }
-
-            if found_dist == u32::MAX {
-                for &j_u32 in &hk_q {
-                    hk_dist[j_u32 as usize] = u32::MAX;
-                }
-                break;
-            }
-
-            for &j_u32 in &hk_q {
-                let j = j_u32 as usize;
-                hk_cur[j] = t_ptr[j];
-            }
-
-            let mut phase_aug = 0usize;
-            for &j0_u32 in &col_order {
-                let j0 = j0_u32 as usize;
-                if col_match[j0] != u32::MAX || hk_dist[j0] != 0 {
-                    continue;
-                }
-                path_col.clear();
-                path_row.clear();
-                path_col.push(j0_u32);
-
-                while let Some(&j_u32) = path_col.last() {
-                    let j = j_u32 as usize;
-                    let dj = hk_dist[j];
-                    let end = t_ptr[j + 1];
-                    let mut cur = hk_cur[j];
-                    let mut advanced = false;
-
-                    while cur < end {
-                        let i_u32 = t_row[cur as usize];
-                        cur += 1;
-                        let j2 = row_match[i_u32 as usize];
-                        if j2 == u32::MAX {
-                            hk_cur[j] = cur;
-                            path_row.push(i_u32);
-                            for k in 0..path_col.len() {
-                                let c = path_col[k];
-                                let r = path_row[k];
-                                col_match[c as usize] = r;
-                                row_match[r as usize] = c;
-                                hk_dist[c as usize] = u32::MAX;
-                            }
-                            matched += 1;
-                            phase_aug += 1;
-                            path_col.clear();
-                            path_row.clear();
-                            advanced = true;
-                            break;
-                        } else if hk_dist[j2 as usize] == dj + 1 {
-                            hk_cur[j] = cur;
-                            path_row.push(i_u32);
-                            path_col.push(j2);
-                            advanced = true;
-                            break;
-                        }
-                    }
-
-                    if !advanced {
-                        hk_cur[j] = cur;
-                        hk_dist[j] = u32::MAX;
-                        path_col.pop();
-                        path_row.pop();
-                    }
-                }
-            }
-
-            for &j_u32 in &hk_q {
-                hk_dist[j_u32 as usize] = u32::MAX;
-            }
-            if phase_aug == 0 {
-                break;
-            }
-        }
+        matched += crate::symbolic::structural::augment(
+            &t_ptr,
+            &t_row,
+            col_order.iter().copied(),
+            &mut col_match,
+            &mut row_match,
+        )
+        .0;
     }
 
     // Shortest Augmenting Path Dijkstra with zero-slack FIFO queue `q0` (BFS),
@@ -3934,7 +3960,31 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
         let mut q0 = Vec::<u32>::with_capacity(256);
         let mut heap = IndexedMinHeap::new(n);
 
-        for &j0_u32 in &col_order {
+        // In the full logarithmic assignment an infeasible column
+        // terminates the search. No dead-row state survives an auction.
+        let mut restarted = false;
+        let mut cursor = 0;
+        while cursor < col_order.len() {
+            if LOG
+                && !restarted
+                && edge_scans > 4 * total_nnz as u64
+                && n - matched >= n.div_ceil(100).max(64)
+            {
+                matched = balance::auction(
+                    &f_ptr,
+                    &f_row,
+                    &f_w,
+                    &col_order,
+                    &mut u,
+                    &mut v,
+                    &mut row_match,
+                    &mut col_match,
+                );
+                restarted = true;
+                cursor = 0;
+            }
+            let j0_u32 = col_order[cursor];
+            cursor += 1;
             let j0 = j0_u32 as usize;
             if col_match[j0] != u32::MAX || f_ptr[j0] == f_ptr[j0 + 1] {
                 continue;
@@ -4076,6 +4126,8 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
                     cur_row = prev_row;
                 }
                 matched += 1;
+            } else if LOG {
+                return None;
             } else {
                 for &i_u32 in &settled {
                     dead_row[i_u32 as usize] = true;
@@ -4092,6 +4144,21 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
             touched.clear();
             settled.clear();
         }
+    }
+
+    if LOG {
+        if matched != n {
+            return None;
+        }
+        for i in 0..n {
+            u[i] = 0.5 * (u[i] + v[i] - log_col_max[i]);
+        }
+        return Some(Matching {
+            scale: u,
+            matched,
+            active: n_active,
+            mate: row_match,
+        });
     }
 
     let matched_count = matched;
@@ -4129,7 +4196,12 @@ fn scale_mc64_core_scaled(mat: &SymCscMatrix, s0: &[f64]) -> Option<(Vec<f64>, u
         }
     }
 
-    Some((scale, matched_count, n_active))
+    Some(Matching {
+        scale,
+        matched: matched_count,
+        active: n_active,
+        mate: row_match,
+    })
 }
 
 #[inline(always)]
@@ -4508,6 +4580,79 @@ mod tests {
         assert_eq!(&idx[ptr[1]..ptr[2]], &[0, 2]);
         assert_eq!(&idx[ptr[2]..ptr[3]], &[1, 3]);
         assert_eq!(&idx[ptr[3]..ptr[4]], &[0, 2]);
+    }
+
+    #[test]
+    fn cached_scale_checks_for_a_matching_in_scaled_units() {
+        let mut a = SymCscMatrix::from_triplets(3, &[0, 2, 1, 2], &[0, 0, 1, 1], &[1., 1., 2., 1.])
+            .unwrap();
+        let mut rows = Vec::new();
+        let mut coverage = balance::Coverage::default();
+        let mut scale = vec![1.; 3];
+        for (span, offset) in [(300, 2), (26, 0), (300, 0)] {
+            let d = [offset - span, offset - span, offset + span].map(|p| 2_f64.powi(p));
+            a.values
+                .copy_from_slice(&[d[0] * d[0], d[0] * d[2], 2. * d[1] * d[1], d[1] * d[2]]);
+            scale.fill(1.);
+            assert!(!a.verify_or_polish_cached_scale(&mut scale, &mut rows, &mut coverage));
+            scale = a.compute_equilibrate_scale_impl(10, 1e-2, None);
+            let fresh = scale.clone();
+            assert!(a.verify_or_polish_cached_scale(&mut scale, &mut rows, &mut coverage));
+            assert_eq!(scale, fresh);
+        }
+    }
+
+    #[test]
+    fn refactors_revalidate_the_previous_matching_when_row_maxima_are_unchanged() {
+        let t = 2_f64.powi(-70);
+        let mut a =
+            SymCscMatrix::from_triplets(3, &[0, 2, 1, 2], &[0, 0, 1, 1], &[1., 1., t, 1.]).unwrap();
+        let mut rows = Vec::new();
+        let mut coverage = balance::Coverage::default();
+        for (x, y, valid) in [
+            (1., t, true),
+            (0.5, t, true),
+            (t, 1., true),
+            (t, 0., false),
+            (t, t, false),
+            (1., t, true),
+        ] {
+            a.values[0] = x;
+            a.values[2] = y;
+            let mut scale = [1.; 3];
+            assert_eq!(
+                a.verify_or_polish_cached_scale(&mut scale, &mut rows, &mut coverage),
+                valid
+            );
+            assert_eq!(rows, [1.; 3]);
+        }
+    }
+
+    #[test]
+    fn cached_kkt_scaling_is_checked_after_each_polish() {
+        let mut a =
+            SymCscMatrix::from_triplets(4, &[0, 2, 1, 2], &[0, 0, 1, 1], &[64., 8., -16., 4.])
+                .unwrap();
+        let mut scale = vec![1.; 4];
+        let mut rows = Vec::new();
+        let mut coverage = balance::Coverage::default();
+        assert!(a.verify_or_polish_cached_scale(&mut scale, &mut rows, &mut coverage));
+        assert_eq!(scale[3], 1.);
+        let mut actual = [0.0_f64; 4];
+        for j in 0..4 {
+            for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                let i = a.row_idx[p];
+                let v = (a.values[p] * scale[i] * scale[j]).abs();
+                actual[i] = actual[i].max(v);
+                actual[j] = actual[j].max(v);
+            }
+        }
+        assert_eq!(actual[..], rows[..]);
+        assert!(actual[..3].iter().all(|v| (0.25..=4.).contains(v)));
+        a.values[0] = 1e55;
+        assert!(!a.verify_or_polish_cached_scale(&mut scale, &mut rows, &mut coverage));
+        a.values[0] = f64::from_bits(1);
+        assert!(!a.verify_or_polish_cached_scale(&mut scale, &mut rows, &mut coverage));
     }
 
     #[test]

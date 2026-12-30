@@ -2,6 +2,35 @@
 
 All notable changes to `native-hsl` are documented in this file.
 
+## [2.0.0-alpha.1] (local, unreleased)
+
+### Inverse subsets and complex solves
+
+- Added `inv_diag` and `selected_inv` to Rust, the C handle API and Python. The implementation traverses actual numeric panels in reverse and handles both pivot sizes, delayed columns and compact factors. Rust, C and plain Python return lower CSC. The SciPy adapter mirrors the stored pattern, including explicit zeros.
+- Added Rust `Complex64`, `ComplexCscMatrix` and `ComplexSolver` for complex symmetric and Hermitian indefinite systems. The numeric phase is single-threaded FP64. Only the Hermitian mode returns inertia.
+- Real inverse queries reject singular or statically perturbed factors. A mixed factor is upgraded to FP64. The queries also check for rank loss under a small relative perturbation of a single stored coefficient. With refinement enabled, the solver can correct isolated sensitive directions when the complement is definite. Separate columns check the correction.
+
+### Factorization and repeated solves
+
+- Added a logarithmic scaling pass for saddle systems in heterogeneous units. It keeps a matching during the continuous fit and rechecks it after coefficient changes. The scaling calculation can handle isolated rows and redundant constraints. This corrects false singularity and loss of precision on regularized systems with nearly identical row norms. An unexpected rank loss can trigger an additional scaling search and one refactor.
+- Scaled delicate 2x2 pivots by powers of two and compensated the products in determinants and multipliers. Extreme ranges use separate product exponents. Pure off-diagonal pivots can solve finite scaled right-hand sides even when the inverse would overflow.
+- Fixed a backward-error overflow that allowed inconsistent singular right-hand sides through the Rust solve APIs. The ordinary singular check also reuses the triangular solve workspace.
+- The stored pattern now supplies a lower bound on nullity for each component, including for complex factors. In coupled deficient components the real solver tests pivots more strictly and accounts for cancellation after exchange pivots. A real factorization that still contradicts the bound after a retry returns a numerical error. The numerical phase also checks the active pattern after removing stored zeros. An inactive diagonal can become a pivot on the next refactor. Structurally forced zeros preserve the verified scale cache. Rows that become empty recover unit scale so previous coefficients cannot distort a static perturbation.
+- Added AArch64 NEON microkernels for real FP64 and FP32 frontal products, triangular updates and solve operations. The C SIMD identifier for NEON is 3.
+- Reduced the work for ordinary 2x2 solves, kept AVX-512 forward substitution in register strips and grouped the transpose dot products. The backward-error calculation now obtains all three norms in one pass.
+- Added narrow-band symbolic elimination, a checked regular-grid ordering and a matching-based candidate for strongly coupled indefinite systems. Auto ordering can change fill, pivot sequences and the inertia reported near rank deficiency.
+- Reduced copying on large frontal assemblies and added a checked AVX-512 diagonal tile. A serial problem with mostly narrow fronts can store occasional larger fronts in the same compact arena. It reuses the wide solve kernels and matches delayed rows by identity. Pivot hints and cached scaling are rechecked during refactorization. The solver can reuse a solve plan when the symbolic tree and eliminated row sets permit it.
+- C and Python report the actual backward error and refinement step count from the most recent successful nonempty solve. A batch reports the maximum of each metric over its columns. The SciPy adapter combines both halves of a complex right-hand side in the same real batch. Empty Python batches now check that the handle is factored, including with a legacy vector-only library. A failed SciPy refactor can be inspected with `repr` after closing.
+- Pattern-only C analysis now treats each stored diagonal as potentially nonzero. An analysis with values can also recognize explicit numerical zeros. Public symbolic assembly checks the mapping back to the original lower CSC. It sets the same pattern fingerprint as ordinary analysis. FP32 factorization validates the input structure before reading it. Compact buffers report allocation failures for panel and contribution growth.
+- MA57 workspace expansion supports overlapping buffers and reclaims stale registrations at the destination.
+- Reworked multi-RHS refinement, rejection of non-finite solutions and failed-refactor state in the C and Python wrappers. Added compensation for high fan-in and a stricter pivot retry for singular compact chains with extreme multiplier growth.
+
+### Compatibility
+
+- Existing MA27 and MA57 exports and C structure layouts are unchanged. The two real inverse queries are additive.
+- Low-level Rust symbolic and numeric storage is now read-only through the factor handles. Code that constructed those records by struct literal, modified a panel or called `MixedFactor::stats_mut` must use the solver or checked constructors. Low-level solves require the analysis that produced the factor or a clone of that analysis.
+- [Design, verification and measurements](docs/ALPHA.md) cover the numerical limitations and scope of this alpha.
+
 ## [1.0.1] - 2026-12-27
 
 Real-world IPOPT 3.14 reliability fixes, automatic narrow-band `LDL^T` fast path for 1D optimal-control chains, two-level parallel triangular solve improvements, and cached scaling + speculative `1x1`/`2x2` pivot-sequence replay across consecutive interior-point iterations.

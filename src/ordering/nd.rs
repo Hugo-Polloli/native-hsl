@@ -25,13 +25,13 @@
 //!    - Coarse density guard stopping coarsening when `n <= 512` and edge density `>= 15%`
 //!      to prevent near-clique collapse while staying inside Dinic's exact 512-node budget,
 //!    - Fast coarse-graph builder: reusable direct-indexed `marker`/`pos` array for
-//!      sequential `coarse_n <= 65536`, and L1-resident packed 512-slot hash table for
+//!      sequential `coarse_n <= 65536`, and generation-tagged 512-slot hash table for
 //!      parallel chunks with parallel CSR concatenation.
 //! 4. Reusable `BisectWorkspace` with flat-CSR Dinic max-flow, 3-pass coarsest edge-cut FM
 //!    refinement prior to Dinic min-vertex-cover extraction, frontier-list GGGP, and
 //!    adaptive trial budget (`8` top-level, `4` mid, `3` near-leaf).
 //! 5. Boundary-list `O(|S|)` FM vertex-separator refinement with packed `u64` heap keys,
-//!    heap-jam-free feasible peeking, incremental dirty-only rollback `edeg` repair, and
+//!    balance checks, boundary degree rollback and
 //!    compact `u32` workspace reused across all uncoarsening levels.
 //! 6. Exact ancestor-separator halo tracking with bitset Halo Minimum Degree on leaf
 //!    subgraphs (`n <= LEAF_SIZE = 128`), falling back to `super::amd::compute_amd` when
@@ -1271,7 +1271,7 @@ fn extract_three_subgraphs(
     };
 
     if let Some(p) = pool
-        && g.n >= 4096
+        && g.n >= 2048
         && p.available_helpers() > 0
     {
         let out_slots: [Mutex<Option<Graph>>; 3] =
@@ -1316,6 +1316,10 @@ struct CoarsenScratch {
     nbr_mark: Vec<u32>,
     nbr_mark_id: u32,
     inv_norm: Vec<f32>,
+    order: Vec<u32>,
+    pairs: Vec<(u32, u32)>,
+    sibs: Vec<(u32, u32)>,
+    deg: Vec<u32>,
 }
 
 impl CoarsenScratch {
@@ -1327,6 +1331,10 @@ impl CoarsenScratch {
             nbr_mark: Vec::new(),
             nbr_mark_id: 0,
             inv_norm: Vec::new(),
+            order: Vec::new(),
+            pairs: Vec::new(),
+            sibs: Vec::new(),
+            deg: Vec::new(),
         }
     }
 
@@ -1542,10 +1550,14 @@ fn coarsen_hem(
 
     // Sequential 96-bucket log-linear degree bucketing + in-bucket Fisher-Yates shuffle.
     // Produces the exact same uniform random distribution within every degree bucket as a
-    // full shuffle + stable bucket sort, with zero `perm` allocation and sequential `xadj` reads.
+    // full shuffle + stable bucket sort, with reusable scratch buffers and compact cached degrees.
+    let mut deg = std::mem::take(&mut scratch.deg);
+    deg.resize(n, 0);
     let mut bucket_counts = [0usize; DEG_BUCKETS];
     for u in 0..n {
-        bucket_counts[deg_bucket(g.degree(u))] += 1;
+        let d = g.xadj[u + 1] - g.xadj[u];
+        deg[u] = u32::try_from(d).unwrap_or(u32::MAX);
+        bucket_counts[deg_bucket(d)] += 1;
     }
     let mut bucket_start = [0usize; DEG_BUCKETS + 1];
     for b in 0..DEG_BUCKETS {
@@ -1554,9 +1566,10 @@ fn coarsen_hem(
     let mut bucket_off = [0usize; DEG_BUCKETS];
     bucket_off.copy_from_slice(&bucket_start[..DEG_BUCKETS]);
 
-    let mut order = vec![0u32; n];
+    let mut order = std::mem::take(&mut scratch.order);
+    order.resize(n, 0);
     for u in 0..n {
-        let b = deg_bucket(g.degree(u));
+        let b = deg_bucket(deg[u] as usize);
         order[bucket_off[b]] = u as u32;
         bucket_off[b] += 1;
     }
@@ -1571,21 +1584,21 @@ fn coarsen_hem(
     let unweighted = g.is_unweighted();
     let unit_v = g.vwgt.is_empty();
 
-    // Fast 64-vertex triangle probe on level 0: skip Jaccard on triangle-free (bipartite KKT) level 0.
+    // Skip Jaccard on fine graphs with no triangles in the sample.
     let mut use_jaccard = true;
-    if level == 0 && n > 256 {
+    if use_jaccard && level == 0 && n > 256 {
         let mut has_tri = false;
         let stride = (n / 64).max(1);
         let mut idx = 0usize;
         'probe: while idx < n {
             let u = order[idx] as usize;
             idx += stride;
-            let s = g.xadj[u];
-            let e = g.xadj[u + 1];
-            let du = e - s;
+            let du = deg[u] as usize;
             if du < 2 || du > JACCARD_MAX_DEG {
                 continue;
             }
+            let s = g.xadj[u];
+            let e = s + du;
             let mid = scratch.next_nbr_mark(n);
             let nbr_mark = &mut scratch.nbr_mark[..n];
             for &x in &g.adjncy[s..e] {
@@ -1593,12 +1606,12 @@ fn coarsen_hem(
             }
             for &v_u32 in &g.adjncy[s..e] {
                 let v = v_u32 as usize;
-                let vs = g.xadj[v];
-                let ve = g.xadj[v + 1];
-                if ve - vs > JACCARD_MAX_DEG {
+                let dv = deg[v] as usize;
+                if dv > JACCARD_MAX_DEG {
                     continue;
                 }
-                for &y in &g.adjncy[vs..ve] {
+                let vs = g.xadj[v];
+                for &y in &g.adjncy[vs..vs + dv] {
                     if nbr_mark[y as usize] == mid {
                         has_tri = true;
                         break 'probe;
@@ -1620,8 +1633,36 @@ fn coarsen_hem(
         let inv_norm = &mut scratch.inv_norm[..n];
         if unweighted {
             for u in 0..n {
-                let d = g.degree(u).max(1) as f32;
+                let d = deg[u].max(1) as f32;
                 inv_norm[u] = 1.0 / d.sqrt();
+            }
+        } else if let Some(p) = pool
+            && n >= PAR_COARSE_MIN_N
+            && p.available_helpers() > 0
+        {
+            let par_w = (p.available_helpers() + 1).min(p.num_threads);
+            let n_chunks = (par_w * 2).min(n / 1024).max(2);
+            let chunk_size = n.div_ceil(n_chunks);
+            let actual_chunks = n.div_ceil(chunk_size);
+            let slots: Vec<Mutex<Option<Vec<f32>>>> =
+                (0..actual_chunks).map(|_| Mutex::new(None)).collect();
+            p.par_for(actual_chunks, |c| {
+                let start = c * chunk_size;
+                let end = (start + chunk_size).min(n);
+                let mut local = Vec::with_capacity(end - start);
+                for u in start..end {
+                    let mut wd = 0u64;
+                    for &ew in &g.adjwgt[g.xadj[u]..g.xadj[u + 1]] {
+                        wd += ew as u64;
+                    }
+                    local.push(1.0 / (wd.max(1) as f32).sqrt());
+                }
+                *slots[c].lock().unwrap() = Some(local);
+            });
+            for (c, slot) in slots.into_iter().enumerate() {
+                let start = c * chunk_size;
+                let local = slot.into_inner().unwrap().unwrap();
+                inv_norm[start..start + local.len()].copy_from_slice(&local);
             }
         } else {
             for u in 0..n {
@@ -1635,7 +1676,12 @@ fn coarsen_hem(
     }
 
     let mut cmap = vec![u32::MAX; n];
-    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity((n * 3) / 4 + 16);
+    let mut pairs = std::mem::take(&mut scratch.pairs);
+    pairs.clear();
+    let pairs_cap = (n * 3) / 4 + 16;
+    if pairs.capacity() < pairs_cap {
+        pairs.reserve(pairs_cap - pairs.len());
+    }
     let mut matched_pairs = 0usize;
 
     // Phase 1: Sorted Jaccard + Normalized Heavy-Edge Matching.
@@ -1653,13 +1699,13 @@ fn coarsen_hem(
                 continue;
             }
             let mut best_v = u32::MAX;
-            let mut best_deg = usize::MAX;
+            let mut best_deg = u32::MAX;
             for &v_u32 in &g.adjncy[start..end] {
                 let v = v_u32 as usize;
                 if cmap[v] != u32::MAX {
                     continue;
                 }
-                let dv = g.degree(v);
+                let dv = deg[v];
                 if dv < best_deg {
                     best_deg = dv;
                     best_v = v_u32;
@@ -1668,6 +1714,98 @@ fn coarsen_hem(
                     }
                 }
             }
+            if best_v != u32::MAX {
+                let cid = pairs.len() as u32;
+                cmap[u] = cid;
+                cmap[best_v as usize] = cid;
+                pairs.push((u_u32, best_v));
+                matched_pairs += 1;
+            }
+        }
+    } else if !use_jaccard && !unweighted {
+        // Specialized weighted, non-Jaccard path hoisted outside vertex loop.
+        let inv_norm = &scratch.inv_norm[..n];
+        for &u_u32 in &order {
+            let u = u_u32 as usize;
+            if cmap[u] != u32::MAX {
+                continue;
+            }
+            let start = g.xadj[u];
+            let end = g.xadj[u + 1];
+            if start == end {
+                continue;
+            }
+            let wu = g.vwgt_of(u);
+            let inv_du = inv_norm[u];
+
+            let mut best_v = u32::MAX;
+            let mut best_score = -1.0f32;
+            let mut best_vw = u32::MAX;
+
+            for e in start..end {
+                let v_u32 = g.adjncy[e];
+                let v = v_u32 as usize;
+                if cmap[v] != u32::MAX {
+                    continue;
+                }
+                let wv = g.vwgt_of(v);
+                if wu.saturating_add(wv) > max_vwgt {
+                    continue;
+                }
+                let ew = g.adjwgt[e] as f32;
+                let score = ew * inv_du * inv_norm[v];
+                if score > best_score || (score == best_score && wv < best_vw) {
+                    best_score = score;
+                    best_vw = wv;
+                    best_v = v_u32;
+                }
+            }
+
+            if best_v != u32::MAX {
+                let cid = pairs.len() as u32;
+                cmap[u] = cid;
+                cmap[best_v as usize] = cid;
+                pairs.push((u_u32, best_v));
+                matched_pairs += 1;
+            }
+        }
+    } else if !use_jaccard {
+        // Specialized unweighted, non-unit-vertex, non-Jaccard path.
+        let inv_norm = &scratch.inv_norm[..n];
+        for &u_u32 in &order {
+            let u = u_u32 as usize;
+            if cmap[u] != u32::MAX {
+                continue;
+            }
+            let start = g.xadj[u];
+            let end = g.xadj[u + 1];
+            if start == end {
+                continue;
+            }
+            let wu = g.vwgt_of(u);
+            let inv_du = inv_norm[u];
+
+            let mut best_v = u32::MAX;
+            let mut best_score = -1.0f32;
+            let mut best_vw = u32::MAX;
+
+            for &v_u32 in &g.adjncy[start..end] {
+                let v = v_u32 as usize;
+                if cmap[v] != u32::MAX {
+                    continue;
+                }
+                let wv = g.vwgt_of(v);
+                if wu.saturating_add(wv) > max_vwgt {
+                    continue;
+                }
+                let score = 1.0f32 * inv_du * inv_norm[v];
+                if score > best_score || (score == best_score && wv < best_vw) {
+                    best_score = score;
+                    best_vw = wv;
+                    best_v = v_u32;
+                }
+            }
+
             if best_v != u32::MAX {
                 let cid = pairs.len() as u32;
                 cmap[u] = cid;
@@ -1695,7 +1833,7 @@ fn coarsen_hem(
             let mut best_score = -1.0f32;
             let mut best_vw = u32::MAX;
 
-            if use_jaccard && deg_u <= JACCARD_MAX_DEG {
+            if deg_u <= JACCARD_MAX_DEG {
                 // Fast pre-check: if 0 or 1 eligible unmatched neighbors, skip Jaccard stamping.
                 let mut elig_cnt = 0usize;
                 let mut lone_v = u32::MAX;
@@ -1748,23 +1886,32 @@ fn coarsen_hem(
                     };
                     let norm_w = ew * inv_du * inv_norm[v];
 
+                    let score = |jac: f32| {
+                        if level == 0 {
+                            jac + 0.05 * norm_w
+                        } else {
+                            norm_w + JAC_ALPHA * jac
+                        }
+                    };
                     let jac = if deg_v <= JACCARD_MAX_DEG {
+                        // v belongs to N(u) but not N(v). Bound the
+                        // intersection before scanning its adjacency.
+                        // Score and tie-break in the same precision as
+                        // the comparison using the actual intersection.
+                        let top = (deg_u - 1).min(deg_v);
+                        let bound = score(top as f32 / (deg_u + deg_v - top) as f32);
+                        if bound < best_score || (bound == best_score && wv >= best_vw) {
+                            continue;
+                        }
                         let mut common = 0usize;
                         for &y in &g.adjncy[v_start..v_end] {
                             common += usize::from(nbr_mark[y as usize] == mid);
                         }
-                        let denom = (deg_u + deg_v - common).max(1) as f32;
-                        (common as f32) / denom
+                        (common as f32) / ((deg_u + deg_v - common) as f32)
                     } else {
-                        0.0
+                        0.
                     };
-
-                    let score = if level == 0 {
-                        jac + 0.05 * norm_w
-                    } else {
-                        norm_w + JAC_ALPHA * jac
-                    };
-
+                    let score = score(jac);
                     if score > best_score || (score == best_score && wv < best_vw) {
                         best_score = score;
                         best_vw = wv;
@@ -1828,11 +1975,11 @@ fn coarsen_hem(
     if coarse_est * 100 > n * COARSEN_2HOP_GUARD_PCT && coarse_est > COARSE_LIMIT {
         let avg_deg = (g.adjncy.len() / n.max(1)).max(2);
         let hub_deg_cap = (avg_deg * 4).max(32);
-        let mut sibs: Vec<(usize, u32)> = Vec::new();
+        let mut sibs = std::mem::take(&mut scratch.sibs);
 
         for &h_u32 in &order {
             let h = h_u32 as usize;
-            let dh = g.degree(h);
+            let dh = deg[h] as usize;
             if dh < 2 || dh > hub_deg_cap {
                 continue;
             }
@@ -1840,7 +1987,7 @@ fn coarsen_hem(
             for &v_u32 in &g.adjncy[g.xadj[h]..g.xadj[h + 1]] {
                 let v = v_u32 as usize;
                 if cmap[v] == u32::MAX {
-                    sibs.push((g.degree(v), v_u32));
+                    sibs.push((deg[v], v_u32));
                 }
             }
             if sibs.len() < 2 {
@@ -1866,6 +2013,7 @@ fn coarsen_hem(
                 }
             }
         }
+        scratch.sibs = sibs;
         coarse_est = n - matched_pairs;
     }
 
@@ -1909,6 +2057,9 @@ fn coarsen_hem(
     }
 
     let coarse_g = build_coarse_graph(g, &cmap, &pairs, pool, scratch);
+    scratch.deg = deg;
+    scratch.order = order;
+    scratch.pairs = pairs;
     (coarse_g, cmap)
 }
 
@@ -2186,6 +2337,17 @@ fn build_coarse_chunk_ht(
     cu_start: usize,
     cu_end: usize,
 ) -> CoarseChunk {
+    build_coarse_chunk_ht_with_gen(g, cmap, pairs, cu_start, cu_end, 0)
+}
+
+fn build_coarse_chunk_ht_with_gen(
+    g: &Graph,
+    cmap: &[u32],
+    pairs: &[(u32, u32)],
+    cu_start: usize,
+    cu_end: usize,
+    init_gen: u32,
+) -> CoarseChunk {
     let local_n = cu_end - cu_start;
     let mut edge_est = 0usize;
     for &(u1, u2) in &pairs[cu_start..cu_end] {
@@ -2202,8 +2364,10 @@ fn build_coarse_chunk_ht(
     let mut vwgt: Vec<u32> = Vec::with_capacity(local_n);
     let mut max_vwgt = 0u32;
 
-    let mut ht = [(u32::MAX, 0u32); HT_SIZE];
-    let mut touched: Vec<u16> = Vec::with_capacity(128);
+    let mut ht_keys = [0u32; HT_SIZE];
+    let mut ht_pos = [0usize; HT_SIZE];
+    let mut ht_tags = [0u32; HT_SIZE];
+    let mut generation = init_gen;
 
     let mut fb_marker: Vec<u32> = Vec::new();
     let mut fb_pos: Vec<u32> = Vec::new();
@@ -2244,7 +2408,11 @@ fn build_coarse_chunk_ht(
         };
 
         if raw_deg <= HT_SIZE / 2 {
-            touched.clear();
+            generation = generation.wrapping_add(1);
+            if generation == 0 {
+                ht_tags.fill(0);
+                generation = 1;
+            }
             for &u_u32 in &members {
                 if u_u32 == u32::MAX {
                     break;
@@ -2260,16 +2428,17 @@ fn build_coarse_chunk_ht(
                         }
                         let mut slot = ((cv.wrapping_mul(0x9E37_79B1)) as usize) & HT_MASK;
                         loop {
-                            let (k, p) = ht[slot];
-                            if k == cv {
-                                adjwgt[p as usize] = adjwgt[p as usize].saturating_add(1);
-                                break;
-                            }
-                            if k == u32::MAX {
-                                ht[slot] = (cv, adjncy.len() as u32);
-                                touched.push(slot as u16);
+                            if ht_tags[slot] != generation {
+                                ht_tags[slot] = generation;
+                                ht_keys[slot] = cv;
+                                ht_pos[slot] = adjncy.len();
                                 adjncy.push(cv);
                                 adjwgt.push(1);
+                                break;
+                            }
+                            if ht_keys[slot] == cv {
+                                let p = ht_pos[slot];
+                                adjwgt[p] = adjwgt[p].saturating_add(1);
                                 break;
                             }
                             slot = (slot + 1) & HT_MASK;
@@ -2284,25 +2453,23 @@ fn build_coarse_chunk_ht(
                         let ew = g.adjwgt[e];
                         let mut slot = ((cv.wrapping_mul(0x9E37_79B1)) as usize) & HT_MASK;
                         loop {
-                            let (k, p) = ht[slot];
-                            if k == cv {
-                                adjwgt[p as usize] = adjwgt[p as usize].saturating_add(ew);
-                                break;
-                            }
-                            if k == u32::MAX {
-                                ht[slot] = (cv, adjncy.len() as u32);
-                                touched.push(slot as u16);
+                            if ht_tags[slot] != generation {
+                                ht_tags[slot] = generation;
+                                ht_keys[slot] = cv;
+                                ht_pos[slot] = adjncy.len();
                                 adjncy.push(cv);
                                 adjwgt.push(ew);
+                                break;
+                            }
+                            if ht_keys[slot] == cv {
+                                let p = ht_pos[slot];
+                                adjwgt[p] = adjwgt[p].saturating_add(ew);
                                 break;
                             }
                             slot = (slot + 1) & HT_MASK;
                         }
                     }
                 }
-            }
-            for &slot in &touched {
-                ht[slot as usize].0 = u32::MAX;
             }
         } else {
             if fb_marker.is_empty() {
@@ -2351,6 +2518,7 @@ fn build_coarse_chunk_ht(
 // =============================================================================
 
 struct BisectWorkspace {
+    deferred: Vec<(i64, usize)>,
     bfs_dist: Vec<u32>,
     bfs_queue: Vec<u32>,
     side: Vec<u8>,
@@ -2379,6 +2547,7 @@ impl BisectWorkspace {
             frontier: Vec::with_capacity(n),
             gain: vec![0i64; n],
             moved: Vec::with_capacity(n),
+            deferred: Vec::new(),
             heap: BinaryHeap::new(),
             l_verts: Vec::with_capacity(n / 2 + 16),
             r_verts: Vec::with_capacity(n / 2 + 16),
@@ -2553,6 +2722,11 @@ fn refine_edge_cut_ws(g: &Graph, bws: &mut BisectWorkspace) {
     for _pass in 0..3 {
         let mut improved = false;
         bws.visited.fill(false);
+        bws.heap.clear();
+        let use_heap = n > 80;
+        // Ineligible vertices can become feasible again on a later move.
+        // Match the scan's lowest-index tie break with the complemented id.
+        let deferred = &mut bws.deferred;
         for u in 0..n {
             let su = bws.side[u];
             let mut ext = 0i64;
@@ -2567,6 +2741,9 @@ fn refine_edge_cut_ws(g: &Graph, bws: &mut BisectWorkspace) {
                 }
             }
             bws.gain[u] = ext - int;
+            if use_heap {
+                bws.heap.push((bws.gain[u], !u));
+            }
         }
         let mut cur_delta = 0i64;
         let mut best_delta = 0i64;
@@ -2574,23 +2751,47 @@ fn refine_edge_cut_ws(g: &Graph, bws: &mut BisectWorkspace) {
         bws.moved.clear();
         let mut bad = 0usize;
         for _ in 0..n {
-            let mut best_u = usize::MAX;
-            let mut best_g = i64::MIN;
-            for u in 0..n {
-                if bws.visited[u] {
-                    continue;
+            let best_u = if use_heap {
+                let mut found = usize::MAX;
+                while let Some((gv, id)) = bws.heap.pop() {
+                    let u = !id;
+                    if bws.visited[u] || bws.gain[u] != gv {
+                        continue;
+                    }
+                    let su = bws.side[u] as usize;
+                    let other = 1 - su;
+                    let wu = g.vwgt_of(u) as u64;
+                    if w[other] + wu <= max_side && w[su] > wu {
+                        found = u;
+                        break;
+                    }
+                    deferred.push((gv, id));
                 }
-                let su = bws.side[u] as usize;
-                let other = 1 - su;
-                let wu = g.vwgt_of(u) as u64;
-                if w[other] + wu <= max_side && w[su] > wu && bws.gain[u] > best_g {
-                    best_g = bws.gain[u];
-                    best_u = u;
+                for entry in deferred.drain(..) {
+                    bws.heap.push(entry);
                 }
-            }
+                found
+            } else {
+                let mut bu = usize::MAX;
+                let mut bg = i64::MIN;
+                for u in 0..n {
+                    if bws.visited[u] {
+                        continue;
+                    }
+                    let su = bws.side[u] as usize;
+                    let other = 1 - su;
+                    let wu = g.vwgt_of(u) as u64;
+                    if w[other] + wu <= max_side && w[su] > wu && bws.gain[u] > bg {
+                        bg = bws.gain[u];
+                        bu = u;
+                    }
+                }
+                bu
+            };
             if best_u == usize::MAX {
                 break;
             }
+            let best_g = bws.gain[best_u];
             bws.visited[best_u] = true;
             let su = bws.side[best_u] as usize;
             let other = 1 - su;
@@ -2607,6 +2808,9 @@ fn refine_edge_cut_ws(g: &Graph, bws: &mut BisectWorkspace) {
                     bws.gain[v] -= 2 * ew;
                 } else {
                     bws.gain[v] += 2 * ew;
+                }
+                if use_heap && !bws.visited[v] {
+                    bws.heap.push((bws.gain[v], !v));
                 }
             }
             if cur_delta > best_delta {
@@ -3184,8 +3388,7 @@ struct FmWorkspace {
     pq: [BinaryHeap<u64>; 2],
     moves: Vec<(u32, u8, usize)>,
     pushed_log: Vec<u32>,
-    pushed_cur: Vec<u32>,
-    dirty: Vec<u32>,
+    backup: Vec<(u32, u32)>,
 }
 
 impl FmWorkspace {
@@ -3200,8 +3403,7 @@ impl FmWorkspace {
             pq: [BinaryHeap::new(), BinaryHeap::new()],
             moves: Vec::new(),
             pushed_log: Vec::new(),
-            pushed_cur: Vec::new(),
-            dirty: Vec::new(),
+            backup: Vec::new(),
         }
     }
 }
@@ -3210,22 +3412,20 @@ impl FmWorkspace {
 fn compute_edeg_single(g: &Graph, part: &[u8], u: usize, ws: &mut FmWorkspace) {
     let mut ea = 0u32;
     let mut eb = 0u32;
+    let neighbors = &g.adjncy[g.xadj[u]..g.xadj[u + 1]];
     if g.vwgt.is_empty() {
-        for &v_u32 in &g.adjncy[g.xadj[u]..g.xadj[u + 1]] {
-            match part[v_u32 as usize] {
-                0 => ea += 1,
-                1 => eb += 1,
-                _ => {}
-            }
+        for &v in neighbors {
+            let side = part[v as usize];
+            ea += u32::from(side == 0);
+            eb += u32::from(side == 1);
         }
     } else {
-        for &v_u32 in &g.adjncy[g.xadj[u]..g.xadj[u + 1]] {
-            let v = v_u32 as usize;
-            match part[v] {
-                0 => ea += g.vwgt[v],
-                1 => eb += g.vwgt[v],
-                _ => {}
-            }
+        for &v in neighbors {
+            let v = v as usize;
+            let side = part[v];
+            let weight = g.vwgt[v];
+            ea += if side == 0 { weight } else { 0 };
+            eb += if side == 1 { weight } else { 0 };
         }
     }
     ws.edeg0[u] = ea;
@@ -3303,14 +3503,13 @@ fn peek_feasible(
     pass_seed: u32,
     w: [u64; 3],
     move_cap: u64,
-    deferred: &mut Vec<u64>,
 ) -> Option<(i32, usize)> {
     let stamp = ws.stamp;
     let other = 1 - side;
     let edeg_other = if side == 0 { &ws.edeg1 } else { &ws.edeg0 };
-    deferred.clear();
+    let mut deferred = [0u64; 16];
+    let mut deferred_len = 0usize;
     let mut found = None;
-    let mut skips = 0usize;
     while let Some(&entry) = ws.pq[side].peek() {
         let (gain, u_u32) = unpack_pq(entry, pass_seed);
         let u = u_u32 as usize;
@@ -3329,13 +3528,13 @@ fn peek_feasible(
         }
         // Temporarily pop jammed vertex so smaller/feasible vertices beneath it can be seen.
         ws.pq[side].pop();
-        deferred.push(entry);
-        skips += 1;
-        if skips >= 16 {
+        deferred[deferred_len] = entry;
+        deferred_len += 1;
+        if deferred_len >= 16 {
             break;
         }
     }
-    for &e in deferred.iter() {
+    for &e in &deferred[..deferred_len] {
         ws.pq[side].push(e);
     }
     found
@@ -3358,39 +3557,55 @@ fn fm_pass(
 
     ws.stamp = ws.stamp.wrapping_add(1);
     if ws.stamp == 0 {
-        ws.locked_stamp[..g.n].fill(0);
+        ws.locked_stamp.fill(0);
         ws.stamp = 1;
     }
     let stamp = ws.stamp;
 
-    ws.pq[0].clear();
-    ws.pq[1].clear();
     ws.moves.clear();
     ws.pushed_log.clear();
 
     let unit_v = g.vwgt.is_empty();
     let sep_count = sep_verts.len();
+    if keep_edeg_exact {
+        ws.backup.clear();
+        ws.backup.extend(sep_verts.iter().map(|&u| {
+            let v = u as usize;
+            (ws.edeg0[v], ws.edeg1[v])
+        }));
+    }
 
+    // Linear-time O(k) Floyd heapification using recycled underlying vectors (zero alloc).
+    let mut v0 = std::mem::take(&mut ws.pq[0]).into_vec();
+    let mut v1 = std::mem::take(&mut ws.pq[1]).into_vec();
+    v0.clear();
+    v1.clear();
     if mode == FmMode::TwoSided {
+        v0.reserve(sep_count);
+        v1.reserve(sep_count);
         for &u_u32 in sep_verts.iter() {
             let u = u_u32 as usize;
             let wu = if unit_v { 1i32 } else { g.vwgt[u] as i32 };
-            ws.pq[0].push(pack_pq(wu - ws.edeg1[u] as i32, u_u32, pass_seed));
-            ws.pq[1].push(pack_pq(wu - ws.edeg0[u] as i32, u_u32, pass_seed));
+            v0.push(pack_pq(wu - ws.edeg1[u] as i32, u_u32, pass_seed));
+            v1.push(pack_pq(wu - ws.edeg0[u] as i32, u_u32, pass_seed));
         }
     } else if mode == FmMode::OnlyA {
+        v0.reserve(sep_count);
         for &u_u32 in sep_verts.iter() {
             let u = u_u32 as usize;
             let wu = if unit_v { 1i32 } else { g.vwgt[u] as i32 };
-            ws.pq[0].push(pack_pq(wu - ws.edeg1[u] as i32, u_u32, pass_seed));
+            v0.push(pack_pq(wu - ws.edeg1[u] as i32, u_u32, pass_seed));
         }
     } else {
+        v1.reserve(sep_count);
         for &u_u32 in sep_verts.iter() {
             let u = u_u32 as usize;
             let wu = if unit_v { 1i32 } else { g.vwgt[u] as i32 };
-            ws.pq[1].push(pack_pq(wu - ws.edeg0[u] as i32, u_u32, pass_seed));
+            v1.push(pack_pq(wu - ws.edeg0[u] as i32, u_u32, pass_seed));
         }
     }
+    ws.pq[0] = BinaryHeap::from(v0);
+    ws.pq[1] = BinaryHeap::from(v1);
 
     let init_w2 = w[2];
     let init_valid = is_partition_balanced(*w, g.tvwgt, g.max_vwgt);
@@ -3402,16 +3617,15 @@ fn fm_pass(
     let move_cap = strict_cap + (g.tvwgt / 20).max(g.max_vwgt as u64);
     let limit = (sep_count / 2).clamp(32, 256);
     let mut bad_moves = 0usize;
-    let mut deferred = Vec::with_capacity(16);
 
     for _ in 0..g.n {
         let feas0 = if mode != FmMode::OnlyB {
-            peek_feasible(g, part, ws, 0, pass_seed, *w, move_cap, &mut deferred)
+            peek_feasible(g, part, ws, 0, pass_seed, *w, move_cap)
         } else {
             None
         };
         let feas1 = if mode != FmMode::OnlyA {
-            peek_feasible(g, part, ws, 1, pass_seed, *w, move_cap, &mut deferred)
+            peek_feasible(g, part, ws, 1, pass_seed, *w, move_cap)
         } else {
             None
         };
@@ -3443,17 +3657,15 @@ fn fm_pass(
         w[side] += wu as u64;
         w[2] -= wu as u64;
 
-        ws.pushed_cur.clear();
         let p_start = ws.pushed_log.len();
 
-        let push_to_other_pq =
-            (other == 0 && mode != FmMode::OnlyB) || (other == 1 && mode != FmMode::OnlyA);
+        let push_to_other_pq = mode == FmMode::TwoSided;
         for &v_u32 in &g.adjncy[g.xadj[u]..g.xadj[u + 1]] {
             let v = v_u32 as usize;
             let pv = part[v];
             if pv == other as u8 {
                 part[v] = 3;
-                ws.pushed_cur.push(v_u32);
+                ws.pushed_log.push(v_u32);
                 let wv = g.vwgt_of(v) as u64;
                 w[other] -= wv;
                 w[2] += wv;
@@ -3472,10 +3684,8 @@ fn fm_pass(
             }
         }
 
-        let push_to_side_pq =
-            (side == 0 && mode != FmMode::OnlyB) || (side == 1 && mode != FmMode::OnlyA);
-        for idx in 0..ws.pushed_cur.len() {
-            let v_u32 = ws.pushed_cur[idx];
+        for idx in p_start..ws.pushed_log.len() {
+            let v_u32 = ws.pushed_log[idx];
             let v = v_u32 as usize;
             let wv = g.vwgt_of(v);
             let mut ea = 0u32;
@@ -3493,7 +3703,7 @@ fn fm_pass(
                             ws.edeg1[z] = ws.edeg1[z].saturating_sub(wv);
                             ws.edeg1[z]
                         };
-                        if push_to_side_pq && ws.locked_stamp[z] != stamp {
+                        if ws.locked_stamp[z] != stamp {
                             let new_gain = g.vwgt_of(z) as i32 - new_edeg as i32;
                             ws.pq[side].push(pack_pq(new_gain, z_u32, pass_seed));
                         }
@@ -3505,11 +3715,10 @@ fn fm_pass(
             ws.edeg1[v] = eb;
         }
 
-        for idx in 0..ws.pushed_cur.len() {
-            let v_u32 = ws.pushed_cur[idx];
+        for idx in p_start..ws.pushed_log.len() {
+            let v_u32 = ws.pushed_log[idx];
             let v = v_u32 as usize;
             part[v] = 2;
-            ws.pushed_log.push(v_u32);
             if ws.locked_stamp[v] != stamp {
                 let wv = g.vwgt_of(v) as i32;
                 if mode != FmMode::OnlyB {
@@ -3554,70 +3763,19 @@ fn fm_pass(
     }
 
     let rolled_back = best_step < ws.moves.len();
-    for step in (best_step..ws.moves.len()).rev() {
-        let (u_u32, side_u8, p_start) = ws.moves[step];
-        let p_end = if step + 1 < ws.moves.len() {
-            ws.moves[step + 1].2
-        } else {
-            ws.pushed_log.len()
-        };
-        let side = side_u8 as usize;
-        let other = 1 - side;
 
-        for &v_u32 in &ws.pushed_log[p_start..p_end] {
-            let v = v_u32 as usize;
-            part[v] = other as u8;
-            let wv = g.vwgt_of(v) as u64;
-            w[other] += wv;
-            w[2] -= wv;
-        }
-
-        let u = u_u32 as usize;
-        part[u] = 2;
-        let wu = g.vwgt_of(u) as u64;
-        w[side] -= wu;
-        w[2] += wu;
-    }
-
-    if rolled_back && keep_edeg_exact {
-        ws.sep_mark = ws.sep_mark.wrapping_add(1);
-        if ws.sep_mark == 0 {
-            ws.sep_stamp[..g.n].fill(0);
-            ws.sep_mark = 1;
-        }
-        let dm = ws.sep_mark;
-        ws.dirty.clear();
-
-        let p_start_best = ws.moves[best_step].2;
-        for step in best_step..ws.moves.len() {
-            let u_u32 = ws.moves[step].0;
-            let u = u_u32 as usize;
-            if part[u] == 2 && ws.sep_stamp[u] != dm {
-                ws.sep_stamp[u] = dm;
-                ws.dirty.push(u_u32);
+    if rolled_back {
+        // Replay the membership changes in reverse. The best weights
+        // were saved at the accepted prefix and need no recomputation.
+        let mut end = ws.pushed_log.len();
+        for &(u, side, start) in ws.moves[best_step..].iter().rev() {
+            for &v in &ws.pushed_log[start..end] {
+                part[v as usize] = 1 - side;
             }
-            for &x_u32 in &g.adjncy[g.xadj[u]..g.xadj[u + 1]] {
-                let x = x_u32 as usize;
-                if part[x] == 2 && ws.sep_stamp[x] != dm {
-                    ws.sep_stamp[x] = dm;
-                    ws.dirty.push(x_u32);
-                }
-            }
+            part[u as usize] = 2;
+            end = start;
         }
-        for &v_u32 in &ws.pushed_log[p_start_best..] {
-            let v = v_u32 as usize;
-            for &x_u32 in &g.adjncy[g.xadj[v]..g.xadj[v + 1]] {
-                let x = x_u32 as usize;
-                if part[x] == 2 && ws.sep_stamp[x] != dm {
-                    ws.sep_stamp[x] = dm;
-                    ws.dirty.push(x_u32);
-                }
-            }
-        }
-        for idx in 0..ws.dirty.len() {
-            let x = ws.dirty[idx] as usize;
-            compute_edeg_single(g, part, x, ws);
-        }
+        *w = best_w;
     }
 
     if best_step > 0 {
@@ -3628,7 +3786,7 @@ fn fm_pass(
         };
         ws.sep_mark = ws.sep_mark.wrapping_add(1);
         if ws.sep_mark == 0 {
-            ws.sep_stamp[..g.n].fill(0);
+            ws.sep_stamp.fill(0);
             ws.sep_mark = 1;
         }
         let sm = ws.sep_mark;
@@ -3646,6 +3804,25 @@ fn fm_pass(
             if part[v] == 2 && ws.sep_stamp[v] != sm {
                 ws.sep_stamp[v] = sm;
                 sep_verts.push(v_u32);
+            }
+        }
+    }
+
+    if rolled_back && keep_edeg_exact {
+        if best_step == 0 {
+            // Nothing was committed. The initial separator is unchanged,
+            // so restore its weighted degrees without touching adjacency.
+            for (&u, &(a, b)) in sep_verts.iter().zip(&ws.backup) {
+                let v = u as usize;
+                ws.edeg0[v] = a;
+                ws.edeg1[v] = b;
+            }
+        } else {
+            // After a partial rollback only the final boundary matters.
+            // One scan avoids a second traversal of every moved vertex
+            // and of every neighbor it pushed into the separator.
+            for &u in sep_verts.iter() {
+                compute_edeg_single(g, part, u as usize, ws);
             }
         }
     }
@@ -3820,6 +3997,80 @@ mod tests {
             .collect();
         assert_eq!(pos0.len(), 400);
         assert_eq!(pos0.last().unwrap() - pos0.first().unwrap() + 1, 400);
+    }
+
+    #[test]
+    fn separator_rollback_restores_membership_weights_and_degrees() {
+        let (n, ptr, rows) = grid_2d(19, 17);
+        let mut ws = FmWorkspace::new(n);
+        for weighted in [false, true] {
+            let mut g = Graph::from_csc(n, &ptr, &rows);
+            if weighted {
+                g.vwgt = (0..n).map(|u| 1 + (u % 5) as u32).collect();
+                g.tvwgt = g.vwgt.iter().map(|&x| u64::from(x)).sum();
+                g.max_vwgt = 5;
+            }
+            // Start with both a minimal straight cut and a thick cut
+            // that can improve substantially before the losing moves.
+            for radius in [0, 2] {
+                let mut part: Vec<u8> = (0..n)
+                    .map(|u| {
+                        let x = u % 19;
+                        if x < 9 - radius {
+                            0
+                        } else if x > 9 + radius {
+                            1
+                        } else {
+                            2
+                        }
+                    })
+                    .collect();
+                let mut sep: Vec<_> = (0..n).filter(|&u| part[u] == 2).map(|u| u as u32).collect();
+                for &u in &sep {
+                    compute_edeg_single(&g, &part, u as usize, &mut ws);
+                }
+                let mut w = partition_weights(&g, &part);
+                let initial = w[2];
+                for (seed, mode) in [
+                    FmMode::TwoSided,
+                    FmMode::OnlyA,
+                    FmMode::OnlyB,
+                    FmMode::TwoSided,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    fm_pass(
+                        &g,
+                        &mut part,
+                        &mut sep,
+                        &mut w,
+                        mode,
+                        seed as u32,
+                        &mut ws,
+                        true,
+                    );
+                    let (_, _, count) = assert_valid_separator(&g, &part);
+                    assert_eq!(w, partition_weights(&g, &part));
+                    assert_eq!(count, sep.len());
+                    let mut seen = vec![false; n];
+                    for &u in &sep {
+                        let u = u as usize;
+                        assert!(!std::mem::replace(&mut seen[u], true));
+                        assert_eq!(part[u], 2);
+                        let mut degree = [0u32; 3];
+                        for &v in &g.adjncy[g.xadj[u]..g.xadj[u + 1]] {
+                            let v = v as usize;
+                            degree[part[v] as usize] += g.vwgt_of(v);
+                        }
+                        assert_eq!([ws.edeg0[u], ws.edeg1[u]], [degree[0], degree[1]]);
+                    }
+                }
+                if radius > 0 {
+                    assert!(w[2] < initial);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4017,6 +4268,124 @@ mod tests {
         }
         let perm = compute_nested_dissection(n, &col_ptr, &row_idx);
         assert_bijection(&perm, n);
+    }
+
+    #[test]
+    fn coarse_hash_collision_and_wrap() {
+        // Force collisions, generation wrap and both sides of the
+        // hash-table size cutoff. Compare against direct accumulation.
+        let n_coarse = 600usize;
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(n_coarse);
+        let mut cmap: Vec<u32> = Vec::with_capacity(n_coarse + 4);
+        // First 4 coarse rows are merged pairs (u1, u2); remaining are singletons.
+        // We create n_fine = n_coarse + 4 fine vertices.
+        let mut fine_id = 0u32;
+        for cu in 0..n_coarse {
+            if cu < 4 {
+                let u1 = fine_id;
+                let u2 = fine_id + 1;
+                fine_id += 2;
+                pairs.push((u1, u2));
+                cmap.push(cu as u32);
+                cmap.push(cu as u32);
+            } else {
+                let u1 = fine_id;
+                fine_id += 1;
+                pairs.push((u1, u32::MAX));
+                cmap.push(cu as u32);
+            }
+        }
+        let n_fine = fine_id as usize;
+        let mut xadj = Vec::with_capacity(n_fine + 1);
+        let mut adjncy = Vec::new();
+        let mut adjwgt = Vec::new();
+        let vwgt = vec![1u32; n_fine];
+        xadj.push(0);
+
+        let base_cv = 20u32;
+        let colliding_cv = base_cv + HT_SIZE as u32;
+
+        for u in 0..n_fine {
+            let cu = cmap[u] as usize;
+            if u == 0 {
+                // Row 0 member 1: colliding keys + saturation edge
+                adjncy.push(base_cv + 4); // maps to base_cv
+                adjwgt.push(u32::MAX - 5);
+                adjncy.push(colliding_cv + 4); // collides with base_cv
+                adjwgt.push(42);
+            } else if u == 1 {
+                // Row 0 member 2: repeated neighbor base_cv (triggers saturation) + self-edge
+                adjncy.push(0); // self-edge to cu=0
+                adjwgt.push(9);
+                adjncy.push(base_cv + 4);
+                adjwgt.push(100);
+            } else if cu == 1 && u == 2 {
+                // Raw degree 255 (128 + 127)
+                for k in 0..128u32 {
+                    adjncy.push(20 + k);
+                    adjwgt.push(k + 1);
+                }
+            } else if cu == 1 && u == 3 {
+                for k in 0..127u32 {
+                    adjncy.push(20 + k);
+                    adjwgt.push(k + 2);
+                }
+            } else if cu == 2 && u == 4 {
+                // Raw degree 256 (128 + 128 -> exact HT_SIZE/2 boundary)
+                for k in 0..128u32 {
+                    adjncy.push(30 + k);
+                    adjwgt.push(3);
+                }
+            } else if cu == 2 && u == 5 {
+                for k in 0..128u32 {
+                    adjncy.push(158 + k);
+                    adjwgt.push(4);
+                }
+            } else if cu == 3 && u == 6 {
+                // Raw degree 257 (129 + 128 -> high-degree fallback)
+                for k in 0..129u32 {
+                    adjncy.push(30 + k);
+                    adjwgt.push(5);
+                }
+            } else if cu == 3 && u == 7 {
+                for k in 0..128u32 {
+                    adjncy.push(159 + k);
+                    adjwgt.push(6);
+                }
+            } else if cu < 12 {
+                // Extra rows to cross u32::MAX -> 0 -> 1 wraparound
+                adjncy.push(base_cv + 4);
+                adjwgt.push(7);
+                adjncy.push(colliding_cv + 4);
+                adjwgt.push(8);
+            }
+            xadj.push(adjncy.len());
+        }
+
+        let g = Graph {
+            n: n_fine,
+            xadj,
+            adjncy,
+            adjwgt,
+            vwgt,
+            tvwgt: n_fine as u64,
+            max_vwgt: 1,
+            halo_xadj: Vec::new(),
+            halo_nbrs: Vec::new(),
+        };
+
+        let mut scratch = CoarsenScratch::new();
+        let ref_g = build_coarse_direct(&g, &cmap, &pairs, &mut scratch);
+        let ht_ch = build_coarse_chunk_ht_with_gen(&g, &cmap, &pairs, 0, n_coarse, u32::MAX - 2);
+
+        assert_eq!(ht_ch.xadj, ref_g.xadj);
+        assert_eq!(ht_ch.adjncy, ref_g.adjncy);
+        assert_eq!(ht_ch.adjwgt, ref_g.adjwgt);
+        assert_eq!(ht_ch.vwgt, ref_g.vwgt);
+        assert_eq!(ht_ch.max_vwgt, ref_g.max_vwgt);
+        // Verify saturation on row 0's first edge (base_cv).
+        assert_eq!(ht_ch.adjncy[0], base_cv);
+        assert_eq!(ht_ch.adjwgt[0], u32::MAX);
     }
 
     #[test]

@@ -2,9 +2,9 @@
 # or derived from STFC or the Harwell Subroutine Library (HSL).
 [package]
 name = "native-hsl"
-version = "1.0.1"
+version = "2.0.0-alpha.1"
 edition = "2024"
-description = "Pure-Rust AVX-512 + multi-threaded multifrontal symmetric indefinite LDL^T sparse direct linear solver. Independent project, not affiliated with, endorsed by, or derived from STFC or the Harwell Subroutine Library (HSL)."
+description = "Pure Rust multifrontal symmetric indefinite LDL^T solver with selected inversion, AVX-512, AVX2 and ARM64 NEON. Independent project, not affiliated with, endorsed by, or derived from STFC or the Harwell Subroutine Library (HSL)."
 license = "PolyForm-Noncommercial-1.0.0"
 
 [lib]

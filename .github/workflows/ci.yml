@@ -304,6 +304,10 @@ jobs:
             -Ltarget/release -lnative_hsl -lm -Wl,-rpath,"$(pwd)/target/release" \
             -o /tmp/native_hsl_c_smoke
           /tmp/native_hsl_c_smoke
+          cc -std=c99 -O2 -Wall -Wextra -Werror -Iinclude tests/selected_abi.c \
+            -Ltarget/release -lnative_hsl -lm -Wl,-rpath,"$(pwd)/target/release" \
+            -o /tmp/native_hsl_selected
+          /tmp/native_hsl_selected
 
       - name: C-ABI v1.0 smoke test (Windows MSVC)
         if: steps.cpu.outputs.can_exec == 'true' && runner.os == 'Windows'
@@ -370,6 +374,11 @@ jobs:
           $env:PATH = "$(Join-Path (Get-Location) 'target\release');$env:PATH"
           & $exeFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $selected = Join-Path $env:RUNNER_TEMP 'native_hsl_selected.exe'
+          cl /nologo /O2 /W4 /WX /Iinclude tests\selected_abi.c target\release\native_hsl.dll.lib /Fe:$selected
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $selected
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Python ctypes and CoinHSL MA27/MA57 export smoke test
         if: steps.cpu.outputs.can_exec == 'true'
@@ -378,6 +387,8 @@ jobs:
           NATIVE_HSL_COINHSL_LIB: ${{ matrix.coinhsl_lib_rel }}
         shell: bash
         run: |
+          python3 -S tests/test_selected.py -v
+          python3 tests/test_selected.py -v
           python3 - <<'PY'
           import ctypes, os, sys
           sys.path.insert(0, os.getcwd())

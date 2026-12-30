@@ -12,7 +12,7 @@
 //!   with local explicit-zero guard on sparse trees, FLOP-guarded relaxed multi-child absorption,
 //!   large-front anti-fragmentation amalgamation at `fp >= 512` with `<= 5%` explicit zeros,
 //!   bounded width-adaptive small-sibling leaf packing) and $O(n)$ invariant-preserving
-//!   non-root giant-supernode splitting (`ncols > 256`, keeping roots unsplit).
+//!   width-aware non-root supernode splitting (keeping roots unsplit).
 
 /// Supernode assembly tree over postordered columns `0..n`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
 
 /// Iterative path-compressing disjoint-set `find` over compact `u32` indices.
 #[inline]
-fn dsu_find_u32(parent: &mut [u32], mut x: u32) -> u32 {
+pub(crate) fn dsu_find_u32(parent: &mut [u32], mut x: u32) -> u32 {
     let mut r = x;
     while parent[r as usize] != r {
         r = parent[r as usize];
@@ -150,121 +150,101 @@ pub fn build_etree(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> Vec<isize>
 ///
 /// Returns `(post, inv_post)` where `post[new] = old` and `inv_post[old] = new`.
 pub fn postorder_etree(parent: &[isize]) -> (Vec<usize>, Vec<usize>) {
+    const END: usize = usize::MAX;
     let n = parent.len();
-    if n == 0 {
-        return (Vec::new(), Vec::new());
-    }
-
-    // Build CSR of children, collect roots, and check if `parent` is already topological
-    // (`parent[j] > j` for all non-roots, which is always true for elimination trees).
-    let mut child_counts = vec![0usize; n];
-    let mut roots = Vec::new();
-    let mut is_topological = true;
+    let mut head = vec![END; n];
+    let mut inv = Vec::with_capacity(n);
+    let mut size = vec![1usize; n];
+    let mut end = 0;
+    let mut topological = true;
+    // Use the output arrays for a linked child list. An elimination
+    // tree already orders descendants before their ancestors.
     for (j, &p) in parent.iter().enumerate() {
         if p < 0 {
-            roots.push(j);
+            end += size[j];
+            inv.push(end - 1);
         } else {
-            let pu = p as usize;
-            debug_assert!(pu < n, "parent[{j}] = {p} out of bounds for n = {n}");
-            if pu <= j {
-                is_topological = false;
-            }
-            child_counts[pu] += 1;
+            let p = p as usize;
+            topological &= p > j;
+            inv.push(std::mem::replace(&mut head[p], j));
+            size[p] += size[j];
         }
     }
 
-    let mut child_ptr = vec![0usize; n + 1];
-    for u in 0..n {
-        child_ptr[u + 1] = child_ptr[u] + child_counts[u];
-    }
-    let mut children = vec![0usize; child_ptr[n]];
-    let mut write_pos = child_ptr[..n].to_vec();
-    for (j, &p) in parent.iter().enumerate() {
-        if p >= 0 {
-            let pu = p as usize;
-            children[write_pos[pu]] = j;
-            write_pos[pu] += 1;
+    // The public helper also supports forests with arbitrary labels.
+    // Only those need a separate parent-first traversal.
+    let mut order = Vec::new();
+    if !topological {
+        order.reserve(n);
+        order.extend((0..n).filter(|&j| parent[j] < 0));
+        let roots = order.len();
+        let mut start = 0;
+        while start < order.len() {
+            let mut c = head[order[start]];
+            while c != END {
+                order.push(c);
+                c = inv[c];
+            }
+            start += 1;
+        }
+        assert_eq!(order.len(), n, "parent array does not form a forest");
+        size.fill(1);
+        for &c in order[roots..].iter().rev() {
+            size[parent[c] as usize] += size[c];
+        }
+        end = 0;
+        for &j in &order[..roots] {
+            end += size[j];
+            inv[j] = end - 1;
         }
     }
 
-    // Compute exact subtree sizes: single forward pass when topological (no BFS allocation),
-    // falling back to BFS + reverse accumulation for arbitrary forest numberings.
-    let mut subtree_size = vec![1usize; n];
-    if is_topological {
-        for (j, &p) in parent.iter().enumerate() {
-            if p >= 0 {
-                subtree_size[p as usize] += subtree_size[j];
+    // Each parent owns a contiguous postorder interval ending at its
+    // own position. Place the largest child's interval immediately
+    // before it, then the next largest and so on. Every sibling link
+    // can now be overwritten with the child's final position.
+    let mut siblings = Vec::new();
+    let mut place = |j: usize| {
+        let a = head[j];
+        if a == END {
+            return;
+        }
+        let mut hi = inv[j];
+        let b = inv[a];
+        if b == END {
+            inv[a] = hi - 1;
+        } else if inv[b] == END {
+            // Children were prepended, hence a > b in a tie.
+            let (last, first) = if size[a] >= size[b] { (a, b) } else { (b, a) };
+            inv[last] = hi - 1;
+            inv[first] = hi - 1 - size[last];
+        } else {
+            siblings.clear();
+            let mut c = a;
+            while c != END {
+                siblings.push((size[c], c));
+                c = inv[c];
             }
+            siblings.sort_unstable();
+            for &(width, c) in siblings.iter().rev() {
+                inv[c] = hi - 1;
+                hi -= width;
+            }
+        }
+    };
+    if topological {
+        for j in (0..n).rev() {
+            place(j);
         }
     } else {
-        let mut bfs_order = Vec::with_capacity(n);
-        bfs_order.extend_from_slice(&roots);
-        let mut head = 0;
-        while head < bfs_order.len() {
-            let u = bfs_order[head];
-            head += 1;
-            for &c in &children[child_ptr[u]..child_ptr[u + 1]] {
-                bfs_order.push(c);
-            }
-        }
-        debug_assert_eq!(
-            bfs_order.len(),
-            n,
-            "parent array does not form a valid forest"
-        );
-
-        for &u in bfs_order.iter().rev() {
-            let p = parent[u];
-            if p >= 0 {
-                subtree_size[p as usize] += subtree_size[u];
-            }
+        for j in order {
+            place(j);
         }
     }
-
-    // Sort each node's children by ascending subtree size (smallest first, largest last).
-    for u in 0..n {
-        let start = child_ptr[u];
-        let end = child_ptr[u + 1];
-        let deg = end - start;
-        if deg == 2 {
-            let c0 = children[start];
-            let c1 = children[start + 1];
-            let s0 = subtree_size[c0];
-            let s1 = subtree_size[c1];
-            if s0 > s1 || (s0 == s1 && c0 > c1) {
-                children[start] = c1;
-                children[start + 1] = c0;
-            }
-        } else if deg > 2 {
-            children[start..end].sort_unstable_by_key(|&c| (subtree_size[c], c));
-        }
+    for (j, &k) in inv.iter().enumerate() {
+        head[k] = j;
     }
-
-    // Iterative DFS postorder traversal (reuse `write_pos` as `cur_child`).
-    write_pos.copy_from_slice(&child_ptr[..n]);
-    let cur_child = &mut write_pos;
-    let mut post = Vec::with_capacity(n);
-    let mut inv_post = vec![0usize; n];
-    let mut stack = Vec::with_capacity(256);
-
-    for &root in &roots {
-        stack.push(root);
-        while let Some(&u) = stack.last() {
-            let idx = cur_child[u];
-            if idx < child_ptr[u + 1] {
-                cur_child[u] = idx + 1;
-                stack.push(children[idx]);
-            } else {
-                stack.pop();
-                let k = post.len();
-                post.push(u);
-                inv_post[u] = k;
-            }
-        }
-    }
-
-    debug_assert_eq!(post.len(), n);
-    (post, inv_post)
+    (head, inv)
 }
 
 /// Exact Gilbert-Ng-Peyton (1994) column counts of the Cholesky / $LDL^T$ factor $L$
@@ -280,6 +260,16 @@ pub fn column_counts(
     row_idx: &[usize],
     parent: &[isize],
     post: &[usize],
+) -> Vec<usize> {
+    column_counts_in_order(n, col_ptr, row_idx, parent, post.iter().copied())
+}
+
+pub(super) fn column_counts_in_order(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    parent: &[isize],
+    post: impl ExactSizeIterator<Item = usize>,
 ) -> Vec<usize> {
     if n == 0 {
         return Vec::new();
@@ -297,32 +287,9 @@ pub fn column_counts(
         "n = {n} exceeds supported i32 index range"
     );
 
-    // Compute `first[j]`: minimum postorder index `k` of any descendant of `j` (including `j`).
-    // Also identify leaves of the elimination tree: `j` is a leaf iff `first[j]` is unset when
-    // `j = post[k]` is first reached.
     const UNSET: u32 = u32::MAX;
     let mut first = vec![UNSET; n];
     let mut delta = vec![0i32; n];
-
-    for (k, &j) in post.iter().enumerate() {
-        let ku = k as u32;
-        if first[j] == UNSET {
-            delta[j] = 1; // leaf of the elimination tree
-        }
-        let mut r = j as isize;
-        while r >= 0 && first[r as usize] == UNSET {
-            let ru = r as usize;
-            first[ru] = ku;
-            r = parent[ru];
-        }
-    }
-
-    // Subtract 1 from delta[parent[j]] for each child j of parent[j].
-    for &p in parent {
-        if p >= 0 {
-            delta[p as usize] -= 1;
-        }
-    }
 
     // Davis's directed postorder DSU: because vertices are visited in postorder, setting
     // `dsu_parent[j] = parent[j]` after finishing `j` guarantees that `dsu_find(prev)`
@@ -332,7 +299,14 @@ pub fn column_counts(
     let mut maxfirst = vec![-1i32; n];
     let mut prevleaf = vec![UNSET; n];
 
-    for (k, &j) in post.iter().enumerate() {
+    for (k, j) in post.enumerate() {
+        // A postorder completes the first child before any later
+        // sibling. The first child's earliest descendant is also
+        // the parent's earliest descendant. Only a leaf is unset.
+        if first[j] == UNSET {
+            first[j] = k as u32;
+            delta[j] = 1;
+        }
         let ju = j as u32;
         let ki = k as i32;
         let j_first = first[j] as i32;
@@ -355,18 +329,15 @@ pub fn column_counts(
             }
         }
 
-        // Single-write directed union with parent.
+        // Once linked, j can no longer be the lowest unfinished
+        // ancestor of a previous leaf. Its delta is final. Pass it
+        // up immediately, including the per-child subtraction.
         let p = parent[j];
         if p >= 0 {
+            let p = p as usize;
             dsu_parent[j] = p as u32;
-        }
-    }
-
-    // Accumulate delta bottom-up in postorder to get exact column counts.
-    for &j in post {
-        let p = parent[j];
-        if p >= 0 {
-            delta[p as usize] += delta[j];
+            first[p] = first[p].min(first[j]);
+            delta[p] += delta[j] - 1;
         }
     }
 
@@ -401,6 +372,9 @@ struct AmalgConfig {
     large_front_min: usize,
     large_front_max_ncols: usize,
     large_front_max_zero_frac: f64,
+    /// Allow a limited number of extra operations per entry of a large
+    /// quadratic update that can be removed by joining adjacent panels.
+    fuse_wide_updates: bool,
     /// Allow packing consecutive small sibling supernodes sharing the same parent
     /// up to `sibling_max_ncols` columns.
     merge_small_siblings: bool,
@@ -430,6 +404,7 @@ impl AmalgConfig {
                 large_front_min: 0,
                 large_front_max_ncols: 0,
                 large_front_max_zero_frac: 0.0,
+                fuse_wide_updates: false,
                 merge_small_siblings: false,
                 sibling_max_ncols: 0,
                 max_zero_frac: 0.0,
@@ -479,6 +454,7 @@ impl AmalgConfig {
             large_front_min: 512,
             large_front_max_ncols: panel_cap,
             large_front_max_zero_frac: 0.05,
+            fuse_wide_updates: false,
             merge_small_siblings: true,
             sibling_max_ncols,
             max_zero_frac: 0.25,
@@ -494,7 +470,7 @@ impl AmalgConfig {
 /// contiguous-preserving density-adaptive v2 supernode amalgamation + non-root
 /// giant-supernode splitting.
 ///
-/// Amalgamation rules (for `nemin > 1`, with `panel_cap = max(nemin, 256)`):
+/// For `nemin > 1`, the default panel cap is `max(nemin, 256)`.
 /// 0. Density adaptation: compute `avg_col_nnz = sum(col_counts) / n`. Dense/3D trees
 ///    (`avg_col_nnz >= 75`) preserve full `eff_nemin = nemin`; sparse/2D/circuit/KKT trees
 ///    (`avg_col_nnz < 75`) tighten `eff_nemin` smoothly (`clamp(round(0.38 * w + 3.5), min(nemin, 6), nemin)`),
@@ -521,6 +497,23 @@ pub fn build_supernodes(
     nemin: usize,
 ) -> SupernodeTree {
     let cfg = AmalgConfig::recommended_for_tree(n, col_counts, nemin);
+    build_supernodes_with_config(n, parent, col_counts, cfg)
+}
+
+/// Group up to eight 384-column panels on a wide separator to avoid writing
+/// nearly the same quadratic contribution block at every boundary.
+pub(super) fn build_wide_supernodes(
+    n: usize,
+    parent: &[isize],
+    col_counts: &[usize],
+    nemin: usize,
+) -> SupernodeTree {
+    let mut cfg = AmalgConfig::recommended_for_tree(n, col_counts, nemin);
+    let cap = nemin.max(3072);
+    cfg.fuse_wide_updates = true;
+    cfg.max_amalg_ncols = cap;
+    cfg.large_front_max_ncols = cap;
+    cfg.split_max_ncols = cap;
     build_supernodes_with_config(n, parent, col_counts, cfg)
 }
 
@@ -638,6 +631,15 @@ fn build_supernodes_with_config(
                     && np < cfg.large_front_max_ncols
                     && (new_zeros as f64) <= cfg.large_front_max_zero_frac * (new_entries as f64);
 
+                // The eliminated child would pack and scatter almost r²/2
+                // doubles. Allow up to 8 r² extra FP64 operations to save
+                // those transfers, with the usual cumulative fill limit.
+                let r = fc.saturating_sub(nc);
+                let fuse_update = cfg.fuse_wide_updates
+                    && r >= 1024
+                    && inc_extra_flops <= 8.0 * r as f64 * r as f64
+                    && new_zeros as f64 <= cfg.max_zero_frac * new_entries as f64;
+
                 let should_merge = if extra_zeros == 0 && cfg.merge_zero_fill {
                     // Exact structural match: zero fill, zero extra FLOPs, eliminates an extend-add.
                     true
@@ -652,8 +654,7 @@ fn build_supernodes_with_config(
                             || (new_zeros as f64)
                                 <= cfg.small_max_zero_frac * (new_entries as f64));
                     extra_zeros == 0 || small_bypass_ok || zero_frac_ok
-                } else if large_anti_frag {
-                    // Large-front anti-fragmentation amalgamation (`fp >= 512`, `<= 5%` zeros).
+                } else if large_anti_frag || fuse_update {
                     true
                 } else if cfg.relaxed_multi_child && nc < cfg.nemin {
                     // Relaxed multi-child absorption: small child `c` into already-sized parent `p`.
@@ -808,13 +809,7 @@ fn build_supernodes_with_config(
     // Step 3: Split non-root giant supernodes (`ncols > split_max_ncols`) into balanced panels
     // while strictly preserving every elimination-tree and postorder supernode invariant.
     if cfg.split_max_ncols > 0 {
-        tree = split_giant_supernodes(
-            n,
-            parent,
-            &tree,
-            cfg.split_max_ncols,
-            cfg.keep_roots_unsplit,
-        );
+        tree = split_giant_supernodes(n, parent, tree, cfg.split_max_ncols, cfg.keep_roots_unsplit);
     }
 
     tree
@@ -831,13 +826,13 @@ fn build_supernodes_with_config(
 fn split_giant_supernodes(
     n: usize,
     parent: &[isize],
-    tree: &SupernodeTree,
+    tree: SupernodeTree,
     max_ncols: usize,
     keep_roots_unsplit: bool,
 ) -> SupernodeTree {
     let num_sn = tree.num_sn;
     if num_sn == 0 || max_ncols == 0 {
-        return tree.clone();
+        return tree;
     }
 
     // Fast path: return unchanged if no eligible supernode exceeds `max_ncols`.
@@ -852,7 +847,7 @@ fn split_giant_supernodes(
         }
     }
     if !any_giant {
-        return tree.clone();
+        return tree;
     }
 
     // O(n) cut-blocking difference array over columns `0..=n`.
@@ -1446,9 +1441,14 @@ mod tests {
         ];
         let (post_r, inv_post_r) = postorder_etree(&parent_rev);
         verify_postorder(&parent_rev, &post_r, &inv_post_r);
-        assert_eq!(post_r[0], 5);
-        assert_eq!(post_r[6], 1);
-        assert_eq!(post_r[7], 0);
+        assert_eq!(post_r, [5, 7, 6, 2, 3, 4, 1, 0]);
+
+        // Interleaved trees with non-topological labels and ties. Roots
+        // stay in index order regardless of their respective sizes.
+        let forest = [2, 0, -1, 2, -1, 0, 4, 2, 3, 7];
+        let (post, inv) = postorder_etree(&forest);
+        verify_postorder(&forest, &post, &inv);
+        assert_eq!(post, [8, 3, 9, 7, 1, 5, 0, 2, 6, 4]);
     }
 
     #[test]
@@ -1694,6 +1694,34 @@ mod tests {
         assert_eq!(sn.sn_parent[sn_a], sn.col_to_sn[108] as isize);
         assert_eq!(sn.sn_parent[sn_b], sn.col_to_sn[358] as isize);
         assert_ne!(sn.sn_parent[sn_a], sn.sn_parent[sn_b]);
+    }
+
+    #[test]
+    fn wide_amalgamation_bounds_extra_flops_per_saved_update() {
+        // The first two fundamental supernodes both see the same dense
+        // root. Their combined explicit fill exceeds the normal 5% cap.
+        // Vary the number of missing rows in the first block.
+        let n = 32 + 16 + 5000;
+        let mut parent: Vec<_> = (1..=n as isize).collect();
+        parent[n - 1] = -1;
+        for gap in [380, 640] {
+            let counts: Vec<usize> = (0..n)
+                .map(|j| match j {
+                    0..32 => 4096 + 32 - j,
+                    32..48 => 4096 + gap + 32 - j,
+                    _ => n - j,
+                })
+                .collect();
+            let normal = build_supernodes(n, &parent, &counts, 32);
+            assert_eq!(normal.sn_ptr, [0, 32, 48, n]);
+            let wide = build_wide_supernodes(n, &parent, &counts, 32);
+            verify_supernodes(n, &parent, &wide);
+            if gap == 380 {
+                assert_eq!(wide.sn_ptr, [0, 48, n]);
+            } else {
+                assert_eq!(wide.sn_ptr, normal.sn_ptr);
+            }
+        }
     }
 
     #[test]

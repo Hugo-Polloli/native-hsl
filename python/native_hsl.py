@@ -79,6 +79,14 @@ class Inertia(NamedTuple):
         return self.zero > 0
 
 
+class SelectedInverse(NamedTuple):
+    """Sorted lower CSC in original variable order. Omitted entries are unknown."""
+
+    col_ptr: Any
+    row_idx: Any
+    values: Any
+
+
 class SolverStats(dict):
     """Dictionary of factorization/solve statistics with attribute access."""
 
@@ -278,6 +286,15 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.native_hsl_solve.argtypes = [c_void_p, c_int64, c_double_p, c_double_p]
     lib.native_hsl_solve.restype = c_int32
 
+    if hasattr(lib, "native_hsl_inv_diag"):
+        lib.native_hsl_inv_diag.argtypes = [c_void_p, c_int64, c_double_p]
+        lib.native_hsl_inv_diag.restype = c_int32
+    if hasattr(lib, "native_hsl_selected_inv"):
+        lib.native_hsl_selected_inv.argtypes = [
+            c_void_p, c_int64, c_int64, c_int64_p, c_int64_p, c_double_p, c_int64_p
+        ]
+        lib.native_hsl_selected_inv.restype = c_int32
+
     lib.native_hsl_get_stats.argtypes = [c_void_p, ctypes.POINTER(NativeHslStatsC)]
     lib.native_hsl_get_stats.restype = c_int32
 
@@ -391,7 +408,7 @@ def _check_status(
 def _as_int64_buf(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_int64), int]:
     """Convert a sequence or NumPy array to a contiguous int64 buffer + pointer + length."""
     if _np is not None:
-        arr = _np.ascontiguousarray(seq, dtype=_np.int64).ravel()
+        arr = _np.require(seq, dtype=_np.int64, requirements=["C", "A"]).ravel()
         ptr = (
             arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
             if arr.size > 0
@@ -412,7 +429,7 @@ def _as_int64_buf(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_int64), int]:
 def _as_float64_buf(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int]:
     """Convert a sequence or NumPy array to a contiguous float64 buffer + pointer + length."""
     if _np is not None:
-        arr = _np.ascontiguousarray(seq, dtype=_np.float64).ravel()
+        arr = _np.require(seq, dtype=_np.float64, requirements=["C", "A"]).ravel()
         ptr = (
             arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
             if arr.size > 0
@@ -428,6 +445,28 @@ def _as_float64_buf(seq: Any) -> Tuple[Any, ctypes.POINTER(ctypes.c_double), int
         else ctypes.POINTER(ctypes.c_double)()
     )
     return buf, ptr, n
+
+
+def _output_buffer(kind: Any, length: int) -> Tuple[Any, Any]:
+    """Allocate uninitialized NumPy output when available, otherwise a ctypes array."""
+    if _np is None:
+        buf = (kind * length)()
+        return buf, buf
+    out = _np.empty(length, dtype=_np.dtype(kind))
+    return out, out.ctypes.data_as(ctypes.POINTER(kind))
+
+
+def _output_array(buf: Any, length: int) -> Any:
+    if _np is None:
+        return buf[:length]
+    return buf if length == buf.size else buf[:length].copy()
+
+
+def _check_col_ptr(n: int, cp: Any, cp_len: int, nnz: int) -> None:
+    if cp_len != int(n) + 1 or int(n) <= 0:
+        raise ValueError(f"expected a positive dimension and n+1 column pointers, got {n}, {cp_len}")
+    if int(cp[-1]) != nnz:
+        raise ValueError(f"col_ptr[-1] {cp[-1]} != row_idx length {nnz}")
 
 
 def _stats_to_dict(s: NativeHslStatsC) -> SolverStats:
@@ -480,7 +519,7 @@ class NativeHslSolver:
     ) -> None:
         self._lib = load_library(lib_path)
         self._handle: Optional[ctypes.c_void_p] = None
-        self._n: int = 0
+        self._dimension: Optional[int] = 0
         self._csc_nnz: Optional[int] = None
         self._csc_cp_keep: Any = None
         self._csc_cp_ptr: Any = None
@@ -556,6 +595,23 @@ class NativeHslSolver:
         self._csc_ri_keep = None
         self._csc_ri_ptr = None
 
+    @property
+    def _n(self) -> int:
+        if self._dimension is None:
+            self._dimension = int(self.stats()["n"])
+        return self._dimension
+
+    def _factor_status(self, code: int, op: str) -> None:
+        try:
+            _check_status(code, op, self._lib)
+        except (NativeHslOutOfMemoryError, NativeHslNumericError, NativeHslPanicError):
+            # Symbolic analysis may have installed a new pattern before
+            # numeric factorization failed. Fetch the new dimension lazily.
+            # A stats query here would clear the diagnostic for this call.
+            self._clear_csc_cache()
+            self._dimension = None
+            raise
+
     def close(self) -> None:
         """Explicitly free the native solver handle (idempotent)."""
         if self._handle is not None and self._handle.value:
@@ -581,8 +637,7 @@ class NativeHslSolver:
         handle = self._require_handle()
         cp_keep, cp_ptr, cp_len = _as_int64_buf(col_ptr)
         ri_keep, ri_ptr, ri_len = _as_int64_buf(row_idx)
-        if cp_len != int(n) + 1:
-            raise ValueError(f"col_ptr length {cp_len} != n + 1 ({int(n) + 1})")
+        _check_col_ptr(n, cp_keep, cp_len, ri_len)
         _check_status(
             self._lib.native_hsl_analyze_csc(
                 handle, ctypes.c_int64(int(n)), cp_ptr, ri_ptr
@@ -590,7 +645,7 @@ class NativeHslSolver:
             "native_hsl_analyze_csc",
             self._lib,
         )
-        self._n = int(n)
+        self._dimension = int(n)
         self._csc_nnz = ri_len
         self._csc_cp_keep = cp_keep
         self._csc_cp_ptr = cp_ptr
@@ -606,23 +661,21 @@ class NativeHslSolver:
         cp_keep, cp_ptr, cp_len = _as_int64_buf(col_ptr)
         ri_keep, ri_ptr, ri_len = _as_int64_buf(row_idx)
         _v_keep, v_ptr, v_len = _as_float64_buf(values)
-        if cp_len != int(n) + 1:
-            raise ValueError(f"col_ptr length {cp_len} != n + 1 ({int(n) + 1})")
+        _check_col_ptr(n, cp_keep, cp_len, ri_len)
         if ri_len != v_len:
             raise ValueError(f"row_idx length {ri_len} != values length {v_len}")
-        _check_status(
-            self._lib.native_hsl_factor_csc(
-                handle, ctypes.c_int64(int(n)), cp_ptr, ri_ptr, v_ptr
-            ),
-            "native_hsl_factor_csc",
-            self._lib,
+        code = self._lib.native_hsl_factor_csc(
+            handle, ctypes.c_int64(int(n)), cp_ptr, ri_ptr, v_ptr
         )
-        self._n = int(n)
-        self._csc_nnz = ri_len
-        self._csc_cp_keep = cp_keep
-        self._csc_cp_ptr = cp_ptr
-        self._csc_ri_keep = ri_keep
-        self._csc_ri_ptr = ri_ptr
+        # The handle retains the pattern even when the numeric factor is singular.
+        if code in (NATIVE_HSL_OK, NATIVE_HSL_ERR_SINGULAR):
+            self._dimension = int(n)
+            self._csc_nnz = ri_len
+            self._csc_cp_keep = cp_keep
+            self._csc_cp_ptr = cp_ptr
+            self._csc_ri_keep = ri_keep
+            self._csc_ri_ptr = ri_ptr
+        self._factor_status(code, "native_hsl_factor_csc")
         return self.stats()
 
     def refactor_values(self, values: Any) -> SolverStats:
@@ -679,7 +732,7 @@ class NativeHslSolver:
             "native_hsl_analyze_triplets",
             self._lib,
         )
-        self._n = int(n)
+        self._dimension = int(n)
         self._clear_csc_cache()
         return self.stats()
 
@@ -695,21 +748,57 @@ class NativeHslSolver:
             raise ValueError(
                 f"Triplet array lengths must match (rows={r_len}, cols={c_len}, values={v_len})"
             )
-        _check_status(
-            self._lib.native_hsl_factor_triplets(
-                handle,
-                ctypes.c_int64(int(n)),
-                ctypes.c_int64(r_len),
-                r_ptr,
-                c_ptr,
-                v_ptr,
-            ),
-            "native_hsl_factor_triplets",
-            self._lib,
+        code = self._lib.native_hsl_factor_triplets(
+            handle, ctypes.c_int64(int(n)), ctypes.c_int64(r_len), r_ptr, c_ptr, v_ptr
         )
-        self._n = int(n)
-        self._clear_csc_cache()
+        if code in (NATIVE_HSL_OK, NATIVE_HSL_ERR_SINGULAR):
+            self._dimension = int(n)
+            self._clear_csc_cache()
+        self._factor_status(code, "native_hsl_factor_triplets")
         return self.stats()
+
+    def inv_diag(self) -> Any:
+        """Return diag(inv(A)) in original order as a NumPy array or list.
+
+        Positive max_ir_steps enables up to eight corrections per sampled
+        inverse column when the remaining principal submatrix is definite.
+        Set max_ir_steps=0 to use only the block recurrence.
+        """
+        handle = self._require_handle()
+        if not hasattr(self._lib, "native_hsl_inv_diag"):
+            raise RuntimeError("The loaded native-hsl library lacks selected inversion")
+        n = self._n
+        diag, d_ptr = _output_buffer(ctypes.c_double, n)
+        _check_status(self._lib.native_hsl_inv_diag(handle, n, d_ptr),
+                      "native_hsl_inv_diag", self._lib)
+        return _output_array(diag, n)
+
+    def selected_inv(self) -> SelectedInverse:
+        """Compute inverse entries on the numeric factor pattern.
+
+        Returns (col_ptr, row_idx, values) in zero-based lower CSC. Stored
+        entries include fill, 2x2 pivot partners and structural zeros.
+        Positive max_ir_steps enables up to eight corrections per sampled
+        inverse column when the remaining principal submatrix is definite.
+        Set max_ir_steps=0 to use only the block recurrence.
+        """
+        handle = self._require_handle()
+        if not hasattr(self._lib, "native_hsl_selected_inv"):
+            raise RuntimeError("The loaded native-hsl library lacks selected inversion")
+        n = self._n
+        func = self._lib.native_hsl_selected_inv
+        nnz = ctypes.c_int64()
+        _check_status(func(handle, n, 0, None, None, None, ctypes.byref(nnz)),
+                      "native_hsl_selected_inv", self._lib)
+        capacity = nnz.value
+        col_ptr, cp_ptr = _output_buffer(ctypes.c_int64, n + 1)
+        row_idx, ri_ptr = _output_buffer(ctypes.c_int64, capacity)
+        values, val_ptr = _output_buffer(ctypes.c_double, capacity)
+        _check_status(func(handle, n, capacity, cp_ptr, ri_ptr, val_ptr, ctypes.byref(nnz)),
+                      "native_hsl_selected_inv", self._lib)
+        return SelectedInverse(_output_array(col_ptr, n + 1),
+                               _output_array(row_idx, nnz.value),
+                               _output_array(values, nnz.value))
 
     def solve_vec_into(self, rhs: Any, out: Any) -> None:
         """Solve a single contiguous float64 vector `rhs` directly into `out`.
@@ -719,14 +808,15 @@ class NativeHslSolver:
         if _np is None:
             raise RuntimeError("solve_vec_into requires NumPy")
         handle = self._require_handle()
-        rhs_arr = _np.ascontiguousarray(rhs, dtype=_np.float64).ravel()
+        rhs_arr = _np.require(rhs, dtype=_np.float64, requirements=["C", "A"]).ravel()
         n = int(rhs_arr.size)
         if self._n and n != self._n:
             raise ValueError(f"rhs length {n} != matrix dimension {self._n}")
         if out.size != n:
             raise ValueError(f"out length {out.size} != rhs length {n}")
-        if out.dtype != _np.float64 or not out.flags.c_contiguous:
-            raise ValueError("out must be a contiguous float64 NumPy array")
+        if (out.dtype != _np.float64 or not out.flags.c_contiguous
+                or not out.flags.writeable or not out.flags.aligned):
+            raise ValueError("out must be a writable, aligned, contiguous float64 NumPy array")
         rhs_ptr = rhs_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         _check_status(
@@ -811,42 +901,54 @@ class NativeHslSolver:
                 if sol.dtype != _np.float64:
                     raise ValueError(f"out must have dtype float64, got {sol.dtype}")
 
-            if nrhs == 0:
-                return sol, self.stats()
+            if not sol.flags.writeable:
+                raise ValueError("out must be writable")
 
-            c_n = ctypes.c_int64(n)
-            b_f_contig = bool(b.flags.f_contiguous)
-            sol_f_contig = bool(sol.flags.f_contiguous)
-            in_buf = None if b_f_contig else _np.empty(n, dtype=_np.float64)
-            out_buf = None if sol_f_contig else _np.empty(n, dtype=_np.float64)
-
-            for j in range(nrhs):
-                if b_f_contig:
-                    rhs_col = b[:, j]
-                else:
-                    _np.copyto(in_buf, b[:, j])
-                    rhs_col = in_buf
-                sol_col = sol[:, j] if sol_f_contig else out_buf
-                rhs_ptr = rhs_col.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-                sol_ptr = sol_col.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            # Pass empty batches through too. The native handle still has
+            # to refer to a successful factorization of the requested size.
+            # Pack strided inputs once. The native batch call supports
+            # overlapping buffers and commits output only after success.
+            batch = getattr(self._lib, "native_hsl_solve_batch", None)
+            if batch is None:
+                # The only way for a vector-only library to validate the
+                # current factor on an empty batch is a zero-RHS solve.
+                if nrhs == 0:
+                    self.solve(_np.zeros(n, dtype=_np.float64))
+                work = _np.empty_like(sol, order="F")
+                for j in range(nrhs):
+                    self.solve_vec_into(b[:, j], work[:, j])
+            else:
+                data = _np.require(b, dtype=_np.float64, requirements=["F", "A"])
+                work = sol if sol.flags.f_contiguous and sol.flags.aligned else _np.empty_like(sol, order="F")
+                ptr = ctypes.POINTER(ctypes.c_double)
                 _check_status(
-                    self._lib.native_hsl_solve(handle, c_n, rhs_ptr, sol_ptr),
-                    "native_hsl_solve",
+                    batch(handle, n, nrhs, data.ctypes.data_as(ptr), work.ctypes.data_as(ptr)),
+                    "native_hsl_solve_batch",
                     self._lib,
                 )
-                if not sol_f_contig:
-                    sol[:, j] = out_buf
+            if work is not sol:
+                _np.copyto(sol, work)
             return sol, self.stats()
 
-        # Pure-Python fallback: sequence of RHS vectors
-        rhs_list = list(rhs_batch)
-        if not rhs_list:
-            return [], self.stats()
-        sols = []
-        for vec in rhs_list:
-            x, _ = self.solve(vec)
-            sols.append(x)
-        return sols, self.stats()
+        columns = list(rhs_batch)
+        batch = getattr(self._lib, "native_hsl_solve_batch", None)
+        if batch is None:
+            if not columns:
+                self.solve([0.0] * self._n)
+            return [self.solve(vec)[0] for vec in columns], self.stats()
+        n = self._n
+        data = (ctypes.c_double * (n * len(columns)))()
+        for j, column in enumerate(columns):
+            values = list(column)
+            if len(values) != n:
+                raise ValueError(f"rhs length {len(values)} != matrix dimension {n}")
+            data[j * n : (j + 1) * n] = values
+        _check_status(
+            batch(handle, n, len(columns), data, data),
+            "native_hsl_solve_batch",
+            self._lib,
+        )
+        return [data[j * n : (j + 1) * n] for j in range(len(columns))], self.stats()
 
     def solve_csc(
         self, n: int, col_ptr: Any, row_idx: Any, values: Any, rhs: Any
@@ -884,6 +986,7 @@ __all__ = [
     "NATIVE_HSL_ERR_PANIC",
     "DEFAULT_SMALL_PIVOT_TOL",
     "Inertia",
+    "SelectedInverse",
     "SolverStats",
     "NativeHslError",
     "NativeHslInvalidArgsError",

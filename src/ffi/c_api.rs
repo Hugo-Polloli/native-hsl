@@ -48,6 +48,7 @@ pub const NATIVE_HSL_PIVOT_ROOK: i32 = 2;
 pub const NATIVE_HSL_SIMD_SCALAR: i32 = 0;
 pub const NATIVE_HSL_SIMD_AVX2: i32 = 1;
 pub const NATIVE_HSL_SIMD_AVX512: i32 = 2;
+pub const NATIVE_HSL_SIMD_NEON: i32 = 3;
 
 /// Upper bound on `num_threads` accepted by `native_hsl_create` to prevent OS thread exhaustion.
 pub const NATIVE_HSL_MAX_THREADS: i32 = 1024;
@@ -57,7 +58,7 @@ static EMPTY_CSTR: &[u8] = b"\0";
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
-    static C_SOLVE_WS: RefCell<SolveWorkspace> = RefCell::new(SolveWorkspace::new());
+    static C_SOLVE_WS: RefCell<(SolveWorkspace, Vec<f64>)> = RefCell::new((SolveWorkspace::new(),Vec::new()));
 }
 
 type FfiResult<T = ()> = Result<T, (i32, String)>;
@@ -87,29 +88,34 @@ fn clear_last_error() {
     });
 }
 
-fn with_thread_solve_ws<R>(f: impl FnOnce(&mut SolveWorkspace) -> R) -> R {
+const SOLVE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+fn with_thread_solve_ws<R>(f: impl FnOnce(&mut (SolveWorkspace, Vec<f64>)) -> R) -> R {
+    // Limit the whole thread-local cache, including GMRES and the row-major
+    // batch buffers. Run the same cleanup on early errors and unwind.
+    struct Lease<'a>(&'a mut (SolveWorkspace, Vec<f64>));
+    impl Drop for Lease<'_> {
+        fn drop(&mut self) {
+            let (ws, out) = &mut *self.0;
+            let bytes = ws
+                .memory_bytes()
+                .saturating_add(out.capacity() * size_of::<f64>());
+            if bytes > SOLVE_CACHE_BYTES || std::thread::panicking() {
+                *self.0 = Default::default();
+            }
+        }
+    }
     let mut f = Some(f);
     if let Ok(Some(res)) = C_SOLVE_WS.try_with(|cell| {
-        cell.try_borrow_mut()
-            .ok()
-            .map(|mut ws| (f.take().unwrap())(&mut ws))
+        cell.try_borrow_mut().ok().map(|mut buffers| {
+            let lease = Lease(&mut buffers);
+            (f.take().unwrap())(lease.0)
+        })
     }) {
         return res;
     }
-    let mut fallback = SolveWorkspace::new();
+    let mut fallback = (SolveWorkspace::new(), Vec::new());
     (f.take().unwrap())(&mut fallback)
-}
-
-fn validate_solve_output(rhs: &[f64], out: &[f64], op: &str) -> FfiResult {
-    if out.len() != rhs.len() || out.iter().any(|v| !v.is_finite()) {
-        return Err(err_numeric(format!("{op} produced non-finite solution")));
-    }
-    if rhs.iter().any(|&v| v != 0.0) && out.iter().all(|&v| v == 0.0) {
-        return Err(err_numeric(format!(
-            "{op} produced all-zero solution for nonzero RHS (numerical failure)"
-        )));
-    }
-    Ok(())
 }
 
 fn err_args(msg: impl Into<String>) -> (i32, String) {
@@ -141,7 +147,8 @@ pub struct NativeHslOptions {
     pub nemin: i32,
     /// Worker thread count (0 = automatic physical cores, max 1024).
     pub num_threads: i32,
-    /// Maximum iterative refinement steps (>= 0, default 2).
+    /// Maximum steps per solve (>= 0, default 2). A positive value
+    /// enables up to eight corrections per sampled inverse column.
     pub max_ir_steps: i32,
     /// Threshold pivoting parameter u in (0, 0.5] (default 0.01).
     pub pivot_threshold: f64,
@@ -487,8 +494,10 @@ fn build_sym_csc_from_raw(
         None => {
             let mut v = Vec::new();
             v.try_reserve_exact(nnz)
-                .map_err(|_| err_oom(format!("failed to allocate zero values of len {nnz}")))?;
-            v.resize(nnz, 0.0f64);
+                .map_err(|_| err_oom(format!("failed to allocate pattern values of len {nnz}")))?;
+            // No numerical values are supplied for analysis. Treat every
+            // stored diagonal as potentially nonzero, including in triplets.
+            v.resize(nnz, 1.0f64);
             v
         }
     };
@@ -617,7 +626,7 @@ fn build_sym_csc_from_triplets_raw(
         }
         col_ptr[col + 1] += 1;
         row_idx.push(row);
-        values.push(sum);
+        values.push(if vals_slice.is_some() { sum } else { 1.0 });
     }
 
     for j in 0..n {
@@ -752,20 +761,22 @@ fn factor_matrix_on_handle(handle: &NativeHslHandle, mat: &SymCscMatrix) -> FfiR
 // Library Info, SIMD Dispatch, and Thread-Local Diagnostics (v1.0)
 // =========================================================================
 
-/// Return a static, NUL-terminated UTF-8 SemVer string (`"1.0.0"`). Never returns NULL.
+/// Return the package version as a static, NUL-terminated UTF-8 string. Never returns NULL.
 #[unsafe(no_mangle)]
 pub extern "C" fn native_hsl_version_string() -> *const c_char {
     VERSION_CSTR.as_ptr() as *const c_char
 }
 
 /// Return the runtime-detected CPU SIMD level:
-/// `0 = Scalar`, `1 = AVX2`, `2 = AVX-512`.
+/// `0 = Scalar`, `1 = AVX2`, `2 = AVX-512`, `3 = NEON`.
 #[unsafe(no_mangle)]
 pub extern "C" fn native_hsl_simd_level() -> i32 {
     match active_simd_level() {
         SimdLevel::Scalar => NATIVE_HSL_SIMD_SCALAR,
         SimdLevel::Avx2 => NATIVE_HSL_SIMD_AVX2,
         SimdLevel::Avx512 => NATIVE_HSL_SIMD_AVX512,
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => NATIVE_HSL_SIMD_NEON,
     }
 }
 
@@ -993,6 +1004,117 @@ pub extern "C" fn native_hsl_factor_triplets(
     })
 }
 
+fn inverse_state(
+    h: &NativeHslHandle,
+    n: i64,
+) -> FfiResult<std::sync::RwLockWriteGuard<'_, HandleState>> {
+    let state = h.state.write().unwrap_or_else(|e| e.into_inner());
+    if n <= 0 || usize::try_from(n).ok() != Some(state.n) {
+        return Err(err_args("inverse dimension differs from the handle"));
+    }
+    if !state.factored {
+        if let Some(stats) = state.solver.stats()
+            && stats.num_zero_pivots != 0
+        {
+            return Err((
+                NATIVE_HSL_ERR_SINGULAR,
+                "cannot invert a singular factor".into(),
+            ));
+        }
+        return Err(err_args("selected inversion requires a factored handle"));
+    }
+    Ok(state)
+}
+
+/// Write the inverse diagonal in the original variable order.
+///
+/// # Safety
+/// The handle must be live. `out` must point to `n` writable doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_hsl_inv_diag(
+    handle: *mut NativeHslHandle,
+    n: i64,
+    out: *mut f64,
+) -> i32 {
+    ffi_guard(|| {
+        if handle.is_null() || out.is_null() {
+            return Err(err_args("null handle or inverse diagonal"));
+        }
+        let mut state = inverse_state(unsafe { &*handle }, n)?;
+        let diag = state
+            .solver
+            .inv_diag()
+            .map_err(|e| (map_solver_error(&e), e.to_string()))?;
+        unsafe { std::ptr::copy_nonoverlapping(diag.as_ptr(), out, diag.len()) };
+        Ok(())
+    })
+}
+
+/// Query the size or return the lower triangle in sorted original-order CSC.
+///
+/// # Safety
+/// The handle must be live and `nnz` writable. For a query, set capacity to zero
+/// and all three arrays to null. Otherwise provide disjoint writable arrays of
+/// lengths `n + 1`, `capacity`, `capacity`, disjoint from `nnz` and the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_hsl_selected_inv(
+    handle: *mut NativeHslHandle,
+    n: i64,
+    capacity: i64,
+    col_ptr: *mut i64,
+    row_idx: *mut i64,
+    values: *mut f64,
+    nnz: *mut i64,
+) -> i32 {
+    ffi_guard(|| {
+        if handle.is_null() || nnz.is_null() || capacity < 0 {
+            return Err(err_args("null handle, null nnz or negative capacity"));
+        }
+        let query = capacity == 0 && col_ptr.is_null() && row_idx.is_null() && values.is_null();
+        if !query && (col_ptr.is_null() || row_idx.is_null() || values.is_null()) {
+            return Err(err_args(
+                "selected inverse needs all three output arrays or a size query",
+            ));
+        }
+        let mut state = inverse_state(unsafe { &*handle }, n)?;
+        let required = state
+            .solver
+            .prepare_inverse()
+            .map_err(|e| (map_solver_error(&e), e.to_string()))?;
+        let required = i64::try_from(required).map_err(|_| err_oom("nnz exceeds int64_t"))?;
+        if query || capacity < required {
+            unsafe { nnz.write(required) };
+            if query {
+                return Ok(());
+            }
+            return Err(err_args(format!(
+                "need col_ptr[n+1], row_idx and values with capacity >= {required}"
+            )));
+        }
+        let z = state
+            .solver
+            .selected_inv()
+            .map_err(|e| (map_solver_error(&e), e.to_string()))?;
+        if z.values.len() != required as usize
+            || z.row_idx.len() != z.values.len()
+            || z.col_ptr.len() != state.n + 1
+        {
+            return Err(err_numeric("inconsistent selected inverse dimensions"));
+        }
+        unsafe {
+            for (p, v) in z.col_ptr.into_iter().enumerate() {
+                col_ptr.add(p).write(v as i64);
+            }
+            for (p, v) in z.row_idx.into_iter().enumerate() {
+                row_idx.add(p).write(v as i64);
+            }
+            std::ptr::copy_nonoverlapping(z.values.as_ptr(), values, z.values.len());
+            nnz.write(required);
+        }
+        Ok(())
+    })
+}
+
 // =========================================================================
 // Triangular Solves (Single-RHS and Multi-RHS Batch)
 // =========================================================================
@@ -1000,8 +1122,7 @@ pub extern "C" fn native_hsl_factor_triplets(
 /// Solve `A x = rhs` using the cached numeric factorization.
 ///
 /// `rhs` and `sol` must each point to `n` `double`s and may alias (`rhs == sol` is safe).
-/// Concurrent calls across multiple threads on a shared factored handle are lock-free and
-/// data-race-free.
+/// Concurrent calls take a shared handle lock and use per-thread scratch.
 #[unsafe(no_mangle)]
 pub extern "C" fn native_hsl_solve(
     handle: *mut NativeHslHandle,
@@ -1009,65 +1130,13 @@ pub extern "C" fn native_hsl_solve(
     rhs: *const f64,
     sol: *mut f64,
 ) -> i32 {
-    ffi_guard(|| {
-        if handle.is_null() || rhs.is_null() || sol.is_null() || n <= 0 {
-            return Err(err_args(
-                "invalid null pointer or n <= 0 in native_hsl_solve",
-            ));
-        }
-        let n_usize = usize::try_from(n).map_err(|_| err_args("n overflows usize"))?;
-        let h = unsafe { &*handle };
-
-        // Copy RHS into an owned buffer first so `rhs == sol` (in-place) and partial overlap have zero UB.
-        let mut rhs_vec = Vec::new();
-        rhs_vec
-            .try_reserve_exact(n_usize)
-            .map_err(|_| err_oom(format!("failed to allocate rhs buffer of len {n_usize}")))?;
-        rhs_vec.extend_from_slice(unsafe { std::slice::from_raw_parts(rhs, n_usize) });
-        if let Some((idx, &v)) = rhs_vec.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(err_args(format!("non-finite RHS value {v} at index {idx}")));
-        }
-
-        let mut out_vec = Vec::new();
-        out_vec
-            .try_reserve_exact(n_usize)
-            .map_err(|_| err_oom(format!("failed to allocate sol buffer of len {n_usize}")))?;
-        out_vec.resize(n_usize, 0.0f64);
-
-        let t0 = Instant::now();
-        {
-            let state = h.state.read().unwrap_or_else(|e| e.into_inner());
-            if !state.factored || state.n != n_usize {
-                return Err(err_args(format!(
-                    "solver not factored or dimension mismatch (factored={}, handle.n={}, got n={n_usize})",
-                    state.factored, state.n
-                )));
-            }
-            with_thread_solve_ws(|ws| {
-                state
-                    .solver
-                    .solve_with_workspace(&rhs_vec, &mut out_vec, ws)
-            })
-            .map_err(|e| (map_solver_error(&e), e.to_string()))?;
-        }
-        validate_solve_output(&rhs_vec, &out_vec, "native_hsl_solve")?;
-
-        unsafe {
-            std::ptr::copy_nonoverlapping(out_vec.as_ptr(), sol, n_usize);
-        }
-        let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if let Ok(mut stats) = h.last_stats.try_write() {
-            stats.solve_ms = solve_ms;
-        }
-        Ok(())
-    })
+    native_hsl_solve_batch(handle, n, 1, rhs, sol)
 }
 
 /// Solve `A X = rhs` for `nrhs` right-hand sides stored in column-major `n x nrhs` layout
 /// (`rhs[k * n + i]` is row `i` of right-hand side `k`).
 ///
-/// `rhs` and `sol` may alias (`rhs == sol` is safe). Concurrent calls across multiple threads
-/// on a shared factored handle are lock-free and data-race-free.
+/// `rhs` and `sol` may alias. Concurrent calls share a handle read lock.
 #[unsafe(no_mangle)]
 pub extern "C" fn native_hsl_solve_batch(
     handle: *mut NativeHslHandle,
@@ -1085,14 +1154,14 @@ pub extern "C" fn native_hsl_solve_batch(
         let n_usize = usize::try_from(n).map_err(|_| err_args("n overflows usize"))?;
         let nrhs_usize = usize::try_from(nrhs).map_err(|_| err_args("nrhs overflows usize"))?;
         let h = unsafe { &*handle };
+        let state = h.state.read().unwrap_or_else(|e| e.into_inner());
+        if !state.factored || state.n != n_usize {
+            return Err(err_args(format!(
+                "solver not factored or dimension mismatch (factored={}, handle.n={}, got n={n_usize})",
+                state.factored, state.n
+            )));
+        }
         if nrhs_usize == 0 {
-            let state = h.state.read().unwrap_or_else(|e| e.into_inner());
-            if !state.factored || state.n != n_usize {
-                return Err(err_args(format!(
-                    "solver not factored or dimension mismatch (factored={}, handle.n={}, got n={n_usize})",
-                    state.factored, state.n
-                )));
-            }
             return Ok(());
         }
         if rhs.is_null() || sol.is_null() {
@@ -1100,61 +1169,33 @@ pub extern "C" fn native_hsl_solve_batch(
         }
         let total = n_usize
             .checked_mul(nrhs_usize)
-            .ok_or_else(|| err_args("n * nrhs overflows usize"))?;
-
-        let mut rhs_buf = Vec::new();
-        rhs_buf.try_reserve_exact(total).map_err(|_| {
-            err_oom(format!(
-                "failed to allocate batch rhs buffer of len {total}"
-            ))
-        })?;
-        rhs_buf.extend_from_slice(unsafe { std::slice::from_raw_parts(rhs, total) });
-        if let Some((idx, &v)) = rhs_buf.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(err_args(format!(
-                "non-finite batch RHS value {v} at flat index {idx}"
-            )));
-        }
-
-        let mut out_buf = Vec::new();
-        out_buf.try_reserve_exact(total).map_err(|_| {
-            err_oom(format!(
-                "failed to allocate batch sol buffer of len {total}"
-            ))
-        })?;
-        out_buf.resize(total, 0.0f64);
-
+            .filter(|&t| t <= isize::MAX as usize / size_of::<f64>())
+            .ok_or_else(|| err_args("batch byte size overflows isize"))?;
         let t0 = Instant::now();
-        {
-            let state = h.state.read().unwrap_or_else(|e| e.into_inner());
-            if !state.factored || state.n != n_usize {
-                return Err(err_args(format!(
-                    "solver not factored or dimension mismatch (factored={}, handle.n={}, got n={n_usize})",
-                    state.factored, state.n
-                )));
+        let (steps, error) = with_thread_solve_ws(|(ws, out)| -> FfiResult<_> {
+            out.try_reserve_exact(total.saturating_sub(out.len()))
+                .map_err(|_| {
+                    err_oom(format!("failed to allocate solution buffer of len {total}"))
+                })?;
+            out.resize(total, 0.0);
+            // The input borrow ends before writing the caller's output. This
+            // also supports partially overlapping arrays and preserves the
+            // original input on a failed in-place solve.
+            let input = unsafe { std::slice::from_raw_parts(rhs, total) };
+            let result = state
+                .solver
+                .solve_batch_with_metrics(input, out, nrhs_usize, ws)
+                .map_err(|e| (map_solver_error(&e), e.to_string()));
+            if result.is_ok() {
+                unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), sol, total) };
             }
-            with_thread_solve_ws(|ws| -> FfiResult {
-                for k in 0..nrhs_usize {
-                    let start = k * n_usize;
-                    let end = start + n_usize;
-                    let rhs_col = &rhs_buf[start..end];
-                    let out_col = &mut out_buf[start..end];
-                    state
-                        .solver
-                        .solve_with_workspace(rhs_col, out_col, ws)
-                        .map_err(|e| (map_solver_error(&e), e.to_string()))?;
-                    validate_solve_output(rhs_col, out_col, "native_hsl_solve_batch")?;
-                }
-                Ok(())
-            })?;
-        }
-
-        unsafe {
-            std::ptr::copy_nonoverlapping(out_buf.as_ptr(), sol, total);
-        }
+            result
+        })?;
         let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if let Ok(mut stats) = h.last_stats.try_write() {
-            stats.solve_ms = solve_ms;
-        }
+        let mut stats = h.last_stats.write().unwrap_or_else(|e| e.into_inner());
+        stats.solve_ms = solve_ms;
+        stats.ir_steps = usize_to_i64_sat(steps);
+        stats.backward_error = error;
         Ok(())
     })
 }
@@ -1196,4 +1237,56 @@ pub extern "C" fn native_hsl_destroy(handle: *mut NativeHslHandle) -> i32 {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pattern_analysis_marks_only_structurally_missing_diagonals_as_zero() {
+        let cp = [0_i64, 2, 3, 4];
+        let ri = [0_i64, 1, 2, 2];
+        let rows = [0_i64, 0, 1, 1, 2];
+        let cols = [0_i64, 1, 0, 2, 2];
+        let csc = build_sym_csc_from_raw(3, cp.as_ptr(), ri.as_ptr(), None).unwrap();
+        let triplets =
+            build_sym_csc_from_triplets_raw(3, 5, rows.as_ptr(), cols.as_ptr(), None).unwrap();
+        assert_eq!(csc.col_ptr, triplets.col_ptr);
+        assert_eq!(csc.row_idx, triplets.row_idx);
+        assert_eq!(csc.values, vec![1.0; 4]);
+        assert_eq!(csc.values, triplets.values);
+
+        // A stored numerical zero still matters when values are known.
+        let values = [0.0, 2.0, -2.0, -1.0, 3.0];
+        let numeric = build_sym_csc_from_triplets_raw(
+            3,
+            5,
+            rows.as_ptr(),
+            cols.as_ptr(),
+            Some(values.as_ptr()),
+        )
+        .unwrap();
+        assert_eq!(numeric.values, [0.0, 0.0, -1.0, 3.0]);
+    }
+
+    #[test]
+    fn solve_cache_releases_all_buffers_on_oversize_or_unwind() {
+        with_thread_solve_ws(|(ws, out)| {
+            // Reserve address space without touching all the pages.
+            ws.y = Vec::with_capacity(SOLVE_CACHE_BYTES / size_of::<f64>());
+            out.push(1.);
+        });
+        with_thread_solve_ws(|(ws, out)| {
+            assert_eq!(ws.memory_bytes() + out.capacity(), 0);
+            ws.ensure_batch(4, 4, 3);
+        });
+        let status = ffi_guard(|| {
+            with_thread_solve_ws(|(ws, _)| {
+                assert!(ws.memory_bytes() > 0);
+                panic!("deliberate test of TLS cleanup")
+            })
+        });
+        assert_eq!(status, NATIVE_HSL_ERR_PANIC);
+        with_thread_solve_ws(|(ws, out)| assert_eq!(ws.memory_bytes() + out.capacity(), 0));
+    }
 }

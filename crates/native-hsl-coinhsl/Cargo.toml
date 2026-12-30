@@ -2,7 +2,7 @@
 
 [package]
 name = "native-hsl-coinhsl"
-version = "1.0.1"
+version = "2.0.0-alpha.1"
 edition = "2024"
 description = "Unified drop-in CoinHSL / HSL MA27 + MA57 Fortran 77 ABI shared library backed by native-hsl"
 license = "PolyForm-Noncommercial-1.0.0"

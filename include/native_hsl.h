@@ -33,6 +33,7 @@ extern "C" {
 #define NATIVE_HSL_SIMD_SCALAR           0
 #define NATIVE_HSL_SIMD_AVX2             1
 #define NATIVE_HSL_SIMD_AVX512           2
+#define NATIVE_HSL_SIMD_NEON             3
 
 /* Opaque solver handle */
 typedef struct NativeHslHandle NativeHslHandle;
@@ -44,7 +45,7 @@ typedef struct NativeHslOptions {
     int32_t scaling;         /* 0 = off, non-zero = Ruiz equilibration (default: 1) */
     int32_t nemin;           /* Supernode amalgamation threshold >= 1 (default: 32) */
     int32_t num_threads;     /* 0 = physical cores, 1..1024 (default: 0) */
-    int32_t max_ir_steps;    /* Iterative refinement steps >= 0 (default: 2) */
+    int32_t max_ir_steps;    /* Steps per solve >= 0 (default 2). See inverse queries. */
     double  pivot_threshold; /* Threshold pivoting u in (0, 0.5] (default: 0.01) */
     double  small_pivot_tol; /* Zero-pivot tolerance >= 0 (default: 1e-15) */
     double  static_reg;      /* Static diagonal perturbation >= 0 (default: 0.0) */
@@ -67,14 +68,16 @@ typedef struct NativeHslStats {
     double  symbolic_ms;
     double  factor_ms;
     double  solve_ms;
+    /* Last successful nonempty solve. Each metric is the maximum over
+       all right-hand sides. Both are zero when refinement is disabled. */
     int64_t ir_steps;
     double  backward_error;
 } NativeHslStats;
 
-/* Return static NUL-terminated SemVer string (e.g. "1.0.1"). Never returns NULL. */
+/* Return a static NUL-terminated SemVer string, including any prerelease suffix. Never returns NULL. */
 const char *native_hsl_version_string(void);
 
-/* Return runtime-detected CPU SIMD level: 0 = Scalar, 1 = AVX2, 2 = AVX-512. */
+/* Return runtime-detected CPU SIMD level: 0 = Scalar, 1 = AVX2, 2 = AVX-512, 3 = NEON. */
 int32_t native_hsl_simd_level(void);
 
 /* Return thread-local NUL-terminated UTF-8 error message for the last failed call ("" on OK). */
@@ -89,7 +92,9 @@ int32_t native_hsl_create(
     NativeHslHandle **out_handle
 );
 
-/* Symbolic analysis on a 0-based lower-triangle CSC matrix pattern. */
+/* Symbolic analysis on a 0-based lower-triangle CSC matrix pattern.
+   Both pattern-only interfaces treat stored diagonals as potentially nonzero.
+   Direct factorization can also use numerical zeros in ordering decisions. */
 int32_t native_hsl_analyze_csc(
     NativeHslHandle *handle,
     int64_t n,
@@ -147,6 +152,27 @@ int32_t native_hsl_solve_batch(
     int64_t nrhs,
     const double *rhs,
     double *sol
+);
+
+/* Positive max_ir_steps allows up to eight corrections per sampled inverse
+   column when the remaining principal submatrix is definite. Zero selects
+   the plain block recurrence. C handles use FP64 throughout. */
+
+/* Inverse diagonal in original order. out must hold n doubles. Inversion
+   rejects singular and statically perturbed factors. This call takes
+   exclusive access to the handle. */
+int32_t native_hsl_inv_diag(NativeHslHandle *handle, int64_t n, double *out);
+
+/* Selected inverse on the stored factor pattern, including fill and 2x2
+   partners. Sorted lower CSC, original order, zero-based. Missing entries
+   are unknown. This call takes exclusive access to the handle.
+   Query with capacity=0 and three NULL arrays to get *nnz without computing
+   the inverse. Otherwise provide disjoint col_ptr[n+1], row_idx[capacity],
+   values[capacity] and nnz. On insufficient capacity only *nnz is written.
+   Re-query after refactoring as the numeric pivot sequence can change. */
+int32_t native_hsl_selected_inv(
+    NativeHslHandle *handle, int64_t n, int64_t capacity,
+    int64_t *col_ptr, int64_t *row_idx, double *values, int64_t *nnz
 );
 
 /* Retrieve latest factorization/solve statistics. */

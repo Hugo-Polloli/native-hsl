@@ -4,6 +4,12 @@ Native HSL computes sparse `LDL^T` factorizations of symmetric indefinite matric
 
 [IPOPT and CasADi](#ipopt-and-casadi) · [Rust](#rust) · [C](#c) · [Python](#python) · [Julia](#julia) · [Benchmarks](#benchmarks) · [PolyForm Noncommercial 1.0.0](LICENSE)
 
+## Local 2.0.0-alpha.1
+
+This development version adds [selected inversion](#selected-inversion), native [complex symmetric and Hermitian factors](src/complex/) for Rust and AArch64 NEON kernels. The MA27 and MA57 entry points and the existing C layouts are unchanged. The [alpha notes](docs/ALPHA.md) cover numerical limits, source compatibility and paired measurements against 1.0.1.
+
+Against 1.0.1, the [two-thread comparison](docs/ALPHA.md#paired-measurements) measured a 1.22x geometric mean speedup for analysis, factorization and one solve. The alpha was faster on 23 of 24 matrices. Repeated refactorization and solves were 1.70x faster across nine single-thread KKT sequences. Both comparisons ran on a shared Ryzen 7 9800X3D.
+
 ## Quickstart
 
 With stable Rust installed, run the bundled [KKT example](benches/sample_kkt_6x6.mtx) from the repository root.
@@ -14,7 +20,7 @@ cargo run --release --offline --bin native-hsl-bench -- benches/sample_kkt_6x6.m
 
 Check `inertia` in the JSON output. The matrix has four positive and two negative eigenvalues, with no zero eigenvalues. Substitute your own symmetric Matrix Market file to try another system.
 
-## Performance
+## Performance of the 1.0.x releases
 
 Native HSL used eight threads. Each ratio is the geometric mean of baseline time divided by Native HSL time on paired cases. Above 1 favors Native HSL.
 
@@ -69,6 +75,23 @@ Ipopt.AddIpoptStrOption(prob, "ma57_automatic_scaling", "yes")
 
 The [IPOPT C++ adapter](adapters/ipopt_native_hsl.cpp) and [CasADi plugin](adapters/casadi_native_hsl_plugin.cpp) build against their respective headers.
 
+## Selected inversion
+
+After a real factorization, `inv_diag()` returns the inverse diagonal in original order. `selected_inv()` computes all entries on the factor pattern, including fill, stored zeros and both partners of each 2x2 pivot. **An omitted entry is unknown.** Treating it as a numerical zero can give a wrong covariance or matrix-vector product.
+
+| Interface | Diagonal | Selected entries |
+|---|---|---|
+| Rust | `solver.inv_diag()?` | `solver.selected_inv()?` returns sorted lower `SymCscMatrix` |
+| C | `native_hsl_inv_diag` | Query `native_hsl_selected_inv` with zero capacity and null arrays, allocate, then call again. [Example](tests/selected_abi.c) |
+| Python | `solver.inv_diag()` | `solver.selected_inv()` returns lower CSC arrays `(col_ptr, row_idx, values)` |
+| SciPy | `lu.inv_diag()` | `lu.selected_inv()` returns a CSC matrix with both triangles and explicit zeros |
+
+All indices are zero-based. Query again after each refactor because the numeric pattern can change. Each call computes the requested subset using the current factors. A mixed-precision handle upgrades to FP64 on the first inverse request, including a C size query. Singular or statically perturbed factors are rejected. The [selected inversion example](examples/selected_inverse.rs) checks every returned value against blocked identity solves.
+
+The [spatial covariance example](examples/grid_covariance.py) constrains a field on a periodic grid to have zero mean. It compares all returned entries to an independent Fourier calculation before and after a change to the grid weights. With `NATIVE_HSL_LIB` pointing to the release library, run `uv run --no-project python -S examples/grid_covariance.py --side 32 --threads 2`. It only needs standard Python and the shared library.
+
+By default both queries can refine a small set of sensitive directions if the remaining principal submatrix is definite. A positive `max_ir_steps` allows up to eight corrections per sampled inverse column. Separate columns check the predicted improvement. Set `max_ir_steps = 0` for the unrefined block recurrence. Ill-conditioned matrices can still have large forward errors. See the [accuracy checks and limits](docs/ALPHA.md#accuracy-and-rank).
+
 ## How it works
 
 $$P \, (D_s A D_s) \, P^T = L \, D \, L^T$$
@@ -96,8 +119,10 @@ flowchart TD
 | [Matrix](src/matrix.rs) | CSC and triplet input, Matrix Market reader, symmetric scaling |
 | [Ordering](src/ordering/) | Approximate minimum degree, approximate minimum fill and nested dissection |
 | [Symbolic](src/symbolic/) | Elimination tree, column counts, supernodes and assembly maps |
-| [Kernels](src/kernel/) | Pivot selection and Schur updates with AVX-512, AVX2 or scalar kernels |
+| [Kernels](src/kernel/) | Pivot selection and Schur updates with AVX-512, AVX2, AArch64 NEON or scalar kernels |
 | [Numeric](src/numeric/) | Factorization, delayed pivots, batched solves and refinement |
+| [Selected inversion](src/numeric/selected.rs) | Reverse numeric tree traversal for real inverse subsets |
+| [Complex](src/complex/) | FP64 symmetric `LDL^T` and Hermitian `LDL^H` factors and solves |
 | [Parallel](src/parallel/) | Assembly tree scheduling and parallel updates within a front |
 | [C ABI](src/ffi/) | Solver handles, error reporting and statistics |
 | [CoinHSL](crates/native-hsl-coinhsl/) | Fortran entry points for MA27 and MA57 |
@@ -106,7 +131,7 @@ flowchart TD
 
 ## Build and test
 
-Use a Rust toolchain that supports the 2024 edition. The [core crate](Cargo.toml) uses the standard library. The [CoinHSL crate](crates/native-hsl-coinhsl/Cargo.toml) depends only on the local core crate.
+Use current stable Rust. This build was tested with Rust 1.100.0. The [core crate](Cargo.toml) uses the standard library. The [CoinHSL crate](crates/native-hsl-coinhsl/Cargo.toml) depends only on the local core crate.
 
 ```sh
 cargo build --release --offline
@@ -141,7 +166,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = solver.solve(&[3.0, 3.0, 2.0])?;
     println!("x = {:?}", x); // [1.0, 1.0, 1.0]
 
-    // Fast same-pattern refactorization (skips CSC validation and pattern hashing)
+    let diag = solver.inv_diag()?;
+    assert!((diag[2] + 1.0).abs() < 1e-14);
+
+    // Reuse the pattern after checking the new values.
     let new_vals = [4.0, 1.0, 4.0, 1.0];
     solver.refactor_values(&new_vals)?;
     let x2 = solver.solve(&[5.0, 5.0, 2.0])?;
@@ -229,6 +257,7 @@ b = np.array([3.0, 3.0, 2.0])
 
 with spldlt(A) as lu:
     x = lu.solve(b)
+    print("inverse diagonal =", lu.inv_diag())
     print("x =", x, "inertia =", lu.inertia, "berr =", lu.stats["backward_error"])
 
 # One-shot solve
@@ -262,7 +291,11 @@ using MadNLP, .MadNLPNativeHSL
 # result = MadNLP.madnlp(model; linear_solver = MadNLPNativeHSL.NativeHslSolver)
 ```
 
+The [Julia integration tests](tests/adapters.jl) run in a project containing MadNLP and ExaModels. Point `NATIVE_HSL_LIB` at the absolute path of the new shared library, then run `julia --project=path/to/project --threads=1 tests/adapters.jl`. The tests cover repeated numeric factorizations with 32-bit and 64-bit sparse indices, matrix right-hand sides, inertia conventions and a nonlinear problem with a known solution.
+
 ## Benchmarks
+
+The tables below describe the historical releases. See the [paired alpha measurements](docs/ALPHA.md) for the current working tree.
 
 ### IPOPT 3.14 and CasADi
 
@@ -432,7 +465,7 @@ With `--precision fp32`, Native HSL factors in FP32 and refines with FP64 FGMRES
 ## Numerical limits
 
 - **Inertia.** Use default FP64 with `static_reg = 0` when the optimizer relies on inertia. Near zero, rounding and pivot tolerances can change the sign or rank reported for a pivot. The [1.0.0 tests](CHANGELOG.md#100---2026-12-26) found three FP32 inertia mismatches in 17 indefinite cases after fallback, even with small backward errors.
-- **Singular systems.** With regularization off, the Rust solver and CLI return `SingularMatrix` if a factor has zero pivots and the solution's backward error exceeds `1e-6`. This covers `laser`. The C ABI and Python reject zero pivots at factorization. The extended CSV records zero pivots on 31 matrices, so the 155 GOLD count applies to the Rust benchmark.
+- **Singular systems.** With regularization off, the Rust solver and CLI return `SingularMatrix` if a factor has zero pivots and the solution's backward error exceeds `1e-6`. The alpha solves the consistent `laser` benchmark RHS, while inversion still rejects it. The C ABI and Python report zero pivots at factorization. The extended CSV records zero pivots on 31 matrices, so the 155 GOLD count applies to the Rust benchmark.
 - **Accuracy.** Backward error measures how closely the computed solution satisfies the equations. Ill-conditioned systems can have small backward error and large solution error.
 
 ## C ABI reference

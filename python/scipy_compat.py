@@ -21,12 +21,14 @@ import scipy.sparse as sp
 try:
     from .native_hsl import (
         Inertia,
+        NativeHslError,
         NativeHslSolver,
         SolverStats,
     )
 except ImportError:
     from native_hsl import (  # type: ignore[no-redef]
         Inertia,
+        NativeHslError,
         NativeHslSolver,
         SolverStats,
     )
@@ -285,16 +287,18 @@ class SuperLDLT:
     @property
     def nnz(self) -> int:
         """Number of nonzeros in the factor `L` (matches `SuperLU.nnz`)."""
-        return int(self._stats["nnz_l"])
+        return int(self.stats["nnz_l"])
 
     @property
     def inertia(self) -> Inertia:
         """Matrix inertia `Inertia(positive, negative, zero)`."""
-        return self._stats["inertia"]
+        return self.stats["inertia"]
 
     @property
     def stats(self) -> SolverStats:
         """Latest factorization/solve statistics (dict with attribute access)."""
+        if self._stats is None:
+            self._stats = self._solver.stats()
         return self._stats.copy()
 
     @property
@@ -321,6 +325,11 @@ class SuperLDLT:
             pass
 
     def __repr__(self) -> str:
+        # A failed refactor invalidates cached statistics. A repr must
+        # neither consult a closed handle nor clear a native diagnostic.
+        if self._stats is None:
+            state = "closed" if self.closed else "unfactored"
+            return f"<SuperLDLT shape={self.shape} [{state}]>"
         state = "closed" if self.closed else "open"
         return (
             f"<SuperLDLT shape={self.shape} nnz={self.nnz} "
@@ -377,18 +386,16 @@ class SuperLDLT:
 
         t0 = time.perf_counter()
         if np.iscomplexobj(b_arr):
-            b_complex = np.asarray(b_arr, dtype=np.complex128)
-            sol_real = self._solve_real_1d_or_2d(
-                np.ascontiguousarray(b_complex.real)
-                if b_complex.ndim == 1
-                else np.asfortranarray(b_complex.real)
-            )
-            sol_imag = self._solve_real_1d_or_2d(
-                np.ascontiguousarray(b_complex.imag)
-                if b_complex.ndim == 1
-                else np.asfortranarray(b_complex.imag)
-            )
-            result: NDArray[Any] = sol_real + 1j * sol_imag
+            # One batch keeps a single factor snapshot and reports the
+            # worst refinement statistics over both components of every RHS.
+            k = 1 if b_arr.ndim == 1 else b_arr.shape[1]
+            parts = np.empty((self._n, 2 * k), dtype=np.float64, order="F")
+            parts[:, :k] = b_arr.real.reshape(self._n, k)
+            parts[:, k:] = b_arr.imag.reshape(self._n, k)
+            self._solver.solve_batch(parts, out=parts)
+            result: NDArray[Any] = np.empty(b_arr.shape, dtype=np.complex128, order="F")
+            result.real[...] = parts[:, :k].reshape(b_arr.shape)
+            result.imag[...] = parts[:, k:].reshape(b_arr.shape)
         else:
             b_real = np.asarray(b_arr, dtype=np.float64)
             result = self._solve_real_1d_or_2d(b_real)
@@ -396,10 +403,47 @@ class SuperLDLT:
         total_solve_ms = (time.perf_counter() - t0) * 1e3
         if b_arr.ndim == 1 or b_arr.shape[1] > 0:
             latest = self._solver.stats()
-            latest["convert_ms"] = self._stats.get("convert_ms", 0.0)
+            latest["convert_ms"] = (self._stats or {}).get("convert_ms", 0.0)
             latest["solve_total_ms"] = total_solve_ms
             self._stats = latest
         return result
+
+    def inv_diag(self) -> NDArray[np.float64]:
+        """Diagonal of the inverse in original variable order."""
+        return self._solver.inv_diag()
+
+    def selected_inv(self) -> sp.csc_matrix:
+        """Symmetric CSC of known inverse entries. Missing positions are unknown.
+
+        Preserve explicit zeros on the structural pattern in both triangles.
+        """
+        ptr, rows, data = self._solver.selected_inv()
+        lower = sp.csc_matrix((data, rows, ptr), shape=self.shape)
+        upper = lower.T.tocsc()
+        # Merge the two sorted triangles directly. Their diagonal slots
+        # coincide, including structural zeros which sparse addition drops.
+        full_ptr = ptr + upper.indptr - np.arange(self._n + 1)
+        nnz = int(full_ptr[-1])
+        idx_dtype = np.int32 if nnz <= np.iinfo(np.int32).max else np.int64
+        full_ptr = full_ptr.astype(idx_dtype, copy=False)
+        full_rows = np.empty(nnz, dtype=idx_dtype)
+        full_data = np.empty(nnz, dtype=np.float64)
+        for part, offset in (
+            (upper, full_ptr[:-1] - upper.indptr[:-1]),
+            (lower, full_ptr[1:] - ptr[1:]),
+        ):
+            # Bound scatter temporaries even for dense separators.
+            lo = 0
+            while lo < self._n:
+                start = int(part.indptr[lo])
+                hi = max(lo + 1, int(part.indptr.searchsorted(start + 524288)) - 1)
+                stop = int(part.indptr[hi])
+                dest = np.repeat(offset[lo:hi], np.diff(part.indptr[lo:hi + 1]))
+                dest += np.arange(start, stop)
+                full_rows[dest] = part.indices[start:stop]
+                full_data[dest] = part.data[start:stop]
+                lo = hi
+        return sp.csc_matrix((full_data, full_rows, full_ptr), shape=self.shape)
 
     def refactor(
         self,
@@ -433,15 +477,23 @@ class SuperLDLT:
             and np.array_equal(col_ptr, self._pattern_col_ptr)
             and np.array_equal(row_idx, self._pattern_row_idx)
         )
-        if same_pattern:
-            stats = self._solver.refactor_values(values)
-        else:
-            self._solver.analyze_csc(n, col_ptr, row_idx)
-            self._pattern_col_ptr = col_ptr
-            self._pattern_row_idx = row_idx
-            self._n = n
-            stats = self._solver.factor_csc(n, col_ptr, row_idx, values)
+        try:
+            if same_pattern:
+                stats = self._solver.refactor_values(values)
+            else:
+                self._solver.analyze_csc(n, col_ptr, row_idx)
+                self._n = n
+                stats = self._solver.factor_csc(n, col_ptr, row_idx, values)
+        except (NativeHslError, ValueError):
+            # Read available inertia on demand so the caller can inspect
+            # the native error before our next query.
+            self._stats = None
+            self._pattern_col_ptr = self._pattern_row_idx = None
+            raise
 
+        self._pattern_col_ptr = col_ptr
+        self._pattern_row_idx = row_idx
+        self._uplo = eff_uplo
         stats["convert_ms"] = convert_ms
         self._stats = stats
         return self
@@ -519,7 +571,7 @@ def spldlt(
         Real symmetric square sparse matrix (`csc_matrix`, `csr_matrix`,
         `coo_matrix`, `csc_array`, `csr_array`, `coo_array`, etc.). May store
         full symmetric entries, lower triangle only, or upper triangle only.
-    ordering : {'auto', 'amd', 'nd', 'natural'}, optional
+    ordering : {'auto', 'amd', 'amf', 'nd', 'natural'}, optional
         Fill-reducing ordering strategy (default: `'auto'`).
     pivot_strategy : {'aptp', 'bk', 'rook'}, optional
         Dense front pivoting strategy (default: `'aptp'`).

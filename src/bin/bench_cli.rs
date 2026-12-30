@@ -240,6 +240,8 @@ fn parse_args() -> Result<CliArgs, String> {
 fn active_simd_isa() -> &'static str {
     match active_simd_level() {
         SimdLevel::Avx512 => "avx512",
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => "neon",
         SimdLevel::Avx2 => "avx2",
         SimdLevel::Scalar => "scalar",
     }
@@ -329,7 +331,6 @@ fn main() {
     mat.spmv(&x_true, &mut b);
 
     let a_inf = mat.inf_norm();
-    let b_inf = inf_norm_vec(&b);
     let x_true_inf = inf_norm_vec(&x_true);
 
     let opts = SolverOptions {
@@ -413,29 +414,8 @@ fn main() {
 
     // Exact normwise backward error: ||A x - b||_inf / (||A||_inf ||x||_inf + ||b||_inf)
     let mut ax = vec![0.0f64; n];
-    mat.spmv(&x_final, &mut ax);
-    let mut res_inf = 0.0f64;
-    for i in 0..n {
-        let r = (ax[i] - b[i]).abs();
-        if !r.is_finite() {
-            res_inf = f64::INFINITY;
-            break;
-        }
-        if r > res_inf {
-            res_inf = r;
-        }
-    }
-    let x_inf = inf_norm_vec(&x_final);
-    let berr_denom = a_inf * x_inf + b_inf;
-    let backward_error = if !res_inf.is_finite() || !x_inf.is_finite() {
-        f64::INFINITY
-    } else if berr_denom > 0.0 {
-        res_inf / berr_denom
-    } else if res_inf == 0.0 {
-        0.0
-    } else {
-        f64::INFINITY
-    };
+    let backward_error =
+        native_hsl::numeric::solve::compute_backward_error(&mat, &x_final, &b, &mut ax, a_inf);
 
     // Relative solution error: ||x - x_true||_inf / ||x_true||_inf
     let mut err_inf = 0.0f64;

@@ -1,12 +1,23 @@
 //! Supernodal assembly tree, front row patterns, child-to-parent relative maps,
 //! critical-path scheduling weights, and symbolic factorization statistics.
 
+use super::structural::Deficiency;
+
 /// Result of symbolic analysis for multifrontal $P A P^T = L D L^T$ factorization.
 ///
 /// Columns and rows in all permuted/supernodal structures are indexed in the combined
 /// postordered permutation space (`perm[new] = old`, `inv_perm[old] = new`).
 #[derive(Clone, Debug)]
 pub struct SymbolicAnalysis {
+    pub(crate) id: u64,
+    pub(crate) data: SymbolicData,
+    pub(crate) deficiency: Option<Deficiency>,
+}
+
+/// Read-only symbolic layout. The postorder, CSC maps and subtree ownership
+/// are fixed together so numeric kernels can trust disjoint row sets.
+#[derive(Clone, Debug)]
+pub struct SymbolicData {
     /// Matrix dimension.
     pub n: usize,
     /// Combined ordering + postorder permutation: `perm[new] = old`.
@@ -60,7 +71,22 @@ pub struct SymbolicAnalysis {
     pub symbolic_ms: f64,
 }
 
+impl std::ops::Deref for SymbolicAnalysis {
+    type Target = SymbolicData;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
 impl SymbolicAnalysis {
+    pub(crate) fn new(data: SymbolicData, deficiency: Option<Deficiency>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            deficiency,
+            data,
+        }
+    }
     /// Number of supernodes in the assembly tree.
     #[inline]
     pub fn num_supernodes(&self) -> usize {
@@ -140,6 +166,11 @@ fn sort_u32_small(s: &mut [u32]) {
 /// - `sn_parent` defines a postordered forest (`c < sn_parent[c]` whenever `sn_parent[c] >= 0`).
 /// - `sn_ptr` partitions `0..n` into `num_sn = sn_parent.len()` contiguous ranges.
 /// - `(perm_col_ptr, perm_row_idx)` is the lower-triangular CSC pattern in the same postorder.
+/// - `perm_val_map[t]` is the index of the corresponding entry in the original
+///   matrix's sorted lower CSC. Its values must form a permutation.
+///
+/// # Panics
+/// Panics if the permutation, tree or CSC maps are inconsistent.
 #[allow(clippy::too_many_arguments)]
 pub fn build_symbolic_analysis(
     n: usize,
@@ -151,6 +182,103 @@ pub fn build_symbolic_analysis(
     perm_row_idx: Vec<usize>,
     perm_val_map: Vec<usize>,
 ) -> SymbolicAnalysis {
+    // The low-level public constructor accepts arbitrary vectors. Verify
+    // them before sealing the layout used by unchecked numerical kernels.
+    assert_eq!(perm.len(), n);
+    assert_eq!(inv_perm.len(), n);
+    for (i, &p) in perm.iter().enumerate() {
+        assert_eq!(inv_perm[p], i, "invalid permutation");
+    }
+    assert_eq!(perm_col_ptr.len(), n + 1);
+    assert_eq!(perm_col_ptr[0], 0);
+    assert_eq!(perm_col_ptr[n], perm_row_idx.len());
+    assert_eq!(perm_row_idx.len(), perm_val_map.len());
+    for (j, range) in perm_col_ptr.windows(2).enumerate() {
+        let col = &perm_row_idx[range[0]..range[1]];
+        assert!(
+            col.first().is_none_or(|&r| r >= j)
+                && col.last().is_none_or(|&r| r < n)
+                && col.windows(2).all(|w| w[0] < w[1]),
+            "invalid lower CSC column"
+        );
+    }
+    // Recover the source pattern for the same validation used by analyze().
+    // Also reject duplicate slots and maps inconsistent with the permutation.
+    let mut orig_ptr = vec![0usize; n + 1];
+    let mut orig_rows = vec![usize::MAX; perm_val_map.len()];
+    for j in 0..n {
+        for k in perm_col_ptr[j]..perm_col_ptr[j + 1] {
+            let (a, b) = (perm[j], perm[perm_row_idx[k]]);
+            orig_ptr[a.min(b) + 1] += 1;
+            let row = &mut orig_rows[perm_val_map[k]];
+            assert_eq!(*row, usize::MAX, "duplicate CSC value slot");
+            *row = a.max(b);
+        }
+    }
+    for j in 0..n {
+        orig_ptr[j + 1] += orig_ptr[j];
+        assert!(
+            orig_rows[orig_ptr[j]..orig_ptr[j + 1]]
+                .windows(2)
+                .all(|p| p[0] < p[1]),
+            "invalid original CSC row order"
+        );
+    }
+    for j in 0..n {
+        for k in perm_col_ptr[j]..perm_col_ptr[j + 1] {
+            let col = perm[j].min(perm[perm_row_idx[k]]);
+            assert!(
+                (orig_ptr[col]..orig_ptr[col + 1]).contains(&perm_val_map[k]),
+                "CSC value slot in wrong column"
+            );
+        }
+    }
+    assert!(sn_ptr.windows(2).all(|w| w[0] < w[1]), "empty supernode");
+    for (c, &p) in sn_parent.iter().enumerate() {
+        assert!(p == -1 || p > c as isize, "invalid supernode parent");
+    }
+    let tree = assemble(
+        (&orig_ptr, &orig_rows),
+        perm,
+        inv_perm,
+        sn_ptr,
+        sn_parent,
+        perm_col_ptr,
+        perm_row_idx,
+        perm_val_map,
+    );
+    drop((orig_ptr, orig_rows));
+    let mut first = vec![0usize; tree.num_supernodes()];
+    for s in 0..tree.num_supernodes() {
+        let mut next = s;
+        for &c in tree.sn_children_of(s).iter().rev() {
+            assert_eq!(c + 1, next, "subtree is not contiguous in postorder");
+            next = first[c];
+        }
+        first[s] = next;
+        if tree.sn_parent[s] < 0 {
+            assert!(
+                tree.sn_update_rows(s).is_empty(),
+                "dependency outside the root's subtree"
+            );
+        }
+    }
+    tree
+}
+
+// The symbolic driver already validated the CSC and generated these maps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble(
+    source: (&[usize], &[usize]),
+    perm: Vec<usize>,
+    inv_perm: Vec<usize>,
+    sn_ptr: Vec<usize>,
+    sn_parent: Vec<isize>,
+    perm_col_ptr: Vec<usize>,
+    perm_row_idx: Vec<usize>,
+    perm_val_map: Vec<usize>,
+) -> SymbolicAnalysis {
+    let n = perm.len();
     let num_sn = sn_parent.len();
     assert_eq!(
         sn_ptr.len(),
@@ -167,35 +295,40 @@ pub fn build_symbolic_analysis(
         n + 1
     );
 
+    assert_eq!(sn_ptr[0], 0, "sn_ptr[0] must be 0");
+    let hash = crate::SymCscMatrix::hash_pattern(n, source.0, source.1);
+    let deficiency = Deficiency::analyze(source, &perm, &perm_col_ptr, &perm_row_idx);
     if num_sn == 0 {
         assert_eq!(n, 0, "num_sn == 0 requires n == 0");
         let nnz_lower = perm_val_map.len();
-        return SymbolicAnalysis {
-            n,
-            perm,
-            inv_perm,
-            sn_ptr,
-            sn_parent,
-            sn_children_ptr: vec![0],
-            sn_children: Vec::new(),
-            sn_row_ptr: vec![0],
-            sn_row_idx: Vec::new(),
-            sn_rel_map_ptr: vec![0],
-            sn_rel_map: Vec::new(),
-            est_nnz_l: 0,
-            max_front_size: 0,
-            subtree_flops: Vec::new(),
-            cp_weight: Vec::new(),
-            pattern_hash: 0,
-            nnz_lower,
-            perm_col_ptr,
-            perm_row_idx,
-            perm_val_map,
-            symbolic_ms: 0.0,
-        };
+        return SymbolicAnalysis::new(
+            SymbolicData {
+                n,
+                perm,
+                inv_perm,
+                sn_ptr,
+                sn_parent,
+                sn_children_ptr: vec![0],
+                sn_children: Vec::new(),
+                sn_row_ptr: vec![0],
+                sn_row_idx: Vec::new(),
+                sn_rel_map_ptr: vec![0],
+                sn_rel_map: Vec::new(),
+                est_nnz_l: 0,
+                max_front_size: 0,
+                subtree_flops: Vec::new(),
+                cp_weight: Vec::new(),
+                pattern_hash: hash,
+                nnz_lower,
+                perm_col_ptr,
+                perm_row_idx,
+                perm_val_map,
+                symbolic_ms: 0.0,
+            },
+            deficiency,
+        );
     }
 
-    assert_eq!(sn_ptr[0], 0, "sn_ptr[0] must be 0");
     assert_eq!(sn_ptr[num_sn], n, "sn_ptr[num_sn] must equal n");
     assert!(
         n < u32::MAX as usize && num_sn < u32::MAX as usize,
@@ -462,29 +595,32 @@ pub fn build_symbolic_analysis(
     let sn_row_idx: Vec<usize> = sn_row_u32.into_iter().map(|v| v as usize).collect();
     let nnz_lower = perm_val_map.len();
 
-    SymbolicAnalysis {
-        n,
-        perm,
-        inv_perm,
-        sn_ptr,
-        sn_parent,
-        sn_children_ptr,
-        sn_children,
-        sn_row_ptr,
-        sn_row_idx,
-        sn_rel_map_ptr,
-        sn_rel_map,
-        est_nnz_l,
-        max_front_size,
-        subtree_flops,
-        cp_weight,
-        pattern_hash: 0,
-        nnz_lower,
-        perm_col_ptr,
-        perm_row_idx,
-        perm_val_map,
-        symbolic_ms: 0.0,
-    }
+    SymbolicAnalysis::new(
+        SymbolicData {
+            n,
+            perm,
+            inv_perm,
+            sn_ptr,
+            sn_parent,
+            sn_children_ptr,
+            sn_children,
+            sn_row_ptr,
+            sn_row_idx,
+            sn_rel_map_ptr,
+            sn_rel_map,
+            est_nnz_l,
+            max_front_size,
+            subtree_flops,
+            cp_weight,
+            pattern_hash: hash,
+            nnz_lower,
+            perm_col_ptr,
+            perm_row_idx,
+            perm_val_map,
+            symbolic_ms: 0.0,
+        },
+        deficiency,
+    )
 }
 
 #[cfg(test)]
@@ -762,6 +898,65 @@ mod tests {
     }
 
     #[test]
+    fn public_assembly_maps_original_csc_slots_for_both_precisions() {
+        use crate::numeric::{fp32, multifrontal, solve};
+        use crate::parallel::dag_pool::DagThreadPool;
+        use crate::{SolverError, SolverOptions, SymCscMatrix};
+
+        let mut a = SymCscMatrix::from_lower_csc(
+            3,
+            vec![0, 2, 4, 5],
+            vec![0, 2, 1, 2, 2],
+            vec![4., 1., 3., -2., 7.],
+        )
+        .unwrap();
+        let assemble_map = |slots| {
+            build_symbolic_analysis(
+                3,
+                vec![2, 0, 1],
+                vec![1, 2, 0],
+                vec![0, 3],
+                vec![-1],
+                vec![0, 3, 4, 5],
+                vec![0, 1, 2, 1, 2],
+                slots,
+            )
+        };
+        let sym = assemble_map(vec![4, 1, 3, 0, 2]);
+        assert_eq!(sym.pattern_hash, a.pattern_hash());
+        let pool = DagThreadPool::new(1);
+        let opts = SolverOptions::default();
+        let num = multifrontal::factor_multifrontal(&a, &sym, &opts, &pool).unwrap();
+        let small = fp32::factor_multifrontal_f32(&a, &sym, &opts, &pool).unwrap();
+        let mut b = [6., -7., 17.];
+        let mut x = b;
+        solve::solve_in_place(&num, &sym, &mut b);
+        fp32::solve_in_place_f32(&small, &sym, &mut x);
+        for (i, expected) in [1., -1., 2.].into_iter().enumerate() {
+            assert!((b[i] - expected).abs() < 1e-14);
+            assert!((x[i] - expected).abs() < 1e-5);
+        }
+        let mut other = a.clone();
+        other.row_idx[1] = 1;
+        assert!(matches!(
+            multifrontal::factor_multifrontal(&other, &sym, &opts, &pool),
+            Err(SolverError::PatternMismatch(_))
+        ));
+        a.row_idx[0] = 3;
+        assert!(matches!(
+            fp32::factor_multifrontal_f32(&a, &sym, &opts, &pool),
+            Err(SolverError::InvalidMatrix(_))
+        ));
+        for bad in [
+            vec![4, 1, 3, 0, 0],
+            vec![4, 3, 1, 0, 2],
+            vec![4, 0, 3, 1, 2],
+        ] {
+            assert!(std::panic::catch_unwind(|| assemble_map(bad)).is_err());
+        }
+    }
+
+    #[test]
     fn test_disconnected_forest_and_empty_matrix() {
         // Two disconnected 2x2 dense blocks.
         let n = 4;
@@ -794,7 +989,10 @@ mod tests {
         assert_eq!(empty.est_nnz_l, 0);
         assert_eq!(empty.max_front_size, 0);
         assert!(empty.cp_weight.is_empty());
-        assert_eq!(empty.pattern_hash, 0);
+        assert_eq!(
+            empty.pattern_hash,
+            crate::SymCscMatrix::hash_pattern(0, &[0], &[])
+        );
         assert_eq!(empty.nnz_lower, 0);
     }
 }

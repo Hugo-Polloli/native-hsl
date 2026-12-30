@@ -269,6 +269,7 @@ def solve_single_matrix(
     neg_eigs = 0
     zero_eigs = 0
     last_error = 0
+    ir_steps = perturbed_pivots = 0
     used_ordering = ordering if ordering is not None else 3
 
     maxfct = ctypes.c_int32(1)
@@ -302,6 +303,13 @@ def solve_single_matrix(
         if kkt_scaling:
             iparm[10] = 1
             iparm[12] = 1
+        # Capture the actual settings returned by this oneMKL build.
+        settings = {
+            "scaling": bool(iparm[10]),
+            "weighted_matching": bool(iparm[12]),
+            "pivot": int(iparm[20]),
+            "perturbation_exponent": int(iparm[9]),
+        }
         # Request nnz(L) report in iparm(18) -> iparm[17] = -1
         iparm[17] = -1
         # Max iterative refinement steps = 2 (matching native-hsl default)
@@ -393,6 +401,8 @@ def solve_single_matrix(
                 sym_times.append((t1 - t0) * 1e3)
                 fac_times.append((t3 - t2) * 1e3)
                 slv_times.append((t5 - t4) * 1e3)
+                ir_steps = int(iparm[6])
+                perturbed_pivots = int(iparm[13])
                 nnz_l = int(iparm[17])
                 pos_eigs = int(iparm[21])
                 neg_eigs = int(iparm[22])
@@ -430,6 +440,7 @@ def solve_single_matrix(
             "threads": threads,
             "ordering": used_ordering,
             "kkt_scaling": kkt_scaling,
+            **settings,
             "status": f"pardiso_error_{last_error}",
             "error": f"MKL PARDISO returned error code {last_error}",
         }
@@ -462,6 +473,9 @@ def solve_single_matrix(
         "threads": threads,
         "ordering": used_ordering,
         "kkt_scaling": kkt_scaling,
+        **settings,
+        "ir_steps": ir_steps,
+        "perturbed_pivots": perturbed_pivots,
         "status": status,
         "symbolic_ms": round(sym_ms, 3),
         "factor_ms": round(fac_ms, 3),

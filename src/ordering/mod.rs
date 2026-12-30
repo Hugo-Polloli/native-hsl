@@ -3,6 +3,7 @@
 
 pub mod amd;
 pub mod amf;
+pub(crate) mod lattice;
 pub mod nd;
 
 use crate::matrix::SymCscMatrix;
@@ -53,83 +54,179 @@ pub fn compute_ordering_with_threads(
         return (vec![0], vec![0]);
     }
 
-    let perm = match strategy {
-        OrderingStrategy::Natural => (0..n).collect(),
-        OrderingStrategy::Amd => {
-            let (col_ptr, row_idx) = mat.expand_full_pattern();
-            if let Some(cg) = try_compress_graph(n, &col_ptr, &row_idx, COMPRESS_MIN_RATIO_AMD_AMF)
-            {
-                let c_perm = amd::compute_amd(cg.n_comp, &cg.col_ptr, &cg.row_idx);
-                cg.expand_perm(&c_perm)
-            } else {
-                amd::compute_amd(n, &col_ptr, &row_idx)
-            }
-        }
-        OrderingStrategy::Amf => {
-            let (col_ptr, row_idx) = mat.expand_full_pattern();
-            if let Some(cg) = try_compress_graph(n, &col_ptr, &row_idx, COMPRESS_MIN_RATIO_AMD_AMF)
-            {
-                let c_perm = amf::compute_amf(cg.n_comp, &cg.col_ptr, &cg.row_idx);
-                cg.expand_perm(&c_perm)
-            } else {
-                amf::compute_amf(n, &col_ptr, &row_idx)
-            }
-        }
-        OrderingStrategy::NestedDissection => {
-            let (col_ptr, row_idx) = mat.expand_full_pattern();
-            if let Some(cg) = try_compress_graph(n, &col_ptr, &row_idx, COMPRESS_MIN_RATIO_ND) {
-                let c_perm = nd::compute_nested_dissection_par(
-                    cg.n_comp,
-                    &cg.col_ptr,
-                    &cg.row_idx,
-                    num_threads,
-                );
-                cg.expand_perm(&c_perm)
-            } else {
-                nd::compute_nested_dissection_par(n, &col_ptr, &row_idx, num_threads)
-            }
-        }
-        OrderingStrategy::Auto => {
-            let (col_ptr, row_idx) = mat.expand_full_pattern();
-            let avg_deg = row_idx.len() as f64 / n as f64;
-            let use_nd = if n < 4_000 {
-                false
-            } else if n < 8_000 {
-                // High-degree 3D grids/meshes (e.g., 3D finite-difference / FEM stencils
-                // with avg degree 24..=128) suffer heavy fill under AMD even for 4k <= n < 8k,
-                // whereas sparse 2D/circuit graphs in this size range are handled faster by AMD.
-                (24.0..=128.0).contains(&avg_deg)
-            } else {
-                // Very sparse / tree-like graphs (avg degree < 2.5) or extremely dense graphs
-                // (avg degree > 128) are handled better and faster by AMD; large 2D/3D meshes,
-                // FEM, circuit, and moderate-degree KKT graphs benefit from Nested Dissection.
-                (2.5..=128.0).contains(&avg_deg)
-            };
-            if use_nd {
-                if let Some(cg) = try_compress_graph(n, &col_ptr, &row_idx, COMPRESS_MIN_RATIO_ND) {
-                    let c_perm = nd::compute_nested_dissection_par(
-                        cg.n_comp,
-                        &cg.col_ptr,
-                        &cg.row_idx,
-                        num_threads,
-                    );
-                    cg.expand_perm(&c_perm)
-                } else {
-                    nd::compute_nested_dissection_par(n, &col_ptr, &row_idx, num_threads)
-                }
-            } else if let Some(cg) =
-                try_compress_graph(n, &col_ptr, &row_idx, COMPRESS_MIN_RATIO_AMD_AMF)
-            {
-                let c_perm = amd::compute_amd(cg.n_comp, &cg.col_ptr, &cg.row_idx);
-                cg.expand_perm(&c_perm)
-            } else {
-                amd::compute_amd(n, &col_ptr, &row_idx)
-            }
-        }
-    };
+    if strategy == OrderingStrategy::Natural {
+        return ((0..n).collect(), (0..n).collect());
+    }
+    let graph = OrderingGraph::new(
+        mat,
+        matches!(
+            strategy,
+            OrderingStrategy::Auto | OrderingStrategy::NestedDissection
+        ),
+    );
+    graph.order(strategy, num_threads)
+}
 
-    let inv_perm = invert_and_validate_perm(n, &perm);
-    (perm, inv_perm)
+// Equal closed neighborhoods imply the same degree and the same
+// sum of member hashes. Collisions can only prompt an extra exact
+// comparison. This never uses fingerprints to merge vertices.
+fn lower_offsets(mat: &SymCscMatrix, ratio: f64) -> (Vec<usize>, Option<Vec<u64>>) {
+    let n = mat.n;
+    // The low word counts off-diagonal neighbors. The high word
+    // accumulates a hash of the closed neighborhood modulo 2^32.
+    let token = |i: usize| (mix64(i as u64) << 32) | 1;
+    let mut tag = vec![0u64; n];
+    for (j, p) in mat.col_ptr.windows(2).enumerate() {
+        let mut start = p[0];
+        if start < p[1] && mat.row_idx[start] == j {
+            start += 1;
+        }
+        let own = token(j);
+        let mut sum = own - 1;
+        for &i in &mat.row_idx[start..p[1]] {
+            tag[i] = tag[i].wrapping_add(own);
+            sum = sum.wrapping_add(token(i));
+        }
+        tag[j] = tag[j].wrapping_add(sum);
+    }
+    let mut ptr = Vec::with_capacity(n + 1);
+    ptr.push(0);
+    let mut offset = 0;
+    let mut occupied = vec![0u64; n.div_ceil(2).next_power_of_two()];
+    let mask = occupied.len() - 1;
+    let mut distinct = 0;
+    for value in &mut tag {
+        offset += *value as u32 as usize;
+        ptr.push(offset);
+        let h = mix64(*value);
+        *value = h;
+        let w = &mut occupied[h as usize & mask];
+        let b = 1u64 << (h >> 58);
+        distinct += usize::from(*w & b == 0);
+        *w |= b;
+    }
+    (ptr, (n as f64 >= distinct as f64 * ratio).then_some(tag))
+}
+
+/// Share exact twin detection and, when needed, the expanded pattern
+/// between ordering trials. A quotient small enough for ND may fall
+/// short of the AMD/AMF ratio gate.
+pub(crate) struct OrderingGraph<'a> {
+    pub(crate) col_ptr: Vec<usize>,
+    row_idx: std::cell::OnceCell<Vec<usize>>,
+    mat: &'a SymCscMatrix,
+    quotient: Option<CompressedGraph>,
+}
+
+impl<'a> OrderingGraph<'a> {
+    pub(crate) fn rows(&self) -> &[usize] {
+        self.row_idx.get_or_init(|| {
+            self.mat
+                .expand_rows_with_ptr(&self.col_ptr, self.col_ptr[..self.mat.n].to_vec())
+        })
+    }
+
+    /// Called only after SymCscMatrix::validate. If the exact quotient
+    /// cannot pass either compression gate, AMD can write the original
+    /// graph directly to its compact workspace. Expand lazily for
+    /// subsequent matching or ND trials.
+    pub(crate) fn for_analysis(mat: &'a SymCscMatrix, may_try_nd: bool) -> Self {
+        if mat.n >= i32::MAX as usize - 2
+            || mat.n < 128
+            || mat.row_idx.len() > i32::MAX as usize / 4
+        {
+            return Self::new(mat, may_try_nd);
+        }
+        let ratio = if may_try_nd {
+            COMPRESS_MIN_RATIO_ND
+        } else {
+            COMPRESS_MIN_RATIO_AMD_AMF
+        };
+        let (col_ptr, maybe) = lower_offsets(mat, ratio);
+        let mut this = Self {
+            col_ptr,
+            mat,
+            row_idx: std::cell::OnceCell::new(),
+            quotient: None,
+        };
+        if let Some(hashes) = maybe {
+            let deg: Vec<_> = this
+                .col_ptr
+                .windows(2)
+                .map(|p| (p[1] - p[0]) as u32)
+                .collect();
+            this.quotient =
+                compress_hashed(mat.n, &this.col_ptr, this.rows(), ratio, &hashes, &deg);
+        }
+        this
+    }
+
+    pub(crate) fn new(mat: &'a SymCscMatrix, may_try_nd: bool) -> Self {
+        let (col_ptr, row_idx) = mat.expand_full_pattern();
+        let min_ratio = if may_try_nd {
+            COMPRESS_MIN_RATIO_ND
+        } else {
+            COMPRESS_MIN_RATIO_AMD_AMF
+        };
+        let quotient = if may_compress(mat.n, &col_ptr, &row_idx, min_ratio) {
+            try_compress_graph(mat.n, &col_ptr, &row_idx, min_ratio)
+        } else {
+            None
+        };
+        Self {
+            col_ptr,
+            mat,
+            row_idx: row_idx.into(),
+            quotient,
+        }
+    }
+
+    pub(crate) fn order(
+        &self,
+        strategy: OrderingStrategy,
+        num_threads: usize,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let n = self.col_ptr.len() - 1;
+        let method = if strategy == OrderingStrategy::Auto {
+            let avg_deg = self.col_ptr[n] as f64 / n.max(1) as f64;
+            let use_nd = n >= 4_000
+                && if n < 8_000 {
+                    (24.0..=128.0).contains(&avg_deg)
+                } else {
+                    (2.5..=128.0).contains(&avg_deg)
+                };
+            if use_nd {
+                OrderingStrategy::NestedDissection
+            } else {
+                OrderingStrategy::Amd
+            }
+        } else {
+            strategy
+        };
+        let order = |m, p: &[usize], i: &[usize]| match method {
+            OrderingStrategy::Amd => amd::compute_amd(m, p, i),
+            OrderingStrategy::Amf => amf::compute_amf(m, p, i),
+            OrderingStrategy::NestedDissection => {
+                nd::compute_nested_dissection_par(m, p, i, num_threads)
+            }
+            _ => unreachable!("identity ordering does not need a graph"),
+        };
+        let perm = match &self.quotient {
+            Some(q)
+                if method == OrderingStrategy::NestedDissection
+                    || q.compression_ratio() >= COMPRESS_MIN_RATIO_AMD_AMF =>
+            {
+                q.expand_perm(&order(q.n_comp, &q.col_ptr, &q.row_idx))
+            }
+            _ if method == OrderingStrategy::Amd && self.row_idx.get().is_none() => {
+                amd::from_lower(self.mat, &self.col_ptr)
+                    .unwrap_or_else(|| order(n, &self.col_ptr, self.rows()))
+            }
+            _ => order(n, &self.col_ptr, self.rows()),
+        };
+        let inv_perm = invert_and_validate_perm(n, &perm);
+        (perm, inv_perm)
+    }
 }
 
 /// Computes a fill-reducing symmetric permutation `(perm, inv_perm)` for `mat`, where
@@ -227,6 +324,45 @@ fn mix64(x: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// Each occupied bit certifies at least one distinct closed neighborhood.
+/// Equal sorted neighborhoods have identical size, endpoints and median.
+/// Hash collisions can only make us try full compression unnecessarily.
+/// This is only used on the sorted, diagonal-free expansion of a valid CSC.
+fn may_compress(n: usize, ptr: &[usize], rows: &[usize], ratio: f64) -> bool {
+    if n < 128 {
+        return true;
+    }
+    let words = n.div_ceil(4).next_power_of_two();
+    let mut occupied = vec![0u64; words];
+    let mut distinct = 0usize;
+    for (u, p) in ptr.windows(2).enumerate() {
+        let row = &rows[p[0]..p[1]];
+        let d = row.len();
+        let k = d / 2;
+        // Read the middle element after conceptually inserting u.
+        let mid = if k < d && row[k] < u {
+            row[k]
+        } else if k > 0 && row[k - 1] > u {
+            row[k - 1]
+        } else {
+            u
+        };
+        let lo = row.first().copied().unwrap_or(u).min(u);
+        let hi = row.last().copied().unwrap_or(u).max(u);
+        let hash = mix64(
+            (lo as u64)
+                ^ (hi as u64).rotate_left(32)
+                ^ (mid as u64).rotate_left(17)
+                ^ (d as u64).rotate_left(51),
+        );
+        let word = &mut occupied[hash as usize & (words - 1)];
+        let bit = 1u64 << (hash >> 58);
+        distinct += usize::from(*word & bit == 0);
+        *word |= bit;
+    }
+    n as f64 >= distinct as f64 * ratio
 }
 
 /// Lossless vertex-weighted compressed graph and expansion map.
@@ -400,7 +536,7 @@ impl CompressedGraph {
 }
 
 /// Compresses a symmetric graph given as full symmetric adjacency CSC `(col_ptr, row_idx)`
-/// by merging all vertices with identical closed neighborhoods $N[u] = N[v]$.
+/// by merging all vertices with identical closed neighborhoods `N[u] = N[v]`.
 pub fn compress_graph(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> CompressedGraph {
     compress_graph_inner(n, col_ptr, row_idx, 0.0).expect("min_ratio=0.0 always returns Some")
 }
@@ -480,6 +616,17 @@ fn compress_graph_inner(
         deg[u] = d;
     }
 
+    compress_hashed(n, col_ptr, row_idx, min_ratio, &hashes, &deg)
+}
+
+fn compress_hashed(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    min_ratio: f64,
+    hashes: &[u64],
+    deg: &[u32],
+) -> Option<CompressedGraph> {
     // Pass 2: Power-of-two hash table (load factor <= 0.5), tracking multi-occupant buckets.
     let table_size = (n.saturating_mul(2)).next_power_of_two().max(4);
     let mask = table_size - 1;
@@ -707,6 +854,76 @@ mod tests {
             col_ptr[i + 1] = row_idx.len();
         }
         (col_ptr, row_idx)
+    }
+
+    #[test]
+    fn prefilter_keeps_twins_at_both_compression_thresholds() {
+        let n = 420usize;
+        for (pairs, ratio) in [
+            (20, COMPRESS_MIN_RATIO_ND),
+            (70, COMPRESS_MIN_RATIO_AMD_AMF),
+        ] {
+            // Path of 1- and 2-vertex cliques. Permute the IDs so that the
+            // implicit diagonal appears at different points in each row.
+            let groups = n - pairs;
+            let ids = |j| (j * 137 + 19) % n;
+            let mut edges = Vec::new();
+            for j in 0..n {
+                for k in 0..j {
+                    if (j % groups).abs_diff(k % groups) <= 1 {
+                        edges.push((ids(j), ids(k)));
+                    }
+                }
+            }
+            let (ptr, rows) = build_full_adj(n, &edges);
+            assert_eq!(
+                try_compress_graph(n, &ptr, &rows, ratio).unwrap().n_comp,
+                groups
+            );
+            assert!(may_compress(n, &ptr, &rows, ratio));
+            let (ri, ci): (Vec<_>, Vec<_>) = edges.into_iter().unzip();
+            let a = SymCscMatrix::from_triplets(n, &ri, &ci, &vec![1.; ri.len()]).unwrap();
+            let graph = OrderingGraph::for_analysis(&a, ratio == COMPRESS_MIN_RATIO_ND);
+            let q = graph.quotient.as_ref().unwrap();
+            assert_eq!(q.n_comp, groups);
+            q.verify_exactness(n, &ptr, &rows).unwrap();
+        }
+    }
+
+    #[test]
+    fn lower_amd_preserves_the_full_graph_permutation() {
+        // Cross the vertex-width boundary. Include isolated variables,
+        // missing diagonals and dense rows at both ends of a band.
+        for n in [137, 811, 65_534, 65_535] {
+            for band in [false, true] {
+                let mut ptr = vec![0];
+                let mut rows = Vec::new();
+                for j in 0..n {
+                    if j % 3 == 0 {
+                        rows.push(j);
+                    }
+                    if j == 0 {
+                        rows.extend(1..n - 2);
+                    } else if j < n - 3 {
+                        if band {
+                            rows.extend(j + 1..(j + 4).min(n - 3));
+                        }
+                        rows.push(n - 3);
+                    }
+                    ptr.push(rows.len());
+                }
+                let values = vec![1.; rows.len()];
+                let a = SymCscMatrix::from_lower_csc(n, ptr, rows, values).unwrap();
+                let (p, r) = a.expand_full_pattern();
+                let expected = amd::compute_amd(n, &p, &r);
+                let graph = OrderingGraph::for_analysis(&a, true);
+                assert_eq!(graph.col_ptr, p);
+                assert_eq!(amd::from_lower(&a, &p).unwrap(), expected);
+                assert_eq!(graph.order(OrderingStrategy::Amd, 1).0, expected);
+                assert_eq!(graph.rows(), r);
+                assert_eq!(graph.order(OrderingStrategy::Amd, 1).0, expected);
+            }
+        }
     }
 
     #[test]
