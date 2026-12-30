@@ -78,6 +78,20 @@ impl<'a> Panel<'a> {
 }
 
 impl NumericFactor {
+    pub(crate) fn zero_pivot_indices(&self, perm: &[usize]) -> Vec<usize> {
+        let mut indices = Vec::with_capacity(self.stats.num_zero_pivots);
+        if self.stats.num_zero_pivots != 0 {
+            for panel in self.panels() {
+                for (j, &kind) in panel.kind.iter().enumerate() {
+                    if kind == 0 {
+                        indices.push(perm[panel.row(j)]);
+                    }
+                }
+            }
+        }
+        indices
+    }
+
     fn panels(&self) -> impl DoubleEndedIterator<Item = Panel<'_>> {
         let n = self
             .compact

@@ -362,13 +362,16 @@ fn parallel_branches_and_sparse_identity() {
 #[test]
 fn empty_singular_and_regularized() {
     let mut s = solver(OrderingStrategy::Amd, PivotStrategy::Aptp, true, 1);
+    assert_eq!(s.zero_pivot_indices(), None);
     assert!(s.inv_diag().is_err());
     let empty = matrix(0, |_, _| None);
     s.factor(&empty).unwrap();
+    assert!(s.zero_pivot_indices().unwrap().is_empty());
     assert_eq!(s.selected_inv().unwrap().col_ptr, [0]);
     assert!(s.inv_diag().unwrap().is_empty());
     let a = matrix(2, |i, j| (i == j).then_some(j as f64));
     s.factor(&a).unwrap();
+    assert_eq!(s.zero_pivot_indices().unwrap(), [0]);
     assert!(matches!(
         s.inv_diag(),
         Err(SolverError::SingularMatrix { .. })
@@ -544,6 +547,43 @@ fn cancelling_multiplier_paths_do_not_force_stricter_pivoting() {
     let diag = s.inv_diag().unwrap();
     assert!(diag[..a.n - 2].iter().all(|&x| x == 32.0));
     assert_eq!(&diag[a.n - 2..], &[0.0, 0.0]);
+}
+
+#[test]
+fn rejected_pivots_follow_original_rows_across_factor_layouts() {
+    // Two empty diagonals coexist with an exchange pivot. The pair's
+    // diagonal entries are zero but the pair is nonsingular.
+    for n in [12, 400] {
+        let empty = [3, n - 2];
+        let a = matrix(n, |i, j| {
+            if empty.contains(&i) || empty.contains(&j) {
+                return (i == j).then_some(0.);
+            }
+            if j < 2 {
+                return (i == 1 && j == 0).then_some(3.);
+            }
+            if i == j {
+                Some(n as f64)
+            } else if n > 12 || i == j + 1 {
+                Some(1.)
+            } else {
+                None
+            }
+        });
+        let mut s = solver(OrderingStrategy::Amd, PivotStrategy::Aptp, true, 1);
+        let stats = s.factor(&a).unwrap();
+        assert_eq!(stats.num_zero_pivots, 2);
+        assert_eq!(stats.num_2x2_pivots, 1);
+        let mut rows = s.zero_pivot_indices().unwrap();
+        rows.sort_unstable();
+        assert_eq!(rows, empty);
+        let mut values = a.values.clone();
+        for j in empty {
+            values[a.col_ptr[j]] = 1.;
+        }
+        s.refactor_values(&values).unwrap();
+        assert!(s.zero_pivot_indices().unwrap().is_empty());
+    }
 }
 
 #[test]

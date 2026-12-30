@@ -328,6 +328,15 @@ impl NativeHslSolver {
         self.numeric.as_ref()
     }
 
+    /// Original variable indices of zero pivots in elimination order.
+    /// Returns `None` without a cached double-precision factor. The indices
+    /// depend on the ordering and pivot tests. Check any inferred dependency
+    /// against the original matrix before removing an equation.
+    pub fn zero_pivot_indices(&self) -> Option<Vec<usize>> {
+        let perm = &self.symbolic.as_ref()?.perm;
+        Some(self.numeric.as_ref()?.zero_pivot_indices(perm))
+    }
+
     /// Return the diagonal of the inverse in original variable order. This traverses
     /// the factors once, keeping the inverse entries needed by descendant fronts.
     /// A mixed-precision factor or a factor built with `pivot_threshold < 0.01` is
