@@ -1,7 +1,7 @@
 //! Panic-safe, fork-safe, zero-UB lock-free work-stealing task-DAG thread pool with
 //! deadlock-free idle-aware depth-1 nested parallelism for multifrontal sparse factorization.
 //!
-//! Architecture (fused B13 + B02):
+//! Architecture:
 //! - **Single-thread zero-overhead fast path**: `num_threads == 1` spawns 0 background threads
 //!   and runs all work inline with zero synchronization overhead.
 //! - **Direct inline parent continuation**: when a worker finishes a child task and decrements
@@ -1040,7 +1040,7 @@ impl Ord for WeightedNode {
 }
 
 // ============================================================================
-// Ultra-Lean 2D Subtree Coarsening & Critical-Path Task Graph Builder (B13)
+// Ultra-Lean 2D Subtree Coarsening & Critical-Path Task Graph Builder
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]

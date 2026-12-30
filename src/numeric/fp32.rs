@@ -1,7 +1,6 @@
 //! Opt-in Mixed-Precision FP32 AVX-512 Multifrontal $L D L^T$ Factorizer + FP64 IR / FGMRES(10).
 //!
-//! Promoted from Gen 1 Pod B (B08) behind `PrecisionMode::MixedFp32Auto` (strictly opt-in,
-//! never silent default) and upgraded for v2.0 Zen 5 roofline scaling:
+//! Enabled behind `PrecisionMode::MixedFp32Auto` (strictly opt-in, never silent default):
 //! - AVX-512F FP32 BLIS-packed GEMM microkernels (`32x8` and `48x8` ZMM using `_mm512_fnmadd_ps`,
 //!   strictly `avx512f,fma`, zero `avx512dq`): zero-init accumulators, 8x K-unrolling, spread
 //!   `C` column prefetching, TLB-blocked strip packers, Zen 5 96 MiB L3 / 1 MiB L2 dynamic
@@ -38,7 +37,7 @@ use crate::{PivotStrategy, PrecisionMode, SolverOptions};
 
 /// Default FP32 pivot threshold (`|L_ij| <= 10`).
 ///
-/// B08 proved that FP64's `u = 0.01` (`|L_ij| <= 100`) amplifies FP32 Schur roundoff by 100x
+/// FP64's `u = 0.01` (`|L_ij| <= 100`) amplifies FP32 Schur roundoff by 100x
 /// on wide indefinite fronts (`sparsine`), causing IR divergence; `u_fp32 = 0.1` restores
 /// machine-precision `1e-12..1e-14` convergence.
 pub const DEFAULT_FP32_PIVOT_THRESHOLD: f64 = 0.1;
@@ -5928,7 +5927,7 @@ pub fn factor_multifrontal_f32_with_kernel(
         }
     }
 
-    // Enforce FP32-safe pivot threshold u_fp32 >= 0.1 (B08 critical finding).
+    // Enforce FP32-safe pivot threshold u_fp32 >= 0.1 to prevent Schur roundoff amplification.
     let u_fp32 = opts
         .pivot_threshold
         .max(DEFAULT_FP32_PIVOT_THRESHOLD)
@@ -6262,7 +6261,7 @@ fn factor_supernode_f32(
         front_rows.extend_from_slice(base_update_rows);
     }
 
-    // Acquire owned front buffer (either via B04 TrueZeroCopyTight, LargeFrontPoolF32, or TLS).
+    // Acquire owned front buffer (either via TrueZeroCopyTight, LargeFrontPoolF32, or TLS).
     let mut front_buf_owned: Vec<f32> = Vec::new();
     let mut from_tls = false;
 
@@ -6296,7 +6295,7 @@ fn factor_supernode_f32(
             }
         };
 
-    // Check B04 single-child DirectDense fast paths!
+    // Check single-child DirectDense fast paths first.
     let used_direct_dense = if child_blocks.len() == 1
         && matches!(child_blocks[0].1, ChildHandoffF32::DirectDense { .. })
     {

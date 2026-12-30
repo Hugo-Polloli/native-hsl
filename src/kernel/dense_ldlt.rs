@@ -6,7 +6,7 @@
 //! and eligible for elimination; columns `n_elim_target..front_size` are contribution-block
 //! update columns and are never pivoted into `0..n_elim_target`.
 //!
-//! Architecture (Gen 2 fused kernel):
+//! Architecture:
 //! - **Scale-invariant zero-pivot tolerance & NaN safety:** `eff_tol` scales relative to the
 //!   front's finite entry norm (`front_scale`), and all max-abs reductions propagate `f64::NAN`.
 //! - **Local decoupled zero-column commit & O(m^2) batch Phase-3 root zero commit:** Eliminates
@@ -576,8 +576,8 @@ fn nested_should_par(pool: &DagThreadPool, is_nested: bool, dim: usize, always_d
 }
 
 /// Scale-invariant active-set barrier-bomb guard over `[front_min, front_max]` and `med_scale`:
-/// - For normal fronts (`front_max <= front_min * 1e8`), returns `med_scale` (exact 1.0.0
-///   `front_max.min(median * 1e4)` behavior, preserving `cvxqp3`/`ncvxqp3` pivot accuracy).
+/// - For normal fronts (`front_max <= front_min * 1e8`), returns `med_scale` (preserving
+///   `front_max.min(median * 1e4)` pivot accuracy on `cvxqp3`/`ncvxqp3`).
 /// - For extreme mixed-scale fronts spanning `> 1e8` dynamic range (e.g., unscaled IPOPT KKT
 ///   fronts mixing `Sigma = 1e10..1e16` barrier diagonals with `O(1)` constraint rows), caps
 ///   the scale at `front_min * 1e4` so extreme barrier entries cannot inflate `eff_tol` and
@@ -2810,7 +2810,7 @@ fn evaluate_2x2_pivot(
 }
 
 // ============================================================================
-// Adaptive Paired-Slab + L3-Chunked Parallel Trailing Schur Update (B01)
+// Adaptive Paired-Slab + L3-Chunked Parallel Trailing Schur Update
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -4024,7 +4024,7 @@ pub(crate) fn factor_front_small_buffered(
 }
 
 // ============================================================================
-// Single-Column Fast Path (`n_elim_target == 1`, B12)
+// Single-Column Fast Path (`n_elim_target == 1`)
 // ============================================================================
 
 /// Zero-workspace-allocation fast path when `n_elim_target == 1`.
@@ -4118,7 +4118,7 @@ fn try_single_col_fast_path(
 }
 
 // ============================================================================
-// Pure Definite (SPD / NSD) No-Swap Blocked LDL^T Fast Path (B12 + B01 NB_OUTER)
+// Pure Definite (SPD / NSD) No-Swap Blocked LDL^T Fast Path
 // ============================================================================
 
 /// Checks if all `n_elim_target` initial diagonals in `front` are finite, strictly larger
@@ -4879,7 +4879,7 @@ fn try_pure_definite_no_swap(
 }
 
 // ============================================================================
-// Unified General FrontState (B01 2-Level + B12 SubBlocked/Fused + B07 KKT V3)
+// Unified General FrontState (2-Level Row-Banded + SubBlocked/Fused + Cached KKT)
 // ============================================================================
 
 struct FrontState<'a> {
@@ -5083,7 +5083,7 @@ impl<'a> FrontState<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // Row-Banded Outer/Inner Panel Management (B01)
+    // Row-Banded Outer/Inner Panel Management
     // ------------------------------------------------------------------------
 
     fn open_outer_panel(&mut self, active_end: usize, pool: Option<&DagThreadPool>) {
@@ -5824,7 +5824,7 @@ impl<'a> FrontState<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // Lazy KKT Column Max-Abs / Diagonal Cache (B07)
+    // Lazy KKT Column Max-Abs / Diagonal Cache
     // ------------------------------------------------------------------------
 
     /// Builds or rebuilds exact `diag`, `col_max_act`, `col_max_upd`, `col_max` for
@@ -6331,7 +6331,7 @@ impl<'a> FrontState<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // B12 Single-Pass Optimistic 1x1 & Sub-Blocked SQD Steps
+    // Single-Pass Optimistic 1x1 & Sub-Blocked SQD Steps
     // ------------------------------------------------------------------------
 
     /// Single-pass optimistic 1x1 step inside `SubBlockedSqd` (`!use_two_level`).
@@ -6754,7 +6754,7 @@ impl<'a> FrontState<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // Main Threshold Pivoting Passes (Fused B01 + B12 + B07 + Fix #1)
+    // Main Threshold Pivoting Passes
     // ------------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -6778,8 +6778,8 @@ impl<'a> FrontState<'a> {
             pass_id += 1;
             let pass_start_k = self.k;
 
-            // Phase A: Uncached mode (B01 2-level for large fronts, or B12 SubBlockedSqd / Fused1x1).
-            // Transitions seamlessly into Phase B (B07 V3 cached zero-swap scan) ONLY if a front
+            // Phase A: Uncached mode (2-level row-banded for large fronts, or SubBlockedSqd / Fused1x1).
+            // Transitions seamlessly into Phase B (cached zero-swap scan) only if a front
             // with `active_end - k >= 32` hits `consec_delays >= 4`.
             if !self.cache_ready {
                 let mut active_end = n_elim_target;
@@ -6787,7 +6787,7 @@ impl<'a> FrontState<'a> {
                 let mut switched_to_cache = false;
 
                 while self.k < active_end {
-                    // Check KKT delay-burst transition (works from BOTH B01 2-level AND B12!).
+                    // Check KKT delay-burst transition across both 2-level and sub-blocked paths.
                     if consec_delays >= KKT_FLUSH_ON_DELAYS {
                         if self.use_two_level {
                             self.flush_outer_panel(pool);
@@ -6816,7 +6816,7 @@ impl<'a> FrontState<'a> {
                     }
 
                     if self.use_two_level {
-                        // B01 2-level row-banded outer/inner panel step.
+                        // 2-level row-banded outer/inner panel step.
                         if self.k >= self.p_end {
                             if self.k > self.p0 {
                                 self.flush_outer_panel(pool);
@@ -6851,7 +6851,7 @@ impl<'a> FrontState<'a> {
                         let k = self.k;
                         let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
 
-                        // Fix #1: Immediate local commit for decoupled all-zero columns!
+                        // Immediate local commit for decoupled all-zero columns.
                         if is_decoupled_zero_col_gamma(
                             &self.scratch.col_k,
                             k,
@@ -6898,7 +6898,7 @@ impl<'a> FrontState<'a> {
                         self.flush_outer_panel(pool);
                     }
 
-                    // B12 SubBlockedSqd fast path while unpivoted (`pivot_failures < 2`).
+                    // SubBlockedSqd fast path while unpivoted (`pivot_failures < 2`).
                     if allow_subblocked
                         && self.k == self.p0
                         && active_end - self.k > SUB_NB_DEFAULT
@@ -6969,7 +6969,7 @@ impl<'a> FrontState<'a> {
                         let a_kk = self.scratch.col_k[k];
                         let max_col =
                             max_abs_excluding_level(self.simd, &self.scratch.col_k, k, ld, k);
-                        // Fix #1: Immediate local commit for decoupled all-zero columns!
+                        // Immediate local commit for decoupled all-zero columns.
                         if is_decoupled_zero_col_gamma(
                             &self.scratch.col_k,
                             k,
@@ -7007,7 +7007,7 @@ impl<'a> FrontState<'a> {
                         continue;
                     }
 
-                    // B12 non-destructive optimistic 1x1 column step.
+                    // Non-destructive optimistic 1x1 column step.
                     if self.try_optimistic_1x1_col(strategy, u, eff_tol) {
                         consec_delays = 0;
                         continue;
@@ -7017,7 +7017,7 @@ impl<'a> FrontState<'a> {
                     let tol_k = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[k]);
                     let a_kk = self.scratch.col_k[k];
                     let max_col = max_abs_excluding_level(self.simd, &self.scratch.col_k, k, ld, k);
-                    // Fix #1: Immediate local commit for decoupled all-zero columns!
+                    // Immediate local commit for decoupled all-zero columns.
                     if is_decoupled_zero_col_gamma(
                         &self.scratch.col_k,
                         k,
@@ -7064,7 +7064,7 @@ impl<'a> FrontState<'a> {
                 }
             }
 
-            // Phase B (B07 V3 Cached Zero-Swap In-Place Scan with O(1) Necessary-Condition Pruning)
+            // Phase B: Cached Zero-Swap In-Place Scan with O(1) Necessary-Condition Pruning
             if pass_id >= 2 && self.k == self.p0 && self.k < n_elim_target {
                 let rem = n_elim_target - self.k;
                 let mut dirty_cnt = 0usize;
@@ -7116,7 +7116,7 @@ impl<'a> FrontState<'a> {
                     let cm_upd = self.col_max_upd[cand];
                     let tol_c = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[cand]);
 
-                    // Case 0 (Fix #1): Decoupled all-zero column -> commit immediately in-place!
+                    // Case 0: Decoupled all-zero column -> commit immediately in-place.
                     if d_c.is_finite() && cm_c.is_finite() && d_c.abs() <= tol_c && cm_c <= eff_tol
                     {
                         self.commit_decoupled_zero_col(cand, false, static_reg);
@@ -7144,7 +7144,7 @@ impl<'a> FrontState<'a> {
                         continue;
                     }
 
-                    // Case 2 (B07 O(1) Necessary-Condition Theorem):
+                    // Case 2 (O(1) Necessary-Condition Theorem):
                     // Skip O(1) prune when `|d_c| <= tol_c && cm_c > eff_tol` so refresh can test
                     // per-entry Cauchy-Schwarz cancellation zero-column detection.
                     let may_be_cancel_zero =
@@ -7217,7 +7217,7 @@ impl<'a> FrontState<'a> {
                 let max_upd = self.col_max_upd[cand];
                 let tol_c = pivot_tol_diag(eff_tol, self.cancel_scale, self.gamma[cand]);
 
-                // Fix #1 after refresh: immediate decoupled zero-column commit!
+                // After refresh: immediate decoupled zero-column commit.
                 let is_zero_col = if col_k_in_buf {
                     is_decoupled_zero_col_gamma(
                         &self.scratch.col_k,
@@ -7551,7 +7551,7 @@ impl<'a> FrontState<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // B07 V3 Smart Cached Partner Search with O(1) Doomed-Partner Pruning
+    // Smart Cached Partner Search with O(1) Doomed-Partner Pruning
     // ------------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -7965,7 +7965,7 @@ impl<'a> FrontState<'a> {
                 }
             }
 
-            // Fix #2: Once all remaining entries in `(k..n_elim_target) x (k..n_elim_target)` are
+            // Once all remaining entries in `(k..n_elim_target) x (k..n_elim_target)` are
             // `<= per-pivot tol` (or non-finite), batch-commit ALL remaining columns in ONE loop
             // instead of rescanning the O(m^2) triangle per zero pivot (`O(z^3) -> O(z * ld)`!).
             if best_diag <= 0.0 && best_off <= 0.0 {
@@ -8234,7 +8234,7 @@ pub(crate) fn factor_front_partial_in_place_with_gamma(
     let simd = active_simd_level();
     let cancel_scale = cancel_scale_from_tol(small_pivot_tol);
 
-    // Fix #3: Scale `small_pivot_tol` relative to the front's max finite entry norm for full
+    // Scale `small_pivot_tol` relative to the front's max finite entry norm for full
     // scale invariance across tiny (`bcsstm38`, `1e-35`) and huge (`hi2010`, `1e6`) matrices.
     // Small fronts (`front_size <= SMALL_FAST_MAX`) use the zero-dispatch stack path.
     let eff_tol = if small_pivot_tol > 0.0 {
@@ -8257,7 +8257,7 @@ pub(crate) fn factor_front_partial_in_place_with_gamma(
         0.0
     };
 
-    // Speed Win #2 (B12): Stack-backed single-column fast path (`n_elim_target == 1`).
+    // Stack-backed single-column fast path (`n_elim_target == 1`).
     if n_elim_target == 1 {
         if let Some(res) =
             try_single_col_fast_path(front, gamma, front_size, u, eff_tol, cancel_scale, simd)
@@ -8266,7 +8266,7 @@ pub(crate) fn factor_front_partial_in_place_with_gamma(
         }
     }
 
-    // V2-D Small-Front Zero-Alloc Stack-Backed Micro-Factorizer (`front_size <= SMALL_FAST_MAX`).
+    // Small-Front Zero-Alloc Stack-Backed Micro-Factorizer (`front_size <= SMALL_FAST_MAX`).
     if front_size <= SMALL_FAST_MAX {
         return factor_front_small_buffered(
             front,
@@ -8288,7 +8288,7 @@ pub(crate) fn factor_front_partial_in_place_with_gamma(
 
     let mut guard = ScratchGuard::take();
 
-    // Speed Win #2 + #1 (B12 PureDefinite + B01 NB_OUTER): Zero-swap definite fast path when
+    // Zero-swap definite fast path when
     // all initial diagonals in `0..n_elim_target` are finite, > per-pivot tol, and same-sign.
     let mut used_replay = false;
     let mut st = if let Some(sign) = check_all_diag_same_sign(
@@ -8359,7 +8359,7 @@ pub(crate) fn factor_front_partial_in_place_with_gamma(
         st.replay_pivot_hint(n_elim_target, hint.pivot_type, strategy, u, eff_tol, pool);
     }
 
-    // Phase 1: threshold pivoting over `st.k..n_elim_target` (B01 2-level / B12 SubBlockedSqd / B07 KKT V3).
+    // Phase 1: threshold pivoting over `st.k..n_elim_target` (2-level / SubBlockedSqd / cached KKT).
     if st.k < n_elim_target {
         let allow_subblocked = !st.use_two_level;
         st.run_threshold_passes(
@@ -9246,7 +9246,7 @@ mod tests {
 
     #[test]
     fn test_nan_rejection_max_abs_and_pivoting() {
-        // 1. Direct unit tests for B15 Hazard H2 fix in `max_abs_excluding` & `max_abs_excluding_two`
+        // 1. Direct unit tests for NaN propagation in `max_abs_excluding` & `max_abs_excluding_two`
         //    across both scalar lengths (< 8) and AVX-512 lengths (>= 16).
         for len in [5usize, 24] {
             let mut v = vec![1.0f64; len];
@@ -9340,7 +9340,7 @@ mod tests {
 
     #[test]
     fn test_two_level_large_front_and_kkt_delay_burst_transition() {
-        // 1. Large 540x540 indefinite front (exercises B01 2-level row-banded blocking).
+        // 1. Large 540x540 indefinite front (exercises 2-level row-banded blocking).
         let n = 540;
         let n_elim = 520;
         let mut orig = vec![0.0f64; n * n];
@@ -9388,7 +9388,7 @@ mod tests {
         let err = max_reconstruction_error(&orig, &front, n, &res);
         assert!(err < 1e-11, "two-level 540x540 error {err:e}");
 
-        // 2. KKT delay-burst front (exercises B07 V3 cached zero-swap + O(1) theorem pruning
+        // 2. KKT delay-burst front (exercises cached zero-swap + O(1) theorem pruning
         //    + local zero-column commit inside Phase B).
         let kn = 140;
         let kn_elim = 100;

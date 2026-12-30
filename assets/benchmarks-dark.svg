@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="336" viewBox="0 0 820 336" role="img" aria-label="Native HSL geometric mean speedup benchmarks">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  </style>
+  <rect x="0.5" y="0.5" width="819" height="335" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="22" y="32" font-size="15" font-weight="600" fill="#e6edf3">Native HSL: Speedup vs Baseline Solvers</text>
+  <text x="22" y="51" font-size="11.5" fill="#8b949e">Geometric mean speedup (8 threads, higher is faster) · dashed line = 1.0x parity</text>
+  <rect x="576" y="21" width="10" height="10" rx="2" fill="#f07241"/>
+  <text x="591" y="30" font-size="11" fill="#8b949e">IPOPT (MA57 drop-in)</text>
+  <rect x="718" y="21" width="10" height="10" rx="2" fill="#58a6ff"/>
+  <text x="733" y="30" font-size="11" fill="#8b949e">SuiteSparse</text>
+  <line x1="334.0" y1="74" x2="334.0" y2="274" stroke="#21262d" stroke-width="1"/>
+  <text x="334.0" y="290" text-anchor="middle" font-size="11" fill="#8b949e">0.0x</text>
+  <line x1="444.0" y1="74" x2="444.0" y2="274" stroke="#6e7681" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="444.0" y="290" text-anchor="middle" font-size="11" fill="#8b949e">1.0x</text>
+  <line x1="554.0" y1="74" x2="554.0" y2="274" stroke="#21262d" stroke-width="1"/>
+  <text x="554.0" y="290" text-anchor="middle" font-size="11" fill="#8b949e">2.0x</text>
+  <line x1="664.0" y1="74" x2="664.0" y2="274" stroke="#21262d" stroke-width="1"/>
+  <text x="664.0" y="290" text-anchor="middle" font-size="11" fill="#8b949e">3.0x</text>
+  <text x="322" y="98" text-anchor="end" font-size="12" fill="#e6edf3">IPOPT 3.14 (42 NLPs) · linear solve vs MUMPS</text>
+  <rect x="334" y="84" width="314.6" height="20" rx="3" fill="#f07241"/>
+  <text x="656.6" y="98" font-size="12" font-weight="600" fill="#f0f6fc">2.86x <tspan font-weight="400" font-size="11" fill="#8b949e">(41/42 wins)</tspan></text>
+  <text x="322" y="131" text-anchor="end" font-size="12" fill="#e6edf3">SuiteSparse 24 (Xeon, KKT) · vs MKL PARDISO 8T</text>
+  <rect x="334" y="117" width="256.3" height="20" rx="3" fill="#58a6ff"/>
+  <text x="598.3" y="131" font-size="12" font-weight="600" fill="#f0f6fc">2.33x <tspan font-weight="400" font-size="11" fill="#8b949e">(17/20 wins)</tspan></text>
+  <text x="322" y="164" text-anchor="end" font-size="12" fill="#e6edf3">IPOPT 3.14 (42 NLPs) · wall time vs MUMPS</text>
+  <rect x="334" y="150" width="212.3" height="20" rx="3" fill="#f07241"/>
+  <text x="554.3" y="164" font-size="12" font-weight="600" fill="#f0f6fc">1.93x <tspan font-weight="400" font-size="11" fill="#8b949e">(42/42 wins)</tspan></text>
+  <text x="322" y="197" text-anchor="end" font-size="12" fill="#e6edf3">SuiteSparse 24 (Xeon AVX-512) · vs MKL PARDISO 8T</text>
+  <rect x="334" y="183" width="195.8" height="20" rx="3" fill="#58a6ff"/>
+  <text x="537.8" y="197" font-size="12" font-weight="600" fill="#f0f6fc">1.78x <tspan font-weight="400" font-size="11" fill="#8b949e">(13/17 wins)</tspan></text>
+  <text x="322" y="230" text-anchor="end" font-size="12" fill="#e6edf3">SuiteSparse 156 (Ryzen) · vs MKL PARDISO 8T</text>
+  <rect x="334" y="216" width="173.8" height="20" rx="3" fill="#58a6ff"/>
+  <text x="515.8" y="230" font-size="12" font-weight="600" fill="#f0f6fc">1.58x <tspan font-weight="400" font-size="11" fill="#8b949e">(102/124 wins)</tspan></text>
+  <text x="322" y="263" text-anchor="end" font-size="12" fill="#e6edf3">IPOPT 3.14 (42 NLPs) · wall time vs CoinHSL MA27</text>
+  <rect x="334" y="249" width="119.9" height="20" rx="3" fill="#f07241"/>
+  <text x="461.9" y="263" font-size="12" font-weight="600" fill="#f0f6fc">1.09x <tspan font-weight="400" font-size="11" fill="#8b949e">(1.39x COPS)</tspan></text>
+  <text x="22" y="322" font-size="10.5" fill="#8b949e">Full methodology, hardware disclosures, and per-matrix CSVs in docs/BENCHMARKS.md</text>
+</svg>

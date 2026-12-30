@@ -2144,7 +2144,7 @@ impl SymCscMatrix {
             return (vec![0; n + 1], Vec::new(), Vec::new());
         }
 
-        // Fast compact u32/u64 paths (A13):
+        // Fast compact u32/u64 paths:
         // - High degree (nnz / n >= 6): O(n + nnz) double-transpose counting sort (zero comparisons).
         // - Low degree  (nnz / n <  6): single-pass packed u64 scatter + inline small-column sort.
         if n < u32::MAX as usize && nnz < u32::MAX as usize {

@@ -55,7 +55,7 @@ pub struct SymbolicData {
     /// Bottom-up subtree factorization FLOP estimates per supernode (len = `num_sn`).
     pub subtree_flops: Vec<f64>,
     /// Top-down critical-path weight per supernode (len = `num_sn`):
-    /// `cp_weight[s] = front_flops[s] + cp_weight[parent[s]]` (A10).
+    /// `cp_weight[s] = front_flops[s] + cp_weight[parent[s]]`.
     /// Used as scheduling priority in `DagThreadPool::execute_dag` to minimize makespan
     /// and simultaneously live contribution blocks.
     pub cp_weight: Vec<f64>,
@@ -134,7 +134,7 @@ impl SymbolicAnalysis {
     }
 }
 
-/// Fast small-slice sorting helper for compact `u32` update row lists (A13).
+/// Fast small-slice sorting helper for compact `u32` update row lists.
 #[inline(always)]
 fn sort_u32_small(s: &mut [u32]) {
     let len = s.len();
@@ -373,7 +373,7 @@ pub(super) fn assemble(
 
     // 2. Compute exact front row patterns bottom-up in postorder using compact `u32` rows
     //    and a `u32` timestamp marker array, with 1-col leaf direct copy and largest-child
-    //    first skip-checks (A13).
+    //    first skip-checks.
     let mut sn_row_ptr = vec![0usize; num_sn + 1];
     let init_row_cap = n.max(perm_row_idx.len().saturating_add(perm_row_idx.len() / 2));
     let mut sn_row_u32: Vec<u32> = Vec::with_capacity(init_row_cap);
@@ -529,7 +529,7 @@ pub(super) fn assemble(
         subtree_flops[s] = total_flops;
     }
 
-    // 2b. Compute top-down critical-path weights in reverse postorder (A10):
+    // 2b. Compute top-down critical-path weights in reverse postorder:
     //     cp_weight[s] = front_flops[s] + cp_weight[parent[s]].
     for s in (0..num_sn).rev() {
         let p = sn_parent[s];
@@ -539,7 +539,7 @@ pub(super) fn assemble(
     }
 
     // 3. Build child-to-parent relative row maps (`sn_rel_map_ptr` / `sn_rel_map`) in O(1)
-    //    per update row by iterating over parents and reusing `marker` as `row_to_local` (A13).
+    //    per update row by iterating over parents and reusing `marker` as `row_to_local`.
     let mut sn_rel_map_ptr = vec![0usize; num_sn + 1];
     let mut total_rel_entries = 0usize;
     for c in 0..num_sn {

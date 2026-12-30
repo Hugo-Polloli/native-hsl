@@ -14,7 +14,7 @@
 //! - AArch64 NEON: packed 8x6 tiles and triangular edge masks
 //! - Scalar fallback: 4x4 register-blocked cache-tiled microkernel
 //!
-//! Also exports B06's vectorized panel micro-ops (`simd_argmax_abs`, `simd_max_abs`,
+//! Also exports vectorized panel micro-ops (`simd_argmax_abs`, `simd_max_abs`,
 //! `simd_scale_and_copy`, `simd_apply_2x2_panel`, `simd_left_looking_update`,
 //! `simd_swap_slices`, and helpers) for `dense_ldlt.rs` and `solve.rs`.
 //!
@@ -348,7 +348,7 @@ pub fn gemm_nt_lower_sub_tile(
     );
 }
 
-/// Multi-threaded lower-triangular `C_lower <- C_lower - A * B^T` using B03's shared once-only
+/// Multi-threaded lower-triangular `C_lower <- C_lower - A * B^T` using shared once-only
 /// TLB-blocked `A`/`B` panel packing and adaptive 2D dynamic macro-tile execution on `pool`.
 ///
 /// Never reads or writes elements in the strict upper triangle (`i < j`).
@@ -805,7 +805,7 @@ fn choose_2d_tiles(m: usize, kc: usize, nr: usize, mr: usize, parallel: bool) ->
 }
 
 // ============================================================================
-// AVX-512 Backend (B03 24x8 Microkernel + TLB-Blocked Packers + Small-Front Fast Path)
+// AVX-512 Backend (24x8 Microkernel + TLB-Blocked Packers + Small-Front Fast Path)
 // Uses ONLY `avx512f,fma` (KNL-compatible, zero `avx512dq` instructions!)
 // ============================================================================
 
@@ -3234,7 +3234,7 @@ mod avx512 {
 }
 
 // ============================================================================
-// AVX2 Backend (B15 8x6 YMM Microkernel, NC = 240, 15/16 YMM, 0 Spills)
+// AVX2 Backend (8x6 YMM Microkernel, NC = 240, 15/16 YMM, 0 Spills)
 // ============================================================================
 
 #[cfg(target_arch = "x86_64")]
@@ -3397,7 +3397,7 @@ mod avx2 {
         }
     }
 
-    /// B15 AVX2 8x6 microkernel: 12 YMM accumulators + 2 A-loads + 1 reused B-broadcast = 15/16 YMM,
+    /// AVX2 8x6 microkernel: 12 YMM accumulators + 2 A-loads + 1 reused B-broadcast = 15/16 YMM,
     /// zero inner-loop spills across both `x86-64` and `x86-64-v3`.
     #[target_feature(enable = "avx2,fma")]
     #[inline]
@@ -3923,7 +3923,7 @@ mod avx2 {
         }
     }
 
-    // ---- 1T Drivers (B15 8x6, NC = 240) ----
+    // ---- 1T Drivers (8x6, NC = 240) ----
 
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn gemm_nt_rect_sub_avx2(
@@ -4822,7 +4822,7 @@ unsafe fn gemm_nt_rect_sub_par_scalar(
 }
 
 // ============================================================================
-// B06 SIMD Panel Micro-Ops (Runtime-Dispatched, Pure AVX-512F + AVX2 + Scalar)
+// SIMD Panel Micro-Ops (Runtime-Dispatched, Pure AVX-512F + AVX2 + Scalar)
 // ============================================================================
 
 /// Returns `(best_idx, max_abs)` maximizing `|slice[i]|` over `0..slice.len()`.
@@ -5391,7 +5391,7 @@ pub fn simd_check_2x2_bound(
     }
 }
 
-// ---- B06 Scalar Panel Backend ----
+// ---- Scalar Panel Backend ----
 
 mod panel_scalar {
     #[inline]
@@ -5547,7 +5547,7 @@ mod panel_scalar {
     }
 }
 
-// ---- B06 AVX-512F Panel Backend (Pure `avx512f,fma`, ZERO `avx512dq`!) ----
+// ---- AVX-512F Panel Backend (Pure `avx512f,fma`, ZERO `avx512dq`!) ----
 
 #[cfg(target_arch = "x86_64")]
 mod panel_avx512 {
@@ -6701,7 +6701,7 @@ mod panel_avx512 {
     }
 }
 
-// ---- B06 AVX2 Panel Backend ----
+// ---- AVX2 Panel Backend ----
 
 #[cfg(target_arch = "x86_64")]
 mod panel_avx2 {

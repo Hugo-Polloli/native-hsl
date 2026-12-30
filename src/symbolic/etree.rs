@@ -8,7 +8,7 @@
 //!   factor $L$ (including diagonal entries) using Davis's directed postorder DSU in compact
 //!   32-bit working arrays.
 //! - [`build_supernodes`]: Fundamental supernode detection followed by contiguous-preserving
-//!   density-adaptive v2 amalgamation (zero-fill structural merges, density-adaptive `eff_nemin`
+//!   density-adaptive amalgamation (zero-fill structural merges, density-adaptive `eff_nemin`
 //!   with local explicit-zero guard on sparse trees, FLOP-guarded relaxed multi-child absorption,
 //!   large-front anti-fragmentation amalgamation at `fp >= 512` with `<= 5%` explicit zeros,
 //!   bounded width-adaptive small-sibling leaf packing) and $O(n)$ invariant-preserving
@@ -350,7 +350,7 @@ pub(super) fn column_counts_in_order(
         .collect()
 }
 
-/// Configuration for internal v2 supernode amalgamation and giant-supernode splitting.
+/// Configuration for internal supernode amalgamation and giant-supernode splitting.
 #[derive(Clone, Copy, Debug)]
 struct AmalgConfig {
     /// Effective minimum supernode column count target (`eff_nemin`). `<= 1` = fundamental only.
@@ -467,7 +467,7 @@ impl AmalgConfig {
 }
 
 /// Detect fundamental supernodes on a postordered elimination tree and perform
-/// contiguous-preserving density-adaptive v2 supernode amalgamation + non-root
+/// contiguous-preserving density-adaptive supernode amalgamation + non-root
 /// giant-supernode splitting.
 ///
 /// For `nemin > 1`, the default panel cap is `max(nemin, 256)`.
@@ -1729,7 +1729,7 @@ mod tests {
         // Synthetic `sparsine`-like upper spine: 8 consecutive 40-column supernodes on a
         // front >= 1000, separated by tiny 1-row front drops (extra_zeros ~ 0.1% <= 5%).
         // Both nc = 40 >= nemin (32) and np = 40 >= nemin (32), so baseline and small-child-only
-        // amalgamation leave all 8 fragmented, whereas A15 large-front amalgamation merges them
+        // amalgamation leave all 8 fragmented, whereas large-front amalgamation merges them
         // into <= 2 panels of <= 256 cols!
         let num_blocks = 8usize;
         let blk = 40usize;

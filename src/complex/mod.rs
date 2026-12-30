@@ -115,8 +115,8 @@ struct Analysis {
     row_idx: Vec<usize>,
 }
 
-/// Sparse direct complex solver. The alpha numeric kernel is sequential.
-/// The configured thread count applies to graph ordering.
+/// Sparse direct complex solver. The numeric kernel is currently sequential;
+/// the configured thread count applies to graph ordering.
 pub struct ComplexSolver {
     kind: ComplexMatrixType,
     opts: SolverOptions,
@@ -125,9 +125,9 @@ pub struct ComplexSolver {
 }
 
 impl ComplexSolver {
-    /// The alpha accepts FP64, `PivotStrategy::Aptp` and zero static
-    /// regularization. It checks the multipliers before each update and
-    /// delays unstable columns. The numeric phase runs on one thread.
+    /// Requires FP64, `PivotStrategy::Aptp`, and zero static regularization.
+    /// Checks multipliers before each update and delays unstable columns.
+    /// The numeric phase runs on one thread.
     pub fn new(kind: ComplexMatrixType, opts: SolverOptions) -> Result<Self, SolverError> {
         opts.validate()?;
         if opts.precision_mode != PrecisionMode::Fp64

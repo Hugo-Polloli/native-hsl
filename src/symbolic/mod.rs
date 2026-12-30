@@ -266,7 +266,7 @@ fn compute_diag_is_zero(mat: &SymCscMatrix) -> (Vec<bool>, usize, usize) {
 }
 
 /// Compute O(n) elimination-tree work, critical-path span, max column count, and zero-diagonal
-/// FLOP share in postorder (`k < post_parent[k]`) for A11's Brent's-Law cost model.
+/// FLOP share in postorder (`k < post_parent[k]`) for the Brent's-Law cost model.
 fn compute_ordering_cost(
     n: usize,
     post_parent: &[isize],
@@ -311,7 +311,7 @@ fn compute_ordering_cost(
     }
 }
 
-/// Predict multifrontal factorization wall time (ms) using A11's Brent's-Law + early-zero-diagonal
+/// Predict multifrontal factorization wall time (ms) using the Brent's-Law + early-zero-diagonal
 /// delayed-pivot cascade multiplier.
 fn estimate_factor_ms(cost: &OrderingCost, n: usize, diag_zero: usize, threads: usize) -> f64 {
     const R_1T_FLOPS_PER_MS: f64 = 10.0e6; // 10 GFLOP/s effective 1T multifrontal rate
@@ -345,7 +345,7 @@ fn estimate_factor_ms(cost: &OrderingCost, n: usize, diag_zero: usize, threads: 
     base_ms * delay_mult
 }
 
-/// Predict Nested Dissection ordering + evaluation overhead (ms) (A11).
+/// Predict Nested Dissection ordering + evaluation overhead (ms).
 fn estimate_nd_overhead_ms(n: usize, nnz_edges: usize, nd_parallel_speedup: f64) -> f64 {
     let nf = n as f64;
     let ef = nnz_edges as f64;
@@ -358,7 +358,7 @@ fn estimate_nd_overhead_ms(n: usize, nnz_edges: usize, nd_parallel_speedup: f64)
 ///
 /// Pipeline:
 /// 1. Fill-reducing ordering (`crate::ordering::compute_ordering_with_threads`), using
-///    A11's Brent's-Law + early-zero-diagonal cost model for `OrderingStrategy::Auto`.
+///    the Brent's-Law + early-zero-diagonal cost model for `OrderingStrategy::Auto`.
 /// 2. Group the input by permuted lower row to build the elimination tree.
 /// 3. Compose the ordering with the postorder and relabel the tree in O(n).
 /// 4. Scatter the row buckets directly into postordered lower CSC.

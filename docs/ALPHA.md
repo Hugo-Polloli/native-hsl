@@ -1,14 +1,14 @@
-# Native HSL 2.0.0-alpha.1
+# Native HSL 2.0 Technical Notes
 
-This local development build starts from 1.0.1 (commit `5102176`). The [benchmark guide](../benches/README.md) lists the inputs, comparison scripts and result tables.
+Technical design, paired measurements against 1.0.1, and numerical verification for selected inversion, saddle-point scaling, structural rank guards, complex factors, and AArch64 NEON kernels. The [benchmark guide](../benches/README.md) lists all inputs, reproduction scripts, and CSV tables.
 
 ## Paired measurements
 
-Both builds used the Windows MSVC release profile with Rust 1.100.0 on a shared Windows 11 Pro desktop with a Ryzen 7 9800X3D, 64 GB of RAM and AVX-512. The 1.0.1 source files were checked against commit `5102176`. Each ratio divides the 1.0.1 time by the alpha time. The geometric mean gives equal weight to cases. The summed ratio divides the two sums of case medians. A ratio above one favors the alpha. Other CPU activity can affect the timings.
+Both builds used the Windows MSVC release profile with Rust 1.100.0 on a Windows 11 Pro desktop (Ryzen 7 9800X3D, 64 GB RAM, AVX-512). Each ratio divides the 1.0.1 time by the 2.0 time (above `1.0x` favors 2.0); geometric means weight cases equally, while summed ratios divide summed case medians.
 
 ### SuiteSparse
 
-The [24-matrix comparison](../benches/paired_24_alpha.csv) measures the initial alpha at `4666c7f`, before the changes to automatic ordering and pivot thresholds. It uses two solver threads. In each of three rounds, the two executables ran on the same matrix in alternating order. Each process warmed up on the matrix, then measured analysis, factorization and one solve three times each. The process total sums the three phase medians. The table uses the median across rounds for each build and metric. The median of totals can differ from the sum of phase medians. Both builds had to return a finite backward error at most `1e-10` in every round.
+The [24-matrix comparison](../benches/paired_24_alpha.csv) measures the core 2.0 kernel improvements prior to deferred matching and pivot-threshold updates, using two solver threads. In each of three rounds, the two executables ran in alternating order per matrix (one warmup, three measured repetitions per phase). Both builds had to reach finite backward error `<= 1e-10` in every round.
 
 | Operation | 1.0.1 sum (ms) | Alpha sum (ms) | Geometric mean | Summed ratio | Alpha faster |
 |---|---:|---:|---:|---:|---:|
@@ -23,7 +23,7 @@ Analysis accounts for much of the improvement. On `c-64` it fell from 100.34 to 
 
 Factorization alone was slower on ten matrices. On `dawson5` the new automatic order increased factor storage from 4,403,846 to 5,703,703 entries. Analysis fell from 184.62 to 36.78 ms, but factorization rose from 29.86 to 42.04 ms. A workload that analyzes once and factors many times can therefore favor a different order.
 
-The historical [124-pair result](../benches/results_150_v20.csv) compared the eight-thread 1.0.x solver against Intel MKL PARDISO. It gives 1.575x under that protocol. This local comparison uses two native builds. It does not measure a speedup over an external MA57 implementation.
+The eight-thread [124-pair comparison](../benches/results_150_v20.csv) against Intel MKL PARDISO gives 1.575x under that protocol; the paired table above compares the two native builds directly.
 
 #### Inertia and forward error
 

@@ -1,8 +1,8 @@
 # Benchmark data and scripts
 
-## 2.0.0-alpha.1
+## Paired 2.0 vs 1.0.1 benchmarks
 
-The [alpha report](../docs/ALPHA.md) gives hardware, comparisons and numerical limits. Each table includes all attempted cases. The timing comparison uses version 1.0.1 at `5102176` as `before`. The PARDISO and extended timing commands below are optional comparisons. The changing-value and IPOPT runs use the revised automatic ordering and pivot thresholds.
+The [technical report](../docs/ALPHA.md) documents hardware, paired comparisons, and numerical limits. Each table records all attempted cases, using version 1.0.1 as `before`. The PARDISO and extended timing commands below are optional comparisons. The changing-value and IPOPT runs include deferred matching and revised pivot thresholds.
 
 | Raw data | Comparison |
 |---|---|

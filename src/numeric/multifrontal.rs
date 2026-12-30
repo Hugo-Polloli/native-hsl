@@ -1,18 +1,18 @@
 //! Parallel bottom-up multifrontal symmetric indefinite $P A P^T = L D L^T$ factorization.
 //!
-//! Gen 2 fused engine combining:
-//! - **A12** per-thread reusable `FrontWorkspace` + `CbBufferPool` + hard OOM safety valve
+//! Architecture:
+//! - Per-thread reusable `FrontWorkspace` + `CbBufferPool` + hard OOM safety valve
 //!   (`SolverError::OutOfMemory` on budget breach or fallible allocation failure, never aborting)
 //!   + fast-path `cb.row_idx` elision.
-//! - **B04** equal-area triangular parallel AVX-512/AVX2 adaptive-NT lower-triangle zeroing,
+//! - Equal-area triangular parallel AVX-512/AVX2 adaptive-NT lower-triangle zeroing,
 //!   RLE hybrid `extend_add_fast_par` + race-free 2-pass `extend_add_general_par`, adaptive-NT
 //!   `pack_cb_into_par`, and single-child `DirectDense` zero-pack / direct-compact reuse.
-//! - **B02** idle-aware nested non-root intra-front parallelism (`front_size >= 512` via
+//! - Idle-aware nested non-root intra-front parallelism (`front_size >= 512` via
 //!   `DagThreadPool::has_idle_workers` and `DagThreadPool::parallel_for_nested`) + top-down
 //!   critical-path scheduling weights (`sym.cp_weight`).
-//! - **P3** small-matrix 1T gate (`total_flops < 2.0e6` executes sequentially inline with zero
+//! - Small-matrix 1T gate (`total_flops < 2.0e6` executes sequentially inline with zero
 //!   thread-pool wake latency).
-//! - **D12** same-`n` sparsity-pattern guard (`mat.values.len() == sym.nnz_lower &&
+//! - Same-`n` sparsity-pattern guard (`mat.values.len() == sym.nnz_lower &&
 //!   mat.pattern_hash() == sym.pattern_hash` -> `SolverError::PatternMismatch`).
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -246,7 +246,7 @@ pub const SMALL_MATRIX_1T_FLOP_THRESHOLD: f64 = 2.0e6;
 /// Minimum root front size to defer to the caller thread for full top-level intra-front parallelism.
 pub const INTRA_FRONT_PAR_THRESHOLD: usize = 256;
 
-/// B02 minimum non-root front size to engage idle-aware nested intra-front parallelism.
+/// Minimum non-root front size to engage idle-aware nested intra-front parallelism.
 pub const NONROOT_NESTED_PAR_THRESHOLD: usize = 384;
 
 /// Minimum front dimension `m` to parallelize lower-triangle zeroing.
@@ -527,7 +527,7 @@ impl<'a> ParDispatch<'a> {
 }
 
 // ============================================================================
-// 64-Byte Aligned Fallible Front Buffer & Recycling Pools (A12 + B04)
+// 64-Byte Aligned Fallible Front Buffer & Recycling Pools
 // ============================================================================
 
 /// 64-byte aligned, fallible, reusable dense frontal matrix buffer.
@@ -949,7 +949,7 @@ impl PivotReplay {
     }
 }
 
-/// Per-thread reusable scratch arena eliminating hot-loop heap allocations (A12).
+/// Per-thread reusable scratch arena eliminating hot-loop heap allocations.
 struct FrontWorkspace {
     assembly_error: crate::numeric::compact::AssemblyError,
     front: AlignedFrontBuffer,
@@ -1110,7 +1110,7 @@ thread_local! {
 }
 
 /// Shared cross-thread abort guard so OOM in any worker cancels remaining DAG nodes cleanly
-/// without panicking or deadlocking (A12).
+/// without panicking or deadlocking.
 struct AbortGuard {
     aborted: AtomicBool,
     first_error: Mutex<Option<SolverError>>,
@@ -1590,7 +1590,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         validate_finite_values(&mat.values)?;
     }
 
-    // A12 pre-flight symbolic OOM guard: reject immediately before allocating numeric buffers.
+    // Pre-flight symbolic OOM guard: reject immediately before allocating numeric buffers.
     let sym_max_front_bytes = sym
         .max_front_size
         .checked_mul(sym.max_front_size)
@@ -2159,7 +2159,7 @@ fn factor_validated(
         // Defer large root supernodes (`sn_parent[s] < 0` and symbolic front >= threshold)
         // to run on the caller thread right after `execute_dag` with full top-level `parallel_for`.
         // Non-root large fronts (`front_size >= 384`) inside `execute_dag` automatically use
-        // B02's idle-aware nested intra-front parallelism (`parallel_for_nested` / `has_idle_workers`).
+        // idle-aware nested intra-front parallelism (`parallel_for_nested` / `has_idle_workers`).
         let is_deferred_root = &mut recycle.is_deferred_root;
         if is_deferred_root.len() == num_sn {
             is_deferred_root.fill(false);
@@ -2180,7 +2180,7 @@ fn factor_validated(
         }
         let is_deferred_root_ref: &[bool] = is_deferred_root;
 
-        // B02 / A10: pass top-down critical-path weights `sym.cp_weight` to `execute_dag`.
+        // Pass top-down critical-path weights `sym.cp_weight` to `execute_dag`.
         let dag_weights: &[f64] = if sym.cp_weight.len() == num_sn {
             &sym.cp_weight
         } else {
@@ -2526,7 +2526,7 @@ fn factor_supernode(
     debug_assert_eq!(front_rows.len(), front_size);
 
     // 3. Prepare dense frontal matrix + per-row cancellation accumulator `front_gamma` +
-    //    assemble child contribution blocks. Check B04 single-child `DirectDense` fast paths first!
+    //    assemble child contribution blocks. Check single-child `DirectDense` fast paths first.
     ws.front_gamma.clear();
     ws.front_gamma.resize(front_size, 0.0);
     let mut last = None;
@@ -2950,7 +2950,7 @@ fn factor_supernode(
 }
 
 // ============================================================================
-// B04 Equal-Area Triangular Partitioning & Packed Offset Math
+// Equal-Area Triangular Partitioning & Packed Offset Math
 // ============================================================================
 
 /// Exact packed lower-triangular element offset of column `j` in a `size x size` block.
@@ -3021,7 +3021,7 @@ fn triangular_slab_bounds(m: usize, target_slabs: usize) -> SlabBounds {
 }
 
 // ============================================================================
-// B04 Pillar 1: Parallel AVX-512 Adaptive-NT Lower-Triangle Zeroing
+// Parallel AVX-512 Adaptive-NT Lower-Triangle Zeroing
 // ============================================================================
 
 /// Zeroes the lower triangle (`row >= col`) of a column-major `m x m` front using adaptive
@@ -3244,7 +3244,7 @@ unsafe fn zero_col_range_avx2(base: *mut f64, m: usize, j0: usize, j1: usize, nt
 }
 
 // ============================================================================
-// B04 Pillar 2: Parallel Hybrid RLE AVX-512 Extend-Add (Fast & General)
+// Parallel Hybrid RLE AVX-512 Extend-Add (Fast & General)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
@@ -3770,7 +3770,7 @@ fn extend_add_general_par(
         return;
     }
 
-    // Large non-monotonic prefix: B04 race-free 2-pass parallel assembly.
+    // Large non-monotonic prefix: race-free 2-pass parallel assembly.
     let d = dispatch.unwrap();
     let base = SyncMutPtr(front.as_mut_ptr());
 
@@ -3829,7 +3829,7 @@ fn extend_add_general_par(
 }
 
 // ============================================================================
-// B04 Pillar 3: Parallel Adaptive-NT Packed ContributionBlock Extraction
+// Parallel Adaptive-NT Packed ContributionBlock Extraction
 // ============================================================================
 
 fn pack_cb_into_par(
@@ -4174,7 +4174,7 @@ unsafe fn pack_cb_slab_avx2(
 }
 
 // ============================================================================
-// B04 Pillar 4: Single-Child Direct-Compact & Unpacked Direct Extend-Add
+// Single-Child Direct-Compact & Unpacked Direct Extend-Add
 // ============================================================================
 
 /// Single-pass parallel lower-triangle compaction from child's trailing `(cb_size x cb_size)`
