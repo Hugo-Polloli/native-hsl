@@ -1008,7 +1008,7 @@ fn inverse_state(
     h: &NativeHslHandle,
     n: i64,
 ) -> FfiResult<std::sync::RwLockWriteGuard<'_, HandleState>> {
-    let state = h.state.write().unwrap_or_else(|e| e.into_inner());
+    let mut state = h.state.write().unwrap_or_else(|e| e.into_inner());
     if n <= 0 || usize::try_from(n).ok() != Some(state.n) {
         return Err(err_args("inverse dimension differs from the handle"));
     }
@@ -1023,6 +1023,18 @@ fn inverse_state(
         }
         return Err(err_args("selected inversion requires a factored handle"));
     }
+    // A size query or diagonal request can replace the active factor. Keep
+    // the C handle's cached statistics in sync even if inversion then fails.
+    let before = state.solver.numeric().map(|f| f.factor_id);
+    let result = state.solver.prepare_inverse();
+    if let Some(factor) = state.solver.numeric()
+        && Some(factor.factor_id) != before
+    {
+        let stats = stats_from_factor(&factor.stats, state.last_symbolic_ms);
+        state.factored = stats.num_zero_pivots == 0 || state.solver.options().static_reg > 0.;
+        *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = stats;
+    }
+    result.map_err(|e| (map_solver_error(&e), e.to_string()))?;
     Ok(state)
 }
 
@@ -1077,10 +1089,7 @@ pub unsafe extern "C" fn native_hsl_selected_inv(
             ));
         }
         let mut state = inverse_state(unsafe { &*handle }, n)?;
-        let required = state
-            .solver
-            .prepare_inverse()
-            .map_err(|e| (map_solver_error(&e), e.to_string()))?;
+        let required = state.solver.numeric().unwrap().stats.nnz_l;
         let required = i64::try_from(required).map_err(|_| err_oom("nnz exceeds int64_t"))?;
         if query || capacity < required {
             unsafe { nnz.write(required) };

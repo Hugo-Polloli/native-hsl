@@ -50,6 +50,21 @@ fn pin_current_dll_once() {
     }
 }
 
+// The recycle mutex serializes first use. Move the final layout into
+// immutable storage so concurrent solves never need the mutex to read it.
+fn resolve_ordering<'a>(
+    ready: &'a OnceLock<native_hsl::SymbolicAnalysis>,
+    pending: &mut Option<native_hsl::SymbolicAnalysis>,
+    mat: &native_hsl::SymCscMatrix,
+    opts: &native_hsl::SolverOptions,
+) -> Result<&'a native_hsl::SymbolicAnalysis, native_hsl::SolverError> {
+    if let Some(sym) = pending {
+        sym.finalize_ordering(mat, opts)?;
+        return Ok(ready.get_or_init(|| pending.take().unwrap()));
+    }
+    Ok(ready.get().unwrap())
+}
+
 /// Shared process-wide worker thread pool reused across all MA27 and MA57 handles.
 pub(crate) fn global_pool() -> &'static DagThreadPool {
     static POOL: OnceLock<DagThreadPool> = OnceLock::new();
@@ -136,6 +151,7 @@ pub mod ma27 {
 
     #[derive(Default)]
     struct Ma27RecycleBundle {
+        pending: Option<SymbolicAnalysis>,
         factor_recycle: FactorBufferRecycle,
         solve_ws: SolveWorkspace,
         cached_matrix: Option<SymCscMatrix>,
@@ -150,7 +166,7 @@ pub mod ma27 {
         pattern_row_idx: Vec<usize>,
         triplet_to_csc: Vec<u32>,
         out_of_range: usize,
-        symbolic: SymbolicAnalysis,
+        symbolic: OnceLock<SymbolicAnalysis>,
         recycle: Mutex<Ma27RecycleBundle>,
     }
 
@@ -667,8 +683,11 @@ pub mod ma27 {
                 pattern_row_idx: row_idx,
                 triplet_to_csc,
                 out_of_range,
-                symbolic: sym,
-                recycle: Mutex::new(Ma27RecycleBundle::default()),
+                symbolic: OnceLock::new(),
+                recycle: Mutex::new(Ma27RecycleBundle {
+                    pending: Some(sym),
+                    ..Default::default()
+                }),
             });
 
             let ikeep = unsafe { slice::from_raw_parts_mut(ikeep_ptr, 3 * n) };
@@ -895,7 +914,7 @@ pub mod ma27 {
                         pattern_row_idx: mat.row_idx.clone(),
                         triplet_to_csc: Vec::new(),
                         out_of_range,
-                        symbolic: sym,
+                        symbolic: OnceLock::from(sym),
                         recycle: Mutex::new(Ma27RecycleBundle::default()),
                     }),
                     Err(_) => {
@@ -909,9 +928,15 @@ pub mod ma27 {
             let pool = global_pool();
             let (num, recycled_plan) = {
                 let mut bundle = sym_state.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(symbolic) =
+                    crate::resolve_ordering(&sym_state.symbolic, &mut bundle.pending, &mat, &opts)
+                else {
+                    set_info_err(info_ptr, -7, 0);
+                    return;
+                };
                 let res = factor_multifrontal_reuse(
                     &mat,
-                    &sym_state.symbolic,
+                    symbolic,
                     &opts,
                     pool,
                     &mut bundle.factor_recycle,
@@ -1063,7 +1088,7 @@ pub mod ma27 {
                 return;
             };
 
-            let sym = &num_state.sym.symbolic;
+            let sym = num_state.sym.symbolic.get().unwrap();
             let num = &num_state.numeric;
             if sym.n != n || num.n != n {
                 set_info_err_keep_tail(info_ptr, -1, n_i32);
@@ -1581,6 +1606,7 @@ pub mod ma57 {
 
     #[derive(Default)]
     struct Ma57RecycleBundle {
+        pending: Option<SymbolicAnalysis>,
         factor_recycle: FactorBufferRecycle,
         solve_ws: SolveWorkspace,
         cached_matrix: Option<SymCscMatrix>,
@@ -1593,9 +1619,11 @@ pub mod ma57 {
         col_ptr: Vec<usize>,
         row_idx: Vec<usize>,
         triplet_to_csc: Vec<u32>,
-        analysis: SymbolicAnalysis,
+        analysis: OnceLock<SymbolicAnalysis>,
         nemin: usize,
-        est_flops: f64,
+        est_lfact: usize,
+        est_lifact: usize,
+        factor_flops: OnceLock<f64>,
         recycle: Mutex<Ma57RecycleBundle>,
     }
 
@@ -2300,13 +2328,7 @@ pub mod ma57 {
                 }
             };
 
-            let est_flops: f64 = analysis
-                .sn_parent
-                .iter()
-                .enumerate()
-                .filter(|&(_, &p)| p < 0)
-                .map(|(s, _)| analysis.subtree_flops[s])
-                .sum();
+            let est_flops = estimate_flops(&analysis);
 
             let est_nnz_l = analysis.est_nnz_l;
             let num_sn = analysis.num_supernodes();
@@ -2320,10 +2342,15 @@ pub mod ma57 {
                 col_ptr,
                 row_idx,
                 triplet_to_csc,
-                analysis,
+                analysis: OnceLock::new(),
                 nemin,
-                est_flops,
-                recycle: Mutex::new(Ma57RecycleBundle::default()),
+                est_lfact,
+                est_lifact,
+                factor_flops: OnceLock::new(),
+                recycle: Mutex::new(Ma57RecycleBundle {
+                    pending: Some(analysis),
+                    ..Default::default()
+                }),
             });
 
             let keep_slice = unsafe { std::slice::from_raw_parts_mut(keep, lkeep_val as usize) };
@@ -2364,6 +2391,68 @@ pub mod ma57 {
 
         if res.is_err() {
             unsafe { set_info_err(info, -99, 0) };
+        }
+    }
+
+    fn estimate_flops(analysis: &SymbolicAnalysis) -> f64 {
+        analysis
+            .sn_parent
+            .iter()
+            .enumerate()
+            .filter(|&(_, &p)| p < 0)
+            .map(|(s, _)| analysis.subtree_flops[s])
+            .sum()
+    }
+
+    // Existing callers may supply only token space. Request growth only
+    // when the first numeric ordering exceeds the advertised estimate.
+    fn workspace_growth(
+        advertised: (usize, usize),
+        needed: (usize, usize),
+        supplied: (usize, usize),
+        ma57ed: bool,
+    ) -> Option<(c_int, usize)> {
+        if needed.0 > advertised.0.max(supplied.0) {
+            Some((if ma57ed { 10 } else { -3 }, needed.0))
+        } else if needed.1 > advertised.1.max(supplied.1) {
+            Some((if ma57ed { 11 } else { -4 }, needed.1))
+        } else {
+            None
+        }
+    }
+
+    fn factor_error(info: &mut [c_int], n: usize, err: native_hsl::SolverError) {
+        if let native_hsl::SolverError::SingularMatrix { zero_pivots } = err {
+            // The rank guard exhausted its retry. Only a rank upper bound
+            // is available. No factor token is published for a solve.
+            info[0] = 4;
+            info[1] = clamp_i32(n.saturating_sub(zero_pivots));
+            info[24] = info[1];
+        } else {
+            info[0] = -15;
+        }
+    }
+
+    #[test]
+    fn rank_guard_failure_and_workspace_retry_codes() {
+        let mut info = [0; 40];
+        factor_error(
+            &mut info,
+            8,
+            native_hsl::SolverError::SingularMatrix { zero_pivots: 2 },
+        );
+        assert_eq!((info[0], info[1], info[24]), (4, 6, 6));
+        factor_error(
+            &mut info,
+            8,
+            native_hsl::SolverError::NumericFailure("overflow".into()),
+        );
+        assert_eq!(info[0], -15);
+        for (ed, real, integer) in [(false, -3, -4), (true, 10, 11)] {
+            let check = |sizes| workspace_growth((20, 10), (30, 12), sizes, ed);
+            assert_eq!(check((20, 10)), Some((real, 30)));
+            assert_eq!(check((30, 10)), Some((integer, 12)));
+            assert_eq!(check((30, 12)), None);
         }
     }
 
@@ -2452,7 +2541,7 @@ pub mod ma57 {
 
             let use_ma57ed_codes = icntl_slice[7] != 0;
             if n_val > 0 && (lfact_val < 1 || fact.is_null()) {
-                let needed = clamp_i32(sym_state.analysis.est_nnz_l.max(16));
+                let needed = clamp_i32(sym_state.est_lfact);
                 if !info.is_null() {
                     let inf = unsafe { std::slice::from_raw_parts_mut(info, 40) };
                     inf[0] = if use_ma57ed_codes { 10 } else { -3 };
@@ -2462,7 +2551,7 @@ pub mod ma57 {
                 return;
             }
             if lifact_val < 4 {
-                let needed = clamp_i32((4 * sym_state.n + 64).max(64));
+                let needed = clamp_i32(sym_state.est_lifact);
                 if !info.is_null() {
                     let inf = unsafe { std::slice::from_raw_parts_mut(info, 40) };
                     inf[0] = if use_ma57ed_codes { 11 } else { -4 };
@@ -2574,9 +2663,34 @@ pub mod ma57 {
 
             let (factor, recycled_plan, a_inf) = {
                 let mut bundle = sym_state.recycle.lock().unwrap_or_else(|e| e.into_inner());
+                // Publish one immutable layout for all numeric handles sharing KEEP,
+                // including a retry after the caller grows FACT or IFACT.
+                let Ok(analysis) =
+                    crate::resolve_ordering(&sym_state.analysis, &mut bundle.pending, &mat, &opts)
+                else {
+                    unsafe { set_info_err(info, -15, 0) };
+                    return;
+                };
+                let real = analysis.est_nnz_l.max(nnz_lower).max(16);
+                let integer = 4 * mat.n + 2 * analysis.num_supernodes() + 64;
+                if let Some((code, needed)) = workspace_growth(
+                    (sym_state.est_lfact, sym_state.est_lifact),
+                    (real, integer),
+                    (lfact_val as usize, lifact_val as usize),
+                    use_ma57ed_codes,
+                ) {
+                    if !info.is_null() {
+                        let inf = unsafe { std::slice::from_raw_parts_mut(info, 40) };
+                        inf[0] = code;
+                        inf[1] = clamp_i32(needed);
+                        inf[16] = clamp_i32(real);
+                        inf[17] = clamp_i32(integer);
+                    }
+                    return;
+                }
                 let fac = match factor_multifrontal_reuse(
                     &mat,
-                    &sym_state.analysis,
+                    analysis,
                     &opts,
                     pool,
                     &mut bundle.factor_recycle,
@@ -2584,9 +2698,12 @@ pub mod ma57 {
                     true,
                 ) {
                     Ok(f) => f,
-                    Err(_) => {
+                    Err(err) => {
                         bundle.cached_solve_plan = None;
-                        unsafe { set_info_err(info, -15, 0) };
+                        if !info.is_null() {
+                            let inf = unsafe { std::slice::from_raw_parts_mut(info, 40) };
+                            factor_error(inf, mat.n, err);
+                        }
                         return;
                     }
                 };
@@ -2619,7 +2736,10 @@ pub mod ma57 {
             let num_2x2 = st.num_2x2_pivots;
             let num_delayed = st.num_delayed_pivots;
             let num_static_reg = st.num_static_reg;
-            let est_flops = sym_state.est_flops;
+            let analysis = sym_state.analysis.get().unwrap();
+            let est_flops = *sym_state
+                .factor_flops
+                .get_or_init(|| estimate_flops(analysis));
 
             let solve_plan = match recycled_plan {
                 Some(p) => {
@@ -2813,13 +2933,13 @@ pub mod ma57 {
                 let plan = num_state.solve_plan.get_or_init(|| {
                     SolvePlan::build(
                         &num_state.factor,
-                        &num_state.sym.analysis,
+                        num_state.sym.analysis.get().unwrap(),
                         pool.num_threads(),
                     )
                 });
                 solve_in_place_par_ws(
                     &num_state.factor,
-                    &num_state.sym.analysis,
+                    num_state.sym.analysis.get().unwrap(),
                     &mut rhs_all[..n_usize],
                     pool,
                     Some(plan),
@@ -2829,13 +2949,13 @@ pub mod ma57 {
                 let plan = num_state.solve_plan.get_or_init(|| {
                     SolvePlan::build(
                         &num_state.factor,
-                        &num_state.sym.analysis,
+                        num_state.sym.analysis.get().unwrap(),
                         pool.num_threads(),
                     )
                 });
                 solve_batch_in_place_with_plan(
                     &num_state.factor,
-                    &num_state.sym.analysis,
+                    num_state.sym.analysis.get().unwrap(),
                     rhs_all,
                     nrhs_usize,
                     Some(pool),
@@ -2851,7 +2971,7 @@ pub mod ma57 {
                     solve_job_in_place(
                         job_val,
                         &num_state.factor,
-                        &num_state.sym.analysis,
+                        num_state.sym.analysis.get().unwrap(),
                         col_slice,
                         &mut ws.y[..n_usize],
                         &mut ws.front_buf[..max_front],
@@ -2962,7 +3082,7 @@ pub mod ma57 {
             let plan = num_state.solve_plan.get_or_init(|| {
                 SolvePlan::build(
                     &num_state.factor,
-                    &num_state.sym.analysis,
+                    num_state.sym.analysis.get().unwrap(),
                     pool.num_threads(),
                 )
             });
@@ -2979,7 +3099,7 @@ pub mod ma57 {
             let (ir_steps, berr) = solve_with_ir_par_ws(
                 &num_state.matrix,
                 &num_state.factor,
-                &num_state.sym.analysis,
+                num_state.sym.analysis.get().unwrap(),
                 b_slice,
                 x_slice,
                 &ir_opts,

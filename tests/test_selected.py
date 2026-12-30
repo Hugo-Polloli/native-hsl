@@ -19,6 +19,18 @@ from native_hsl import (
 
 
 class SelectedTests(unittest.TestCase):
+    def test_inverse_upgrade_publishes_new_pivot_counts(self):
+        for method in ("inv_diag", "selected_inv"):
+            with NativeHslSolver(
+                ordering="natural", scaling=False, num_threads=1, pivot_threshold=1e-8
+            ) as solver:
+                values = [1e-7, 1.0, 0.0]
+                first = solver.factor_csc(2, [0, 2, 3], [0, 1, 1], values)
+                self.assertEqual(first["num_2x2_pivots"], 0)
+                getattr(solver, method)()
+                self.assertEqual(solver.stats()["num_2x2_pivots"], 1)
+                self.assertEqual(solver.refactor_values(values)["num_2x2_pivots"], 0)
+
     def test_numeric_failure_after_dimension_change(self):
         # Inject a failure after successful native analysis without actually
         # exhausting the machine's memory.

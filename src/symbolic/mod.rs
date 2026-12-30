@@ -410,6 +410,7 @@ pub fn analyze(
 
     // Recognize narrow bands and exact grids before building the general
     // ordering graph. Reuse that graph for AMD, matching and ND trials.
+    let mut pending_matching = None;
     let evaluated = if opts.ordering == crate::OrderingStrategy::Auto
         && let Some(band) = band_order(mat)
     {
@@ -444,41 +445,14 @@ pub fn analyze(
             );
             let amd_est_ms = estimate_factor_ms(&amd_cost, n, diag_zero, eff_threads);
             let avg_deg = (2.0 * nnz_edges as f64) / (n as f64);
-            let amd_nnz: usize = amd_res.col_counts.iter().sum();
-
-            // A well-covered, coupled zero block can cause a large delayed
-            // front despite a modest AMD prediction. Pure adjacency graphs,
-            // tiny systems and pattern-only analyses stay on the normal path.
-            if diag_zero >= n / 3
-                && diag_zero < n - n / 20
-                && amd_cost.max_col >= 128
-                && amd_cost.col_flops >= 7_000.0 * n as f64
-                && let Some(mut sym) = matching::candidate(
-                    mat,
-                    opts,
-                    &graph,
-                    &diag_is_zero,
-                    amd_nnz,
-                    amd_cost.max_col,
-                )?
-            {
-                sym.data.symbolic_ms = t0.elapsed().as_secs_f64() * 1e3;
-                return Ok(sym);
-            }
-
-            // Degree alone is a poor proxy for fill on block-banded and
-            // finite-element problems. Avoid a second ordering if predicted
-            // work per column is small and the AMD front is narrow.
-            let expensive = amd_cost.col_flops >= 60_000.0 * n as f64 || amd_cost.max_col >= 2_000;
+            // A second ordering can pay for itself across many refactors,
+            // even when a single AMD factor is inexpensive.
             let try_nd = if n >= 8_000 {
-                amd_est_ms > 3.0 * est_nd_ovh || (n >= 20_000 && avg_deg >= 12.0 && expensive)
+                amd_est_ms > 3.0 * est_nd_ovh || (n >= 20_000 && avg_deg >= 12.0)
             } else {
-                (avg_deg >= 24.0 && expensive) || amd_est_ms > 2.0 * est_nd_ovh
+                avg_deg >= 24.0 || amd_est_ms > 2.0 * est_nd_ovh
             };
-
-            // Even perfect dissection cannot remove an existing edge.
-            // Avoid an expensive trial on nearly chordal inputs.
-            if try_nd && amd_nnz > (n + nnz_edges).saturating_mul(5) / 4 {
+            let (best, cost) = if try_nd {
                 let (nd_p, nd_ip) =
                     graph.order(crate::OrderingStrategy::NestedDissection, opts.num_threads);
                 let nd_res = eval_ordering(nd_p, nd_ip)?;
@@ -491,13 +465,29 @@ pub fn analyze(
                 );
                 let nd_est_ms = estimate_factor_ms(&nd_cost, n, diag_zero, eff_threads);
                 if nd_est_ms < amd_est_ms {
-                    nd_res
+                    (nd_res, nd_cost)
                 } else {
-                    amd_res
+                    (amd_res, amd_cost)
                 }
             } else {
-                amd_res
+                (amd_res, amd_cost)
+            };
+
+            // Test the best structural order first. A narrow dissection can
+            // already remove the large front that motivated contraction.
+            if cost.max_col >= 128 && cost.col_flops >= 7_000.0 * n as f64 {
+                let nnz = best.col_counts.iter().sum();
+                if mat.values.iter().all(|&x| x == 1.0) {
+                    pending_matching = Some((nnz, cost.max_col));
+                } else if matching_diagonal(n, diag_zero)
+                    && let Some(mut sym) =
+                        matching::candidate(mat, opts, &graph, &diag_is_zero, nnz, cost.max_col)?
+                {
+                    sym.data.symbolic_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    return Ok(sym);
+                }
             }
+            best
         } else {
             amd_res
         }
@@ -539,7 +529,53 @@ pub fn analyze(
     );
     sym.data.symbolic_ms = t0.elapsed().as_secs_f64() * 1e3;
 
+    sym.pending_matching = pending_matching;
     Ok(sym)
+}
+
+fn matching_diagonal(n: usize, zero: usize) -> bool {
+    zero >= n / 3 && zero < n - n / 20
+}
+
+impl assembly::SymbolicAnalysis {
+    /// Finish an Auto analysis performed with unit placeholders. Call before the
+    /// first factor only. The same matching and storage tests apply as when
+    /// values are available at analysis. All later factors keep this layout.
+    pub fn finalize_ordering(
+        &mut self,
+        mat: &SymCscMatrix,
+        opts: &SolverOptions,
+    ) -> Result<bool, SolverError> {
+        let Some((nnz, front)) = self.pending_matching else {
+            return Ok(false);
+        };
+        let start = Instant::now();
+        mat.validate()?;
+        if self.n != mat.n || self.pattern_hash != mat.pattern_hash() {
+            return Err(SolverError::PatternMismatch(
+                "ordering trial requires the analyzed CSC pattern".into(),
+            ));
+        }
+        let (zero, count, _) = compute_diag_is_zero(mat);
+        self.pending_matching = None;
+        // The ordering strategy belongs to analysis. MA57 callers may
+        // change ICNTL(6) before the numeric phase.
+        if matching_diagonal(mat.n, count)
+            && let Some(mut candidate) = matching::candidate(
+                mat,
+                opts,
+                &crate::ordering::OrderingGraph::for_analysis(mat, true),
+                &zero,
+                nnz,
+                front,
+            )?
+        {
+            candidate.data.symbolic_ms = self.symbolic_ms + start.elapsed().as_secs_f64() * 1e3;
+            *self = candidate;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

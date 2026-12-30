@@ -14,8 +14,8 @@ pub(super) fn candidate(
     opts: &SolverOptions,
     graph: &OrderingGraph,
     zero: &[bool],
-    amd_nnz: usize,
-    amd_front: usize,
+    baseline_nnz: usize,
+    baseline_front: usize,
 ) -> Result<Option<SymbolicAnalysis>, SolverError> {
     let n = mat.n;
     let ptr = &graph.col_ptr;
@@ -178,8 +178,8 @@ pub(super) fn candidate(
     );
     // Some extra symbolic fill is acceptable if it avoids a delayed-pivot
     // cascade. Bound both storage and the square front allocation.
-    if sym.est_nnz_l > amd_nnz.saturating_mul(5) / 2
-        || sym.max_front_size > amd_front.saturating_mul(2)
+    if sym.est_nnz_l > baseline_nnz.saturating_mul(5) / 2
+        || sym.max_front_size > baseline_front.saturating_mul(2)
     {
         return Ok(None);
     }

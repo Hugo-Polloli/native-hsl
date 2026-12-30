@@ -387,6 +387,7 @@ jobs:
           NATIVE_HSL_COINHSL_LIB: ${{ matrix.coinhsl_lib_rel }}
         shell: bash
         run: |
+          python3 -S tests/test_ma57_refactor.py
           python3 -S tests/test_selected.py -v
           python3 tests/test_selected.py -v
           python3 - <<'PY'

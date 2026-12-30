@@ -865,12 +865,25 @@ impl SymCscMatrix {
                 return true;
             }
             if min_r >= 0.25 && max_r <= 4.0 {
+                if coverage.ordinary_only
+                    && balance::needs_extreme_matching(
+                        col_ptr, row_idx, values, scale, max_r, coverage,
+                    )
+                {
+                    return false;
+                }
                 // A new weak edge can leave every row maximum unchanged
                 // and still eliminate the last viable pivot in a saddle.
                 return !tiny
                     || !balance::missing_scaled(col_ptr, row_idx, values, scale, max_r, coverage);
             }
-            if sweep == 2 || (sweep == 0 && (min_r < 1e-12 || max_r > 1e12)) {
+            // Very permissive pivot tests amplify small changes in relative
+            // units. If row norms have drifted, recompute the scale instead
+            // of rounding the old one through multiple correction sweeps.
+            if coverage.threshold < crate::kernel::power_of_two(-balance::MATCH_BITS)
+                || sweep == 2
+                || (sweep == 0 && (min_r < 1e-12 || max_r > 1e12))
+            {
                 return false;
             }
             for i in 0..n {
@@ -1769,6 +1782,7 @@ impl SymCscMatrix {
         if n == 0 || max_iters == 0 || self.values.is_empty() {
             return vec![1.0f64; n];
         }
+        coverage.ordinary_only = false;
         let ordinary = self.ordinary_scale(max_iters, tol, pool);
         if balance::needs_matching(
             &self.col_ptr,
@@ -1788,6 +1802,7 @@ impl SymCscMatrix {
             }
         }
 
+        coverage.ordinary_only = true;
         ordinary
     }
 

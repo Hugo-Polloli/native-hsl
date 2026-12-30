@@ -56,9 +56,10 @@ pub enum PrecisionMode {
 pub struct SolverOptions {
     pub ordering: OrderingStrategy,
     pub pivot_strategy: PivotStrategy,
-    /// Minimum threshold for accepting pivots. With positive rank
-    /// tolerance, deficient components and matrices with extreme units
-    /// may use stricter tests to limit numerical growth.
+    /// Threshold for accepting pivots. Honored on the first pass for full-rank
+    /// components; with positive rank tolerance, structurally deficient
+    /// components or measured failures (excess rank loss or poor scaled
+    /// backward error) may use a stricter threshold.
     pub pivot_threshold: f64,
     pub small_pivot_tol: f64,
     pub static_reg: f64,
@@ -329,7 +330,8 @@ impl NativeHslSolver {
 
     /// Return the diagonal of the inverse in original variable order. This traverses
     /// the factors once, keeping the inverse entries needed by descendant fronts.
-    /// A mixed-precision factor is first replaced with a fresh FP64 factor.
+    /// A mixed-precision factor or a factor built with `pivot_threshold < 0.01` is
+    /// first replaced with a fresh FP64 factor at `pivot_threshold >= 0.01`.
     /// Singular or statically perturbed factors do not define the requested inverse.
     /// With pivot tolerances enabled, an inverse that indicates rank loss
     /// within the cancellation floor of a stored symmetric entry is rejected.
@@ -368,21 +370,44 @@ impl NativeHslSolver {
     }
 
     fn prepare_inverse(&mut self) -> Result<usize, SolverError> {
-        if self.numeric_fp32.is_some() {
+        const MIN_INVERSE_THRESHOLD: f64 = 0.01;
+        let need_upgrade = self.numeric_fp32.is_some()
+            || self
+                .numeric
+                .as_ref()
+                .is_some_and(|f| f.effective_u < MIN_INVERSE_THRESHOLD);
+        if need_upgrade {
+            let mat = self.cached_matrix.as_ref().ok_or_else(|| {
+                SolverError::InternalError("missing matrix for inverse upgrade".into())
+            })?;
+            let sym = self.symbolic.as_ref().ok_or_else(|| {
+                SolverError::InternalError("missing analysis for inverse upgrade".into())
+            })?;
+            let upgraded;
+            let opts = if self.opts.pivot_threshold < MIN_INVERSE_THRESHOLD {
+                upgraded = SolverOptions {
+                    pivot_threshold: MIN_INVERSE_THRESHOLD,
+                    ..self.opts.clone()
+                };
+                &upgraded
+            } else {
+                &self.opts
+            };
+            // Keep the ordinary refactor's scale and pivot hints intact.
+            // Replaying the inverse's stronger pivots on the next IPM step
+            // can otherwise change its pivot sequence even at the original u.
             let fac = numeric::multifrontal::factor_known_pattern(
-                self.cached_matrix.as_ref().ok_or_else(|| {
-                    SolverError::InternalError("missing matrix for FP64 upgrade".into())
-                })?,
-                self.symbolic.as_ref().ok_or_else(|| {
-                    SolverError::InternalError("missing analysis for FP64 upgrade".into())
-                })?,
-                &self.opts,
+                mat,
+                sym,
+                opts,
                 &self.pool,
-                &mut self.factor_recycle,
+                &mut numeric::multifrontal::FactorBufferRecycle::new(),
                 true,
             )?;
+            if let Some(prev) = self.numeric.replace(fac) {
+                self.factor_recycle.stash_numeric(prev);
+            }
             self.numeric_fp32 = None;
-            self.numeric = Some(fac);
             self.solve_plan = None;
         }
         let fac = self.numeric.as_ref().ok_or_else(|| {
@@ -415,6 +440,7 @@ impl NativeHslSolver {
         // Clear any prior numeric factor first so a failed factorization never leaves stale stats,
         // stashing its buffers for zero-alloc reuse when the matrix dimension is unchanged.
         if let Some(prev) = self.numeric.take()
+            && prev.effective_u == self.opts.pivot_threshold
             && self.symbolic.as_ref().is_some_and(|s| s.n == mat.n)
         {
             self.factor_recycle.stash_numeric(prev);
@@ -440,7 +466,8 @@ impl NativeHslSolver {
             }
         }
 
-        let sym = self.symbolic.as_ref().unwrap();
+        let sym = self.symbolic.as_mut().unwrap();
+        sym.finalize_ordering(mat, &self.opts)?;
         let use_fp32 = numeric::fp32::is_mixed_fp32_auto(self.opts.precision_mode)
             && numeric::fp32::is_fp32_worthwhile(sym);
 
@@ -504,11 +531,13 @@ impl NativeHslSolver {
     pub fn refactor_values(&mut self, values: &[f64]) -> Result<&FactorStats, SolverError> {
         // Stash prior numeric factor buffers for zero-alloc reuse while clearing `self.numeric`
         // so failures never expose stale statistics.
-        if let Some(prev) = self.numeric.take() {
+        if let Some(prev) = self.numeric.take()
+            && prev.effective_u == self.opts.pivot_threshold
+        {
             self.factor_recycle.stash_numeric(prev);
         }
         self.numeric_fp32 = None;
-        let sym = self.symbolic.as_ref().ok_or_else(|| {
+        let sym = self.symbolic.as_mut().ok_or_else(|| {
             self.solve_plan = None;
             SolverError::InternalError(
                 "analyze() or factor() must be called before refactor_values()".into(),
@@ -536,6 +565,7 @@ impl NativeHslSolver {
 
         // Overwrite values in-place with zero allocation and zero CSC index revalidation.
         cached.values.copy_from_slice(values);
+        sym.finalize_ordering(cached, &self.opts)?;
 
         let use_fp32 = numeric::fp32::is_mixed_fp32_auto(self.opts.precision_mode)
             && numeric::fp32::is_fp32_worthwhile(sym);

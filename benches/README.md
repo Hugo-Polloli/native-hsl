@@ -2,11 +2,14 @@
 
 ## 2.0.0-alpha.1
 
-The [alpha report](../docs/ALPHA.md) gives hardware, comparisons and numerical limits. Each table includes all attempted cases. The timing comparison uses version 1.0.1 at `5102176` as `before`. The PARDISO, extended timing and IPOPT commands below are optional comparisons. Their results are outside this local alpha snapshot.
+The [alpha report](../docs/ALPHA.md) gives hardware, comparisons and numerical limits. Each table includes all attempted cases. The timing comparison uses version 1.0.1 at `5102176` as `before`. The PARDISO and extended timing commands below are optional comparisons. The changing-value and IPOPT runs use the revised automatic ordering and pivot thresholds.
 
 | Raw data | Comparison |
 |---|---|
 | [24 matrices](paired_24_alpha.csv) | Two native builds, flagship manifest |
+| [Changing values](changing_values_alpha.csv) | One thread, Rust and MA57 on 24 matrices plus 10 power flow matrices at two perturbation levels |
+| [MA57 on TSOPF_FS_b162_c1](ma57_b162_alpha.csv) | 51 timed refactors per build and perturbation level on the same logical processor |
+| [IPOPT](ipopt_alpha.csv) | One pair per problem with automatic MA57 scaling and one thread |
 | [KKT refactors](paired_refactor_alpha.csv) | Both libraries on the same sequences of 50 changes |
 | [Inverse subsets](selected_inverse_alpha.csv) | Diagonal, selected CSC and blocked solves of the identity on the same factor |
 | [Independent inverse checks](selected_checks_alpha.csv) | SuperLU columns refined with decimal residuals on the 60 extended inputs of order at most 5,000 |
@@ -15,6 +18,17 @@ The [alpha report](../docs/ALPHA.md) gives hardware, comparisons and numerical l
 | [Singular systems](rank_checks_alpha.csv) | Independent structural nullity bounds and consistent solves on both builds |
 
 Run `uv run --no-project python benches/summarize_alpha.py` from the repository root to reproduce the timing ratios from the CSVs with the Python standard library. The [summary script](summarize_alpha.py) checks for duplicate or missing repetitions, matches matrix hashes to the manifests and recomputes timing eligibility. It checks executable and library hashes across the tables, validates the selected-inverse reference residuals and checks the alpha factors against the reported nullity bounds. The inertia subset requires matching counts in each round. The nonsingular subset requires identical inertia in all runs, zero nullity and relative solution error below `1e-5` on both builds. The historical subset intersects the new pairs with the 124 eligible pairs in [the earlier eight-thread comparison](results_150_v20.csv).
+
+### Changing-value regressions
+
+The release suite includes a seeded dense Jacobi inertia check across four sets of values per pattern and a comparison of immediate and deferred ordering. CI also runs [MA57 through ctypes](../tests/test_ma57_refactor.py) against the C solver with 0.1% and 10% changes. The test compares inertia, factor entries and maximum front size and solves the small system for a known solution.
+
+For the larger [Rust regressions](../tests/refactor.rs), set `BRAINPC2_MTX` to the SuiteSparse `GHS_indef/brainpc2.mtx` file. For DLL checks set `NATIVE_HSL_LIB` and `NATIVE_HSL_COINHSL_LIB` to the two release libraries. The driver accepts symmetric Matrix Market files, stores all diagonal positions and reports the median of five MA57 refactors after two warmups. On `TSOPF_FS_b162_c1` it checks the factor size and front width so a performance regression fails independently of CPU speed.
+
+```text
+cargo test --release --test refactor -- --ignored --nocapture
+uv run --no-project python -S tests/test_ma57_refactor.py path/to/TSOPF_FS_b162_c1.mtx
+```
 
 ### Matrix runs
 

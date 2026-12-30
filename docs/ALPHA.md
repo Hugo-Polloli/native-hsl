@@ -8,7 +8,7 @@ Both builds used the Windows MSVC release profile with Rust 1.100.0 on a shared 
 
 ### SuiteSparse
 
-The [24-matrix comparison](../benches/paired_24_alpha.csv) used two solver threads. In each of three rounds, the two executables ran on the same matrix in alternating order. Each process warmed up on the matrix, then measured analysis, factorization and one solve three times each. The process total sums the three phase medians. The table uses the median across rounds for each build and metric. The median of totals can differ from the sum of phase medians. Both builds had to return a finite backward error at most `1e-10` in every round.
+The [24-matrix comparison](../benches/paired_24_alpha.csv) measures the initial alpha at `4666c7f`, before the changes to automatic ordering and pivot thresholds. It uses two solver threads. In each of three rounds, the two executables ran on the same matrix in alternating order. Each process warmed up on the matrix, then measured analysis, factorization and one solve three times each. The process total sums the three phase medians. The table uses the median across rounds for each build and metric. The median of totals can differ from the sum of phase medians. Both builds had to return a finite backward error at most `1e-10` in every round.
 
 | Operation | 1.0.1 sum (ms) | Alpha sum (ms) | Geometric mean | Summed ratio | Alpha faster |
 |---|---:|---:|---:|---:|---:|
@@ -41,13 +41,23 @@ A small backward error need not imply a small forward error. The exact integer e
 
 ### Repeated KKT solves
 
-The [refactor driver](../benches/paired_refactor_alpha.csv) runs nine sequences of 50 coefficient changes on one thread. It excludes the first analysis, factorization and solve. Each build has five repetitions per sequence with alternating execution order. Each step checks the inertia and backward error. Total time is the sum of refactor and solve times within a repetition.
+The [refactor driver](../benches/paired_refactor_alpha.csv) measures the initial alpha on one thread. Its nine sequences cover three KKT families at orders 384, 1,536 and 6,144 with 50 coefficient changes each. It excludes the first analysis, factorization and solve. Each build has five repetitions per sequence with alternating execution order. Each step checks the inertia and backward error. Total time is the sum of refactor and solve times within a repetition.
 
 | Operation | 1.0.1 sum (ms) | Alpha sum (ms) | Geometric mean | Summed ratio | Alpha faster |
 |---|---:|---:|---:|---:|---:|
 | Refactor | 309.54 | 183.00 | 1.787x | 1.691x | 9/9 |
 | Solve | 38.41 | 33.76 | 1.200x | 1.138x | 9/9 |
 | Total | 347.89 | 216.69 | 1.697x | 1.605x | 9/9 |
+
+### Changing values and IPOPT
+
+The [one-thread refactor comparison](../benches/changing_values_alpha.csv) tests the revised ordering and scaling on the same 24 matrices plus ten power flow matrices. Each step multiplies each original coefficient by an independent uniform factor in $[1,1+e]$ for $e=0.001$ or $0.1$. Both drivers store all diagonal positions. Rust analyzes the original values and uses a pivot threshold of 0.01. The MA57 DLL analyzes the pattern and uses $10^{-8}$ with automatic scaling. Each driver gives the same inputs to both builds. Times are medians of five refactors after two warmups, except for `sparsine` with one warmup and one timed step. Entry and delay counts describe the last step. MA57 histograms count each combination of status, negative pivots and rank across all steps.
+
+On `brainpc2`, Rust refactor time goes from 8.65 to 8.04 ms at 0.1% and from 8.23 to 8.15 ms at 10%. On the original unperturbed inputs, both builds store 4,403,846 entries for `dawson5` and 1,594,303 for `TSOPF_FS_b39_c7` at one and two threads. With changing values the Rust factors for `dawson5` grow by 33 and 84 entries. For `TSOPF_FS_b39_c7`, Rust saves 1,630 and 5,853 entries while MA57 adds 2,332 and 314. MA57 reports identical status, negative count and rank histograms on all 68 pairs.
+
+On `TSOPF_FS_b162_c1`, the five-step MA57 medians fall from 130.28 to 22.68 ms at 0.1% and from 111.24 to 15.45 ms at 10%. A [longer run](../benches/ma57_b162_alpha.csv) pins each DLL to the same logical processor and times 51 refactors after two warmups. The medians fall from 103.90 to 12.27 ms and from 101.89 to 12.62 ms. On `TSC_OPF_1047` the five-step medians fall from 643.26 to 168.45 ms and from 640.76 to 191.41 ms.
+
+In the [42-problem IPOPT run](../benches/ipopt_alpha.csv), both builds converge on every problem with one MA57 thread and automatic scaling. The largest objective difference divided by the larger of one and the two absolute objectives is $2.06\times10^{-9}$. Iteration counts fall on three problems and stay the same on 39. The geometric mean wall-time ratio is 1.006x with 19 wins. Summed wall time rises from 49.34 to 56.61 seconds. This single paired run overlaps other CPU work.
 
 ### Inverse queries
 
@@ -84,7 +94,7 @@ Each query is a separate traversal. The diagonal path retains no sparse output. 
 
 ### Accuracy and rank
 
-The recurrence is exact in exact arithmetic. The implementation uses FP64. Selected entries can have substantial forward error on ill-conditioned systems, even when solving one particular right-hand side gives small backward error. The solver rejects detected zero pivots, static perturbations and nonfinite inverse entries. The first inverse request on a mixed factor performs a fresh FP64 factorization. The pivot order and selected pattern can change.
+The recurrence is exact in exact arithmetic. The implementation uses FP64. Selected entries can have substantial forward error on ill-conditioned systems, even when solving one particular right-hand side gives small backward error. The solver rejects detected zero pivots, static perturbations and nonfinite inverse entries. If the factor uses mixed precision or a pivot threshold below 0.01, the first inverse request performs a fresh FP64 factorization at a threshold of at least 0.01. This also applies to a C size query. Solves and statistics use the new factor until the next ordinary factorization, which uses the original options. The pivot order and selected pattern can change.
 
 With the cancellation test enabled, the implementation also screens for sensitivity to a single input coefficient. Perturbing one entry $a_{ij}$ by $t$ gives a determinant ratio $1+tZ_{ij}$ in scaled coordinates. Perturbing both positions of a mirrored pair gives $(1+tZ_{ij})^2-t^2Z_{ii}Z_{jj}$. A real root of either expression within 16 machine epsilons of that coefficient in relative terms gives a numerical failure at the default tolerance. The single-entry check remains active for opposite diagonal signs, where a small perturbation can split a double root. The check sees intermediate off-diagonal values even during a diagonal request. This is a local sensitivity test. It cannot certify the numerical rank of every matrix. Disabling the pivot tolerance also disables this screen.
 
@@ -224,6 +234,10 @@ The default real solver keeps dynamic threshold tests for both pivot sizes. A su
 | [A posteriori panel tests](https://epubs.stfc.ac.uk/manifestation/40018271/RAL-TR-2018-012.pdf) | Stage same-sign diagonal tiles on large fronts | Commit only after the whole candidate passes the multiplier tests. A failed trial preserves the input for the ordinary pivot search. |
 | Lower triangular updates | Use masked or clipped diagonal tiles and full kernels below them | Products of two different panels need only the lower output in these updates. The upper half remains untouched. Rectangular subproblems still use complete products. |
 
+For general graphs of order at least 4,000, Auto compares the predicted cost of AMD and nested dissection whenever the 1.0.1 trial condition holds. The matching trial uses the better structural order as its baseline. It requires a front of at least 128, at least 7,000 estimated column operations per variable and a coupled zero-diagonal block. The candidate must pair at least 80% of the variables. Its estimated storage and largest front cannot exceed 2.5 and 2 times the baseline respectively.
+
+A pattern-only analysis uses unit placeholders. The Rust solver, C handle, MA27 and MA57 save the structural bounds and run the matching trial once when the first values arrive. Subsequent refactors share the resulting layout. A larger MA57 workspace estimate can trigger `-3` or `-4` with the new sizes in `INFO(17)` and `INFO(18)` (codes 10 and 11 in MA57ED mode). Retrying with the resized buffers reuses the chosen order.
+
 For a validated lower triangle, the auto-ordering path counts neighbors and hashes each closed neighborhood in one pass. The count of distinct occupied bits is a lower bound on the number of equivalence classes. It can rule out a useful compression ratio. A collision can only trigger more work. The exact pass compares neighbor sets before merging. When no compression is possible, AMD can write both halves of the adjacency directly into its 16-bit or 32-bit workspace. A subsequent matching or nested dissection trial can request the full graph on demand.
 
 Postordering places contiguous child subtrees backwards from their parent, preserving subtree-size and index ties. The column-count pass propagates the final contribution as soon as it links a vertex to its parent. In nested dissection, a Jaccard upper bound avoids intersection work for a losing edge. A fully rolled back separator pass restores the original boundary degrees. After a partial rollback a single scan recomputes them on the accepted boundary.
@@ -260,7 +274,7 @@ $$
 
 The reverse arcs give equality on the matching. For a perfect assignment $\pi$, labels $+i$ and $-\pi(i)$ agree. Alternating signs around a cycle of $\pi$ reduces it to two labels. Closing an odd cycle joins those two by zero-length arcs. The solver starts each label at the minimum of its members, relaxes each constraint once and queues only labels that decreased. The [projection tests](../src/matrix/balance.rs) compare with Bellman-Ford on the uncontracted graph. This is the signed-variable representation used for [octagonal constraints](https://arxiv.org/abs/cs/0703084). The guarantee applies to the continuous dual, before rounding and exponent limits. A final power-of-two pass checks the row maxima. Successively peeling zero-diagonal leaves also identifies forced pairs. Reciprocal shifts on each connected set of such pairs preserve leaf couplings and reduce competing scalar pivots.
 
-A cached scale must pass a row-norm check. For moderate changes it can take two power-of-two corrections before fresh equilibration. Each row that has become entirely zero gets unit scale again. This keeps the original units of a subsequent static perturbation independent of that row's previous coefficients. The [deactivation test](../tests/selected.rs) checks repeated zeroing and reactivation on two-row and compact factors. A reused scale expires on excess rank loss or an increase of more than 16 delayed pivots. A structurally forced zero alone would otherwise cause a fresh equilibration on every second refactor.
+A cached scale must pass a row-norm check. For moderate changes it can take two power-of-two corrections before fresh equilibration. At a requested pivot threshold below $2^{-12}$, a scale outside the accepted row-norm range is recomputed directly. Each row that has become entirely zero gets unit scale again. This keeps the original units of a subsequent static perturbation independent of that row's previous coefficients. The [deactivation test](../tests/selected.rs) checks repeated zeroing and reactivation on two-row and compact factors. A reused scale expires on excess rank loss or an increase of more than 16 delayed pivots. A structurally forced zero alone would otherwise cause a fresh equilibration on every second refactor.
 
 Positive diagonals throughout can still hide a weak block. When magnitudes span at least 12 bits, the solver can check the matching above a cutoff near $2^{-12}$ in scaled coordinates. It rechecks a retained matching against current entries. The check concerns the pattern at that cutoff. It cannot certify numerical rank.
 
@@ -268,7 +282,7 @@ If the strong diagonals already attain the structural rank, no further search is
 
 A caller can request a low threshold to reduce delayed pivots. Below $2^{-12}$ the real solver allows smaller exchange edges away from weak nonzero diagonals. The cutoff stays at or above $2^{-26}$ times the reference magnitude. Permitting large multipliers can increase forward error even on a matrix with a small backward error.
 
-For example, set $t=2^{-13}$, $S=\operatorname{diag}(1/t,t,t)$ and
+For example, set $t=2^{-13}$, $S=\operatorname{diag}(t,1/t,1/t)$ and
 
 $$
  A=\begin{pmatrix}1&1.1&1.3\\1.1&t^2&0.3t^2\\1.3&0.3t^2&2t^2\end{pmatrix}.
@@ -276,12 +290,7 @@ $$
 
 With natural ordering, one thread and `nemin=6`, factor $A$, refactor the same values and solve with $b=(19660.800122070315, 0.00029296875, 0.000439453125)^T$. This is $A S \mathbf{1}$ to rounding. At the default threshold of 0.01, the alpha takes one 2x2 pivot. Its $\|S^{-1}\widehat{x}-\mathbf{1}\|_\infty$ is $2.22\times10^{-16}$ compared with $1.45\times10^{-8}$ for 1.0.1. At a requested threshold of $10^{-8}$ both builds use three scalar pivots and give $1.45\times10^{-8}$. Neither runs an extra refinement step with the default stopping test.
 
-With scaling and a positive rank tolerance, the solver can raise the pivot threshold to 0.2. The spread is the largest binary exponent of a row scale minus the smallest. For a requested threshold below $2^{-12}$, this adjustment requires a spread above 106 bits. For larger thresholds below 0.2 it applies above 53 bits. At spreads of 6 through 53 bits it also applies in two cases.
-
-* At least three quarters of the diagonals have scaled magnitude below $2^{-12}$. For a spread below 12 bits the weak rows must themselves have different scale exponents. This avoids unnecessary delays when the spread comes entirely from well-scaled diagonal entries.
-* The zero-diagonal rows make up at least half the matrix, with no nonzero couplings among those rows. Each needs a distinct partner from the other rows for a full matching.
-
-The separate tests for structurally deficient components still apply.
+Full-rank components start at the requested pivot threshold. A 12-bit scale spread and a large share of weak diagonals no longer force a threshold of 0.2 or a weighted assignment. With scaling and a positive pivot tolerance, excess rank loss can trigger a retry at 0.2. For thresholds of at least $2^{-12}$, extreme scale spread or large pivot growth also triggers a solve in scaled coordinates. The solver tries the stricter threshold if that probe gives a nonfinite backward error or one above `1e-10`. It keeps the original factor if the retry causes excessive fill or delays, loses more rank or fails to improve the triggering error. Structurally deficient components have separate bounds.
 
 If the zero or regularized pivot count exceeds the nullity bound of the active pattern, the solver can try a weighted assignment once. A change of at least 20 bits in relative scales on retained rows triggers a refactor. This catches alternating paths whose individual edges look harmless. In an eight-row test, three couplings of $2^{-10}$ yield a last Schur pivot of $-2^{-60}$ while all row maxima are one. Adding an empty row or two copies of a constraint accounts for one zero pivot. The path still needs its own rank check. Numerical singularity can consequently cost an extra matching search. If two rows in the remaining principal submatrix are provably dependent after eliminating the deficient part, the solver can do that search before the first factorization. These checks do not modify input coefficients. Static regularization and mixed precision are disabled by default.
 
@@ -311,7 +320,7 @@ For $T A_s T = L_w D_w L_w^T$, the stored factors of $A_s$ are $T^{-1} L_w T$ an
 
 A pure exchange pivot can give multiplier and update rows $(l,0)$ and $(0,w)$. The diagonal update then vanishes, but a rounded off-diagonal cancellation can later produce a false pivot of order $\epsilon^2$. For a row with an originally zero diagonal the solver seeds the cancellation test with $\max_{j:a_{ij}\ne0}|a_{ij}|^2/\max_k |a_{jk}|$, evaluated on the scaled matrix. A nonzero diagonal retains its own scale, even when it is very small.
 
-Each real component must have at least $|R|-|C|$ zero or statically regularized pivots. Each diagonal perturbation can increase the rank by at most one. A shortfall triggers a new factorization with fresh pivot decisions and a threshold of at least 0.5 in the affected trees. A second shortfall returns a numerical error. Complex factorization checks the same per-tree bound and returns a numerical error on a shortfall. Both checks remain active when the small-pivot tolerance is zero. The solver never adjusts counts independently of the factors.
+Each real component must have at least $|R|-|C|$ zero or statically regularized pivots. Each diagonal perturbation can increase the rank by at most one. A shortfall triggers a new factorization with fresh pivot decisions and a threshold of at least 0.5 in the affected trees. A second shortfall returns `SingularMatrix` with the structural nullity bound. MA57 reports `INFO(1) = 4` and the rank upper bound in `INFO(2)` and `INFO(25)`. This path discards the inconsistent factor, so a caller must change the system before solving. Complex factorization checks the same per-tree bound and returns a numerical error on a shortfall. Both checks remain active when the small-pivot tolerance is zero. The solver never adjusts counts independently of the factors.
 
 #### Independent rank and residual checks
 
@@ -346,7 +355,7 @@ The largest alpha error was `1.33e-15`. These are structured tests of pivoting a
 
 ## Complex factors
 
-The Rust `ComplexSolver` accepts lower CSC, FP64 values, `PivotStrategy::Aptp` and zero static regularization. It stores a packed lower triangle for each active front. Numeric elimination and solve are sequential. The scalar and pair tests include all update rows. Failed columns can move to the parent. The complex path is independent of the C and Python interfaces and has no inverse-subset method.
+The experimental Rust `ComplexSolver` uses unblocked numeric kernels. It accepts lower CSC, FP64 values, `PivotStrategy::Aptp` and zero static regularization. It stores a packed lower triangle for each active front. Numeric elimination and solve are sequential. The scalar and pair tests include all update rows. Failed columns can move to the parent. The complex path is independent of the C and Python interfaces and has no inverse-subset method.
 
 | `ComplexMatrixType` | Implied upper entry | Factorization | Inertia |
 |---|---|---|---|

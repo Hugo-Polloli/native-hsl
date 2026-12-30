@@ -614,10 +614,21 @@ pub(super) fn factor<const H: bool>(
     let deficiency = active.as_ref().or(s.symbolic.deficiency.as_ref());
     let deficit = deficiency.map_or(0, Deficiency::nullity_bound);
     let mut corrected = None;
+    let mut retried_threshold = false;
     loop {
         let (scale, stability, searched) =
             equilibrate::<H>(s, values, opts, corrected.take(), deficit)?;
-        match factor_scaled::<H>(s, values, opts, &scale, stability, deficiency) {
+        let active_opts;
+        let step_opts = if retried_threshold {
+            active_opts = SolverOptions {
+                pivot_threshold: balance::RETRY_THRESHOLD,
+                ..opts.clone()
+            };
+            &active_opts
+        } else {
+            opts
+        };
+        match factor_scaled::<H>(s, values, step_opts, &scale, stability, deficiency) {
             Ok((stats, fronts)) => {
                 return Ok(Factor {
                     stats,
@@ -627,23 +638,28 @@ pub(super) fn factor<const H: bool>(
                 });
             }
             Err(e @ SolverError::SingularMatrix { zero_pivots })
-                if !searched
-                    && opts.scaling
-                    && opts.small_pivot_tol > 0.
-                    && zero_pivots > deficit =>
+                if opts.scaling && opts.small_pivot_tol > 0. && zero_pivots > deficit =>
             {
-                let magnitudes = values.iter().map(|z| z.maxabs()).collect::<Vec<_>>();
-                corrected = balance::matched_scale(
-                    &s.col_ptr,
-                    &s.row_idx,
-                    &magnitudes,
-                    deficit,
-                    (-512, 537),
-                    Some(&scale),
-                );
-                if corrected.is_none() {
-                    return Err(e);
+                if !searched {
+                    let magnitudes = values.iter().map(|z| z.maxabs()).collect::<Vec<_>>();
+                    corrected = balance::matched_scale(
+                        &s.col_ptr,
+                        &s.row_idx,
+                        &magnitudes,
+                        deficit,
+                        (-512, 537),
+                        Some(&scale),
+                    );
+                    if corrected.is_some() {
+                        continue;
+                    }
                 }
+                if !retried_threshold && opts.pivot_threshold < balance::RETRY_THRESHOLD {
+                    retried_threshold = true;
+                    corrected = Some(scale);
+                    continue;
+                }
+                return Err(e);
             }
             Err(e) => return Err(e),
         }
@@ -661,8 +677,7 @@ fn factor_scaled<const H: bool>(
     let sym = &s.symbolic;
     let n = sym.n;
     let ns = sym.num_supernodes();
-    let threshold =
-        balance::pivot_threshold(opts, scale, &s.col_ptr, &s.row_idx, |p| values[p].maxabs());
+    let threshold = opts.pivot_threshold;
     let mut zero_pivots = 0;
     let mut bounds = deficiency.map(|d| d.components(sym));
     let mut stats = ComplexStats {

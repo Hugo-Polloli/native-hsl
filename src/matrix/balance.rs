@@ -31,74 +31,9 @@ pub(crate) fn range(values: impl Iterator<Item = f64>) -> i32 {
     exponent(f64::from_bits(hi >> 1)) - exponent(f64::from_bits((lo + 1) >> 1))
 }
 
-/// A small residual in the input units may hide large errors after
-/// undoing a congruence. Restrict multiplier growth for extreme scale
-/// ratios and for rescaled systems controlled by off-diagonal pivots:
-/// nearly all diagonals weak, or a zero block as large as its complement.
-pub(crate) fn pivot_threshold(
-    opts: &crate::SolverOptions,
-    scale: &[f64],
-    ptr: &[usize],
-    row: &[usize],
-    value: impl Fn(usize) -> f64,
-) -> f64 {
-    let u = opts.pivot_threshold;
-    if !opts.scaling || opts.small_pivot_tol <= 0. || u >= 0.2 {
-        return u;
-    }
-    let spread = range(scale.iter().copied());
-    if spread > 2 * BITS {
-        return 0.2;
-    }
-    if u < power_of_two(-MATCH_BITS) || spread < 6 {
-        return u;
-    }
-    if spread > BITS {
-        return 0.2;
-    }
-    let diagonal = |j: usize| {
-        let p = ptr[j];
-        if p < ptr[j + 1] && row[p] == j {
-            value(p).abs()
-        } else {
-            0.
-        }
-    };
-    let n = scale.len();
-    let mut zeros = 0;
-    let mut weak = 0;
-    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-    for (j, &s) in scale.iter().enumerate() {
-        let d = diagonal(j);
-        zeros += usize::from(d == 0.);
-        let e = exponent(s);
-        if exponent(d) + 2 * e < -MATCH_BITS {
-            weak += 1;
-            lo = lo.min(e);
-            hi = hi.max(e);
-        }
-    }
-    // A few strong diagonals may account for the whole scale range.
-    // A common exponent on the weak rows preserves their relative
-    // scales. For moderate spreads retain the requested bound there
-    // to avoid propagating delays through many small fronts.
-    if weak >= n - n / 4 && (spread >= MATCH_BITS || lo != hi) {
-        return 0.2;
-    }
-    if zeros >= n.div_ceil(2) {
-        // A zero-diagonal set of this size with no interior edges
-        // requires a distinct partner for every one of its rows.
-        for j in 0..n {
-            if diagonal(j) == 0.
-                && (ptr[j]..ptr[j + 1]).any(|p| value(p) != 0. && diagonal(row[p]) == 0.)
-            {
-                return u;
-            }
-        }
-        return 0.2;
-    }
-    u
-}
+/// Stricter threshold used only on retry after a measured factorization
+/// failure (excess rank loss or poor scaled backward error).
+pub(crate) const RETRY_THRESHOLD: f64 = 0.2;
 
 // Look for a full matching of entries whose squares retain a safety margin.
 // A lack of such a matching only triggers a scaling attempt. It never
@@ -147,6 +82,7 @@ pub(crate) struct Coverage {
     pub(crate) threshold: f64,
     pub(crate) deficit: usize,
     pub(crate) searched: bool,
+    pub(crate) ordinary_only: bool,
     mate: Vec<u32>,
     slots: Vec<usize>,
 }
@@ -159,6 +95,7 @@ impl Default for Coverage {
             threshold: 1.,
             deficit: 0,
             searched: false,
+            ordinary_only: false,
         }
     }
 }
@@ -405,6 +342,28 @@ fn spans_cutoff(values: &[f64]) -> bool {
         || range(values.iter().copied()) >= MATCH_BITS
 }
 
+/// Shared extreme-spread gate so cached and fresh ordinary scales
+/// agree on when matching-based equilibration must run upfront.
+pub(super) fn needs_extreme_matching(
+    ptr: &[usize],
+    row: &[usize],
+    values: &[f64],
+    scale: &[f64],
+    peak: f64,
+    coverage: &Coverage,
+) -> bool {
+    let spread = range(scale.iter().copied());
+    let bits = coverage.bits();
+    if !(spread > 2 * BITS || (bits == MATCH_BITS && spread > BITS)) {
+        return false;
+    }
+    let cutoff = peak * power_of_two(-MATCH_BITS);
+    (0..scale.len()).any(|j| {
+        let p = ptr[j];
+        p == ptr[j + 1] || row[p] != j || values[p].abs() * (scale[j] * scale[j]) < cutoff
+    })
+}
+
 pub(super) fn needs_matching(
     ptr: &[usize],
     row: &[usize],
@@ -412,25 +371,18 @@ pub(super) fn needs_matching(
     scale: &[f64],
     coverage: &mut Coverage,
 ) -> bool {
-    let n = scale.len();
-    let bits = coverage.bits();
-    let weak = (0..n)
-        .filter(|&j| {
-            let p = ptr[j];
-            p == ptr[j + 1]
-                || row[p] != j
-                || values[p].abs() * (scale[j] * scale[j]) < power_of_two(-MATCH_BITS)
-        })
-        .count();
-    if weak == 0 {
+    if needs_extreme_matching(ptr, row, values, scale, 1., coverage) {
+        return true;
+    }
+    if !spans_cutoff(values) {
         return false;
     }
-    let spread = range(scale.iter().copied());
-    spread > 2 * BITS
-        || (bits == MATCH_BITS && spread > BITS)
-        || (spans_cutoff(values)
-            && ((bits == MATCH_BITS && spread >= 12 && weak >= n - n / 4)
-                || missing_scaled(ptr, row, values, scale, 1., coverage)))
+    let cutoff = power_of_two(-MATCH_BITS);
+    let has_weak = (0..scale.len()).any(|j| {
+        let p = ptr[j];
+        p == ptr[j + 1] || row[p] != j || values[p].abs() * (scale[j] * scale[j]) < cutoff
+    });
+    has_weak && missing_scaled(ptr, row, values, scale, 1., coverage)
 }
 
 // Complex inputs have no prior matching. Use the actual row peaks from
@@ -456,7 +408,6 @@ pub(crate) fn needs_initial_matching(
     }
     let spread = range(peak.iter().copied());
     spread > BITS
-        || (spread >= 12 && weak >= n - n / 4)
         || missing(ptr, row, values, &mut Vec::new(), 0, |i, j, v| {
             exponent(v) >= exponent(peak[i].max(peak[j])) - MATCH_BITS
         })
@@ -1266,15 +1217,39 @@ mod tests {
     }
 
     #[test]
-    fn strong_diagonal_outlier_does_not_tighten_a_uniform_weak_block() {
-        let opts = crate::SolverOptions::default();
-        let ptr = [0, 2, 4, 6, 7];
-        let row = [0, 1, 1, 2, 2, 3, 3];
-        let value = [0., 1., 1e-6, 1., 1e-6, 1. / 128., 1. / 16384.];
-        let threshold = |s: [f64; 4]| pivot_threshold(&opts, &s, &ptr, &row, |p| value[p]);
-        assert_eq!(threshold([1., 1., 1., 128.]), opts.pivot_threshold);
-        assert_eq!(threshold([1., 0.5, 1., 128.]), 0.2);
-        assert_eq!(threshold([1., 1., 1., 4096.]), 0.2);
+    fn moderate_spread_with_strong_matching_does_not_trigger_matching_search() {
+        // 4x4 saddle with 75% weak diagonals, 12-bit scale spread, and a full
+        // strong off-diagonal matching {(0,1), (2,3)} in scaled coordinates.
+        let ptr = [0, 2, 3, 5, 6];
+        let row = [0, 1, 1, 2, 3, 3];
+        let scale = [1., 1., 1., 4096.];
+        let values = [0., 1., 1e-6, 1e-6, 1. / 4096., 1. / (4096. * 4096.)];
+        let mut coverage = Coverage {
+            threshold: 0.01,
+            ..Default::default()
+        };
+        assert!(!needs_matching(&ptr, &row, &values, &scale, &mut coverage));
+        assert!(!needs_extreme_matching(
+            &ptr, &row, &values, &scale, 1., &coverage
+        ));
+        // An extreme spread (> 53 bits) with weak diagonals still triggers upfront.
+        let extreme = [1., 1., 1., power_of_two(60)];
+        let extreme_vals = [0., 1., 1e-6, 1e-6, power_of_two(-60), power_of_two(-120)];
+        assert!(needs_extreme_matching(
+            &ptr,
+            &row,
+            &extreme_vals,
+            &extreme,
+            1.,
+            &coverage
+        ));
+        assert!(needs_matching(
+            &ptr,
+            &row,
+            &extreme_vals,
+            &extreme,
+            &mut coverage
+        ));
     }
 
     #[test]

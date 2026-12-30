@@ -3715,22 +3715,7 @@ fn solve_in_place_slices(
             }
         } else {
             // ---- Sequential Postorder + Optional Intra-Front Parallelism ----
-            for f in factor.panels() {
-                forward_front_single(level, f, y, front_buf, par_pool, INTRA_FRONT_PAR_THRESHOLD);
-            }
-            let y_ptr = y.as_mut_ptr();
-            for f in factor.panels().rev() {
-                unsafe {
-                    backward_front_single_raw(
-                        level,
-                        f,
-                        y_ptr,
-                        front_buf,
-                        par_pool,
-                        INTRA_FRONT_PAR_THRESHOLD,
-                    );
-                }
-            }
+            solve_permuted_serial(level, factor, y, front_buf, par_pool);
         }
     }
 
@@ -3788,6 +3773,42 @@ fn solve_in_place_slices(
             rhs[perm[k]] = y[k];
         }
     }
+}
+
+#[inline]
+fn solve_permuted_serial(
+    level: SimdLevel,
+    factor: &NumericFactor,
+    y: &mut [f64],
+    front_buf: &mut [f64],
+    par_pool: Option<&DagThreadPool>,
+) {
+    for f in factor.panels() {
+        forward_front_single(level, f, y, front_buf, par_pool, INTRA_FRONT_PAR_THRESHOLD);
+    }
+    let y_ptr = y.as_mut_ptr();
+    for f in factor.panels().rev() {
+        unsafe {
+            backward_front_single_raw(
+                level,
+                f,
+                y_ptr,
+                front_buf,
+                par_pool,
+                INTRA_FRONT_PAR_THRESHOLD,
+            );
+        }
+    }
+}
+
+/// Solve `L D L^T y = rhs` directly in permuted, scaled coordinates (single-threaded,
+/// supporting both compact and wide factor layouts).
+pub(crate) fn solve_permuted_in_place(
+    factor: &NumericFactor,
+    y: &mut [f64],
+    front_buf: &mut [f64],
+) {
+    solve_permuted_serial(active_simd_level(), factor, y, front_buf, None);
 }
 
 /// Zero-allocation in-place solve $A x = b$ using caller-owned [`SolveWorkspace`]
@@ -6139,6 +6160,7 @@ mod tests {
         let factor = NumericFactor {
             factor_id: crate::numeric::multifrontal::next_factor_id(),
             analysis_id: sym.id,
+            effective_u: 0.01,
             data: crate::numeric::multifrontal::NumericFactorData {
                 n,
                 scale,

@@ -194,6 +194,7 @@ pub(crate) fn next_factor_id() -> u64 {
 pub struct NumericFactor {
     pub(crate) factor_id: u64,
     pub(crate) analysis_id: u64,
+    pub(crate) effective_u: f64,
     pub(crate) data: NumericFactorData,
 }
 
@@ -1567,6 +1568,7 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         return Ok(NumericFactor {
             factor_id: next_factor_id(),
             analysis_id: sym.id,
+            effective_u: 0.5,
             data: NumericFactorData {
                 n,
                 scale: vec![1.0; n],
@@ -1642,7 +1644,8 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
         // A structural bound is a lower bound. Extra numerical zeros
         // can still be lost pivots, including in a different component.
         let stats = &factor.data.stats;
-        let excess_rank_loss = stats.num_zero_pivots + stats.num_static_reg > deficit;
+        let orig_loss = stats.num_zero_pivots + stats.num_static_reg;
+        let excess_rank_loss = orig_loss > deficit;
         if !recycle.scale_coverage.searched
             && opts.scaling
             && opts.small_pivot_tol > 0.
@@ -1657,19 +1660,229 @@ pub(crate) fn factor_multifrontal_with_budget_reuse(
             corrected_scale = Some(scale);
             continue;
         }
+
+        // Honor the caller's pivot_threshold on the first pass. Only retry at a
+        // stricter threshold (0.2) after a measured failure: persistent excess
+        // rank loss or poor scaled backward error under extreme scale spread /
+        // severe pivot growth. Keep the original factor if delays or fill explode.
+        let can_retry_u = opts.scaling
+            && opts.small_pivot_tol > 0.
+            && opts.pivot_threshold < crate::matrix::balance::RETRY_THRESHOLD;
+        if can_retry_u {
+            let mut probe_berr = None;
+            let mut need_u_retry = excess_rank_loss;
+            // Skip growth scans and probe solves for deliberately tiny thresholds
+            // (e.g. IPOPT u = 1e-8) and well-equilibrated scales with small spread.
+            if !excess_rank_loss
+                && opts.pivot_threshold
+                    >= crate::kernel::power_of_two(-crate::matrix::balance::MATCH_BITS)
+            {
+                let spread = crate::matrix::balance::range(factor.data.scale.iter().copied());
+                if spread > f64::MANTISSA_DIGITS as i32
+                    || (spread >= 6 && factor_max_diag_growth(&factor) > 1e6)
+                {
+                    let berr = probe_scaled_backward_error(mat, &factor, sym);
+                    if !berr.is_finite() || berr > 1e-10 {
+                        probe_berr = Some(berr);
+                        need_u_retry = true;
+                    }
+                }
+            }
+            if need_u_retry {
+                let mut retry_scale = factor.data.scale.clone();
+                if probe_berr.is_some()
+                    && !recycle.scale_coverage.searched
+                    && let Some(matched) = mat.matched_scale(deficit, Some(&factor.data.scale))
+                {
+                    retry_scale = matched;
+                }
+                let stricter = SolverOptions {
+                    pivot_threshold: crate::matrix::balance::RETRY_THRESHOLD,
+                    ..opts.clone()
+                };
+                let mut retry_recycle = FactorBufferRecycle::new();
+                retry_recycle.bind(sym.id);
+                let mut retry_rank = None;
+                if let Ok((mut retry, _)) = factor_validated(
+                    mat,
+                    sym,
+                    &stricter,
+                    pool,
+                    max_front_bytes,
+                    &mut retry_recycle,
+                    t0,
+                    &mut retry_rank,
+                    Some(retry_scale),
+                ) && retry_rank
+                    .as_mut()
+                    .map_or(Ok(true), |g| g.finish(&mut retry))
+                    .unwrap_or(false)
+                {
+                    let fill_exploded = retry.stats.nnz_l
+                        > factor
+                            .stats
+                            .nnz_l
+                            .saturating_mul(2)
+                            .max(factor.stats.nnz_l.saturating_add(4096))
+                        || retry.stats.num_delayed_pivots
+                            > factor
+                                .stats
+                                .num_delayed_pivots
+                                .saturating_mul(2)
+                                .saturating_add(1024);
+                    let retry_loss = retry.stats.num_zero_pivots + retry.stats.num_static_reg;
+                    let accept = if let Some(orig_berr) = probe_berr {
+                        if fill_exploded || retry_loss > orig_loss {
+                            false
+                        } else {
+                            let retry_berr = probe_scaled_backward_error(mat, &retry, sym);
+                            retry_berr.is_finite()
+                                && (!orig_berr.is_finite()
+                                    || retry_berr <= 1e-10
+                                    || retry_berr < 0.1 * orig_berr)
+                        }
+                    } else {
+                        retry_loss < orig_loss && !fill_exploded
+                    };
+                    if accept {
+                        recycle.cached_scale.clone_from(&retry.data.scale);
+                        recycle.has_cached_scale = true;
+                        factor = retry;
+                    }
+                }
+            }
+        }
+
         // A structurally forced zero or regularization is independent
         // of the scale. Retire a reused scale only on excess rank loss
         // or a jump in delays. All future uses still recheck the values.
+        let final_stats = &factor.data.stats;
+        let final_excess = final_stats.num_zero_pivots + final_stats.num_static_reg > deficit;
         if used_cached_scale
-            && (excess_rank_loss
-                || stats.num_delayed_pivots > recycle.prev_delayed.saturating_add(16))
+            && (final_excess
+                || final_stats.num_delayed_pivots > recycle.prev_delayed.saturating_add(16))
         {
             recycle.has_cached_scale = false;
         }
-        recycle.prev_delayed = stats.num_delayed_pivots;
+        recycle.prev_delayed = final_stats.num_delayed_pivots;
         // Include guard restoration and any unsuccessful search.
         factor.data.stats.factor_ms = t0.elapsed().as_secs_f64() * 1e3;
         return Ok(factor);
+    }
+}
+
+fn factor_max_diag_growth(factor: &NumericFactor) -> f64 {
+    let mut peak = 0.0_f64;
+    for panel in factor.panels() {
+        for &d in panel.d {
+            let a = d.abs();
+            if !a.is_finite() {
+                return f64::INFINITY;
+            }
+            if a > peak {
+                peak = a;
+            }
+        }
+        for &s in panel.sub {
+            let a = s.abs();
+            if !a.is_finite() {
+                return f64::INFINITY;
+            }
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    peak
+}
+
+#[inline]
+fn safe_scaled_entry(v: f64, si: f64, sj: f64) -> f64 {
+    let first = v * si;
+    if first.is_normal() || v == 0.0 {
+        first * sj
+    } else if (si < 1.0) != (sj < 1.0) {
+        v * (si * sj)
+    } else {
+        first * sj
+    }
+}
+
+fn probe_scaled_backward_error(
+    mat: &SymCscMatrix,
+    factor: &NumericFactor,
+    sym: &SymbolicAnalysis,
+) -> f64 {
+    let n = mat.n;
+    if n == 0 {
+        return 0.0;
+    }
+    let scale = &factor.data.scale;
+    let perm = &sym.perm;
+    let mut c = vec![0.0_f64; n];
+    let mut row_sum = vec![0.0_f64; n];
+    for j in 0..n {
+        let zj = if j & 1 == 0 { 1.0 } else { -0.75 };
+        let sj = scale[perm[j]];
+        for p in sym.perm_col_ptr[j]..sym.perm_col_ptr[j + 1] {
+            let i = sym.perm_row_idx[p];
+            let v = safe_scaled_entry(mat.values[sym.perm_val_map[p]], scale[perm[i]], sj);
+            let a = v.abs();
+            if !a.is_finite() {
+                return f64::INFINITY;
+            }
+            c[i] += v * zj;
+            row_sum[i] += a;
+            if i != j {
+                let zi = if i & 1 == 0 { 1.0 } else { -0.75 };
+                c[j] += v * zi;
+                row_sum[j] += a;
+            }
+        }
+    }
+    let mut b_inf = 0.0_f64;
+    let mut c_inf = 0.0_f64;
+    for k in 0..n {
+        b_inf = b_inf.max(row_sum[k]);
+        c_inf = c_inf.max(c[k].abs());
+    }
+    let mut z = c.clone();
+    let max_front = factor.stats.max_front_size.max(1);
+    let mut front_buf = vec![0.0_f64; max_front];
+    crate::numeric::solve::solve_permuted_in_place(factor, &mut z, &mut front_buf);
+    let mut z_inf = 0.0_f64;
+    for &zk in &z {
+        if !zk.is_finite() {
+            return f64::INFINITY;
+        }
+        z_inf = z_inf.max(zk.abs());
+    }
+    let mut bz = vec![0.0_f64; n];
+    for j in 0..n {
+        let zj = z[j];
+        let sj = scale[perm[j]];
+        for p in sym.perm_col_ptr[j]..sym.perm_col_ptr[j + 1] {
+            let i = sym.perm_row_idx[p];
+            let v = safe_scaled_entry(mat.values[sym.perm_val_map[p]], scale[perm[i]], sj);
+            bz[i] += v * zj;
+            if i != j {
+                bz[j] += v * z[i];
+            }
+        }
+    }
+    let mut r_inf = 0.0_f64;
+    for k in 0..n {
+        let r = (bz[k] - c[k]).abs();
+        if !r.is_finite() {
+            return f64::INFINITY;
+        }
+        r_inf = r_inf.max(r);
+    }
+    let denom = b_inf * z_inf + c_inf;
+    if denom == 0.0 {
+        if r_inf == 0.0 { 0.0 } else { f64::INFINITY }
+    } else {
+        r_inf / denom
     }
 }
 
@@ -1701,6 +1914,7 @@ fn factor_validated(
     let mut scale = if let Some(scale) = corrected_scale {
         recycle.cached_scale.clone_from(&scale);
         recycle.has_cached_scale = true;
+        recycle.scale_coverage.ordinary_only = false;
         scale
     } else if opts.scaling {
         if recycle.has_cached_scale
@@ -1747,6 +1961,7 @@ fn factor_validated(
                 if let Some(next) = mat.matched_scale(d.nullity_bound(), Some(&scale)) {
                     scale = next;
                     recycle.cached_scale.clone_from(&scale);
+                    recycle.scale_coverage.ordinary_only = false;
                     used_cached_scale = false;
                 }
             }
@@ -1754,20 +1969,6 @@ fn factor_validated(
         }
     }
     let mut rank = rank.as_mut();
-    let threshold =
-        crate::matrix::balance::pivot_threshold(opts, &scale, &mat.col_ptr, &mat.row_idx, |p| {
-            mat.values[p]
-        });
-    let guarded;
-    let opts = if threshold > opts.pivot_threshold {
-        guarded = SolverOptions {
-            pivot_threshold: threshold,
-            ..opts.clone()
-        };
-        &guarded
-    } else {
-        opts
-    };
     let eq_ms = t_eq0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
 
     // O(nnz) fused scaling + scatter into reusable permuted CSC value buffer.
@@ -1822,6 +2023,7 @@ fn factor_validated(
             NumericFactor {
                 factor_id: next_factor_id(),
                 analysis_id: sym.id,
+                effective_u: opts.pivot_threshold,
                 data: NumericFactorData {
                     n,
                     scale,
@@ -2149,6 +2351,7 @@ fn factor_validated(
         NumericFactor {
             factor_id: next_factor_id(),
             analysis_id: sym.id,
+            effective_u: opts.pivot_threshold,
             data: NumericFactorData {
                 n,
                 scale,

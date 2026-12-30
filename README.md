@@ -6,9 +6,11 @@ Native HSL computes sparse `LDL^T` factorizations of symmetric indefinite matric
 
 ## Local 2.0.0-alpha.1
 
-This development version adds [selected inversion](#selected-inversion), native [complex symmetric and Hermitian factors](src/complex/) for Rust and AArch64 NEON kernels. The MA27 and MA57 entry points and the existing C layouts are unchanged. The [alpha notes](docs/ALPHA.md) cover numerical limits, source compatibility and paired measurements against 1.0.1.
+The initial alpha's [two-thread SuiteSparse comparison](docs/ALPHA.md#paired-measurements) against 1.0.1 shows a 1.22x geometric mean speedup for analysis, factorization and one solve on a Ryzen 7 9800X3D. Total time falls on 23 of 24 matrices. Factorization alone is faster on 14 and slower on 10. On one thread, repeated refactorization and solves average a 1.70x speedup over nine KKT sequences of order 384, 1,536 and 6,144.
 
-Against 1.0.1, the [two-thread comparison](docs/ALPHA.md#paired-measurements) measured a 1.22x geometric mean speedup for analysis, factorization and one solve. The alpha was faster on 23 of 24 matrices. Repeated refactorization and solves were 1.70x faster across nine single-thread KKT sequences. Both comparisons ran on a shared Ryzen 7 9800X3D.
+Automatic ordering uses the first numerical values to pair strongly coupled zero-diagonal rows when analysis has only the sparsity pattern. This applies to Rust, the C handle and its Python, SciPy, Julia and MadNLP adapters, and to MA27 and MA57 callers including IPOPT and CasADi. Explicit orderings stay fixed.
+
+[Selected inversion](#selected-inversion) is available in Rust, C, Python and SciPy. The experimental [complex symmetric and Hermitian solver](src/complex/) is Rust-only. Its FP64 numeric kernels are unblocked and single-threaded. The real solver also includes AArch64 NEON kernels.
 
 ## Quickstart
 
@@ -86,7 +88,7 @@ After a real factorization, `inv_diag()` returns the inverse diagonal in origina
 | Python | `solver.inv_diag()` | `solver.selected_inv()` returns lower CSC arrays `(col_ptr, row_idx, values)` |
 | SciPy | `lu.inv_diag()` | `lu.selected_inv()` returns a CSC matrix with both triangles and explicit zeros |
 
-All indices are zero-based. Query again after each refactor because the numeric pattern can change. Each call computes the requested subset using the current factors. A mixed-precision handle upgrades to FP64 on the first inverse request, including a C size query. Singular or statically perturbed factors are rejected. The [selected inversion example](examples/selected_inverse.rs) checks every returned value against blocked identity solves.
+All indices are zero-based. Query again after each refactor because the numeric pattern can change. Each call computes the requested subset using the current factors. The first inverse request, including a C size query, replaces mixed-precision factors or factors built below a pivot threshold of 0.01 with FP64 factors at a threshold of at least 0.01. Later solves use the replacement. The next refactor uses the caller's original options. Singular or statically perturbed factors are rejected. The [selected inversion example](examples/selected_inverse.rs) checks every returned value against blocked identity solves.
 
 The [spatial covariance example](examples/grid_covariance.py) constrains a field on a periodic grid to have zero mean. It compares all returned entries to an independent Fourier calculation before and after a change to the grid weights. With `NATIVE_HSL_LIB` pointing to the release library, run `uv run --no-project python -S examples/grid_covariance.py --side 32 --threads 2`. It only needs standard Python and the shared library.
 
@@ -122,7 +124,7 @@ flowchart TD
 | [Kernels](src/kernel/) | Pivot selection and Schur updates with AVX-512, AVX2, AArch64 NEON or scalar kernels |
 | [Numeric](src/numeric/) | Factorization, delayed pivots, batched solves and refinement |
 | [Selected inversion](src/numeric/selected.rs) | Reverse numeric tree traversal for real inverse subsets |
-| [Complex](src/complex/) | FP64 symmetric `LDL^T` and Hermitian `LDL^H` factors and solves |
+| [Complex](src/complex/) | Experimental unblocked FP64 symmetric `LDL^T` and Hermitian `LDL^H` factors and solves |
 | [Parallel](src/parallel/) | Assembly tree scheduling and parallel updates within a front |
 | [C ABI](src/ffi/) | Solver handles, error reporting and statistics |
 | [CoinHSL](crates/native-hsl-coinhsl/) | Fortran entry points for MA27 and MA57 |

@@ -12,6 +12,8 @@ pub struct SymbolicAnalysis {
     pub(crate) id: u64,
     pub(crate) data: SymbolicData,
     pub(crate) deficiency: Option<Deficiency>,
+    // Structural storage and front bounds retained only for an eligible pattern-only Auto trial.
+    pub(super) pending_matching: Option<(usize, usize)>,
 }
 
 /// Read-only symbolic layout. The postorder, CSC maps and subtree ownership
@@ -84,6 +86,7 @@ impl SymbolicAnalysis {
         Self {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             deficiency,
+            pending_matching: None,
             data,
         }
     }

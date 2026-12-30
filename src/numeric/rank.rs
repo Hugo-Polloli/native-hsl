@@ -115,9 +115,13 @@ impl RankGuard {
     /// even a finite compatible RHS could overflow or round to zero.
     /// A false return discards the factor and changes one retry setting.
     pub(super) fn finish(&mut self, f: &mut NumericFactor) -> Result<bool, SolverError> {
-        if let Err(e) = self.bounds.check() {
+        if self.bounds.check().is_err() {
             if self.threshold == 0.5 {
-                return Err(e);
+                // Both attempts contradicted a proven structural bound. Never
+                // expose the rejected factor or its unreliable inertia.
+                return Err(SolverError::SingularMatrix {
+                    zero_pivots: self.nullity,
+                });
             }
             self.threshold = 0.5;
             return Ok(false);

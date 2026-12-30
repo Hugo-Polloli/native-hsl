@@ -725,7 +725,7 @@ fn disconnected_singular_blocks_keep_separate_nullity_bounds() {
                         // The numerical zero test can be disabled. Rejecting a
                         // contradictory factor is then a valid outcome.
                         if small_pivot_tol == 0.
-                            && matches!(result, Err(SolverError::NumericFailure(_)))
+                            && matches!(result, Err(SolverError::SingularMatrix { zero_pivots: 2 }))
                         {
                             break;
                         }
@@ -2667,6 +2667,144 @@ fn nonzero_diagonal_pair_handles_subnormal_and_maximal_scales() {
                 s.selected_inv(),
                 Err(SolverError::NumericFailure(_))
             ));
+        }
+    }
+}
+
+#[test]
+fn moderate_spread_weak_saddle_honors_user_threshold_across_cached_and_fresh_refactors() {
+    // 10-row system with >= 75% weak/zero diagonals and a 14-bit scale spread
+    // across blocks. Block (0, 1) has diagonal 0.05 against off-diagonal 1.0,
+    // so u = 0.01 accepts a 1x1 pivot whereas a silent bump to u = 0.2 forces a 2x2 pivot.
+    let base = matrix(10, |i, j| match (i, j) {
+        (0, 0) => Some(0.05),
+        (1, 0) => Some(1.0),
+        (1, 1) => Some(0.0),
+        (2, 2) | (4, 4) | (6, 6) | (8, 8) => Some(1e-6),
+        (3, 2) | (5, 4) | (7, 6) | (9, 8) => Some(1.0),
+        (3, 3) | (5, 5) | (7, 7) => Some(0.0),
+        (9, 9) => Some(1.0),
+        _ => None,
+    });
+    let mut scales = [1.0; 10];
+    scales[8] = 1.0 / 16384.0;
+    scales[9] = 1.0 / 16384.0;
+    let scaled_mat = |factor: f64| {
+        let mut a = base.clone();
+        for j in 0..a.n {
+            for p in a.col_ptr[j]..a.col_ptr[j + 1] {
+                let i = a.row_idx[p];
+                a.values[p] *= scales[i] * scales[j] * (1.0 + factor * ((p % 5) as f64 - 2.0));
+            }
+        }
+        a
+    };
+    let opts = SolverOptions {
+        num_threads: 1,
+        ordering: OrderingStrategy::Natural,
+        nemin: 1,
+        pivot_threshold: 0.01,
+        scaling: true,
+        max_ir_steps: 0,
+        ..Default::default()
+    };
+    let a0 = scaled_mat(0.0);
+    let mut cached = NativeHslSolver::new(opts.clone());
+    cached.factor(&a0).unwrap();
+    for eps in [0.0, 1e-3, 0.05, 0.1] {
+        let a = scaled_mat(eps);
+        let st_cached = cached.refactor_values(&a.values).unwrap().clone();
+        let mut fresh = NativeHslSolver::new(opts.clone());
+        let st_fresh = fresh.factor(&a).unwrap().clone();
+        // Leading block (0, 1) stays 1x1 under u = 0.01 (4 trailing 2x2 pairs only).
+        assert_eq!(
+            st_cached.num_2x2_pivots, 4,
+            "eps={eps} cached={st_cached:?}"
+        );
+        assert_eq!(st_fresh.num_2x2_pivots, 4, "eps={eps} fresh={st_fresh:?}");
+        assert_eq!(st_cached.num_delayed_pivots, st_fresh.num_delayed_pivots);
+        assert_eq!(st_cached.inertia, st_fresh.inertia);
+        for (&sc, &sf) in cached
+            .numeric()
+            .unwrap()
+            .scale
+            .iter()
+            .zip(&fresh.numeric().unwrap().scale)
+        {
+            let ratio = sc / sf;
+            assert!(
+                (0.5..=2.0).contains(&ratio),
+                "eps={eps} cached scale {sc} diverged from fresh scale {sf}"
+            );
+        }
+        let rhs: Vec<_> = (0..a.n)
+            .map(|k| ((k % 3) as f64 + 1.0) * scales[k])
+            .collect();
+        let xc = cached.solve(&rhs).unwrap();
+        let xf = fresh.solve(&rhs).unwrap();
+        for k in 0..a.n {
+            assert!((xc[k] - xf[k]).abs() <= 1e-12 * xf[k].abs().max(1.0));
+        }
+    }
+}
+
+#[test]
+fn selected_inversion_upgrades_tiny_pivot_threshold_for_accuracy() {
+    // Accepting the 1e-7 leading pivot at u = 1e-8 creates a 1e7 multiplier in L
+    // and loses ~7 digits in the plain block Takahashi recurrence. Upgrading to
+    // u >= 0.01 before inverting recovers full accuracy on both inv_diag and selected_inv.
+    let a = matrix(6, |i, j| match (i, j) {
+        (0, 0) => Some(1e-7),
+        (1, 0) => Some(1.0),
+        (1, 1) => Some(1.0),
+        (2, 1) => Some(0.5),
+        (2, 2) => Some(1e-7),
+        (3, 2) => Some(1.0),
+        (3, 3) => Some(-1.0),
+        (4, 3) => Some(0.5),
+        (4, 4) => Some(1e-7),
+        (5, 4) => Some(1.0),
+        (5, 5) => Some(2.0),
+        _ => None,
+    });
+    let exact = oracle(&a);
+    for scaling in [false, true] {
+        let mut s = NativeHslSolver::new(SolverOptions {
+            num_threads: 1,
+            ordering: OrderingStrategy::Natural,
+            nemin: 1,
+            pivot_threshold: 1e-8,
+            scaling,
+            max_ir_steps: 0,
+            ..Default::default()
+        });
+        let st = s.factor(&a).unwrap();
+        assert_eq!(st.inertia.zero, 0);
+        // The factor pass itself honors u = 1e-8 (no 2x2 pivots needed on 1e-7 diagonals).
+        assert_eq!(st.num_2x2_pivots, 0, "scaling={scaling}");
+        let diag = s.inv_diag().unwrap();
+        let nnz_after_diag = s.stats().unwrap().nnz_l;
+        let z = s.selected_inv().unwrap();
+        assert_eq!(z.values.len(), nnz_after_diag);
+        assert_eq!(z.values.len(), s.stats().unwrap().nnz_l);
+        assert!(s.stats().unwrap().num_2x2_pivots > 0, "scaling={scaling}");
+        for j in 0..a.n {
+            assert!(
+                (diag[j] - exact[j][j]).abs() < 1e-12,
+                "scaling={scaling} diag[{j}] got {} expected {}",
+                diag[j],
+                exact[j][j]
+            );
+            assert_eq!(diag[j], z.values[z.col_ptr[j]]);
+            for p in z.col_ptr[j]..z.col_ptr[j + 1] {
+                let i = z.row_idx[p];
+                assert!(
+                    (z.values[p] - exact[i][j]).abs() < 1e-12,
+                    "scaling={scaling} ({i},{j}) got {} expected {}",
+                    z.values[p],
+                    exact[i][j]
+                );
+            }
         }
     }
 }
