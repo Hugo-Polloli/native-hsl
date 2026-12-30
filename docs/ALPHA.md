@@ -376,11 +376,11 @@ On a Ryzen 7 9800X3D, three paired release runs pinned to one logical CPU gave t
 
 | SuiteSparse input | Largest front | Scalar (ms) | Blocked (ms) | Ratio | Backward error |
 |---|---:|---:|---:|---:|---:|
-| Bai/mhd1280b | 24 | 1.67 | 1.57 | 1.07x | 1.42e-25 |
-| Bai/qc2534 | 271 | 440.65 | 103.90 | 4.24x | 1.36e-16 |
-| Cote/mplate | 1,122 | 5,811.27 | 933.82 | 6.22x | 1.92e-22 |
+| Bai/mhd1280b | 24 | 1.98 | 1.74 | 1.14x | 1.42e-25 |
+| Bai/qc2534 | 271 | 637.64 | 127.12 | 5.02x | 1.36e-16 |
+| Cote/mplate | 1,122 | 9,059.20 | 1,248.97 | 7.25x | 1.28e-22 |
 
-The sum of these medians falls from 6.25 s to 1.04 s. The largest front in mhd1280b stays below the blocking threshold. Both solvers report six zero pivots for Oberwolfach/windscreen, so it has no successful solve time.
+The sum of these medians falls from 9.70 s to 1.38 s. The largest front in mhd1280b stays below the blocking threshold. A suspected numerical rank loss beyond the structural bound triggers an entrywise scalar check. Both solvers report six zero pivots for Oberwolfach/windscreen, so it has no successful solve time.
 
 ```sh
 cargo run --release --example complex_bench -- mhd1280b.mtx qc2534.mtx mplate.mtx

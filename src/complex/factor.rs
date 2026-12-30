@@ -472,13 +472,43 @@ impl Stability {
         // Adjacent right-hand sides share a traversal of L. A completed
         // subtree with an all-zero separator makes no contribution.
         const LANES: usize = 8;
-        let mut scratch = workspace(self.local.len().saturating_mul(LANES))?;
-        let (z, _) = scratch.as_chunks_mut::<LANES>();
         let candidates: Vec<_> = rows[k..end]
             .iter()
             .copied()
             .filter(|&r| self.tol[r] > self.local[r])
             .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = if candidates.len() == 1 {
+            None
+        } else {
+            workspace(self.local.len().saturating_mul(LANES)).ok()
+        };
+        let Some(scratch) = scratch.as_mut() else {
+            let mut z = workspace(self.local.len())?;
+            for &r in &candidates {
+                z.fill(C::ZERO);
+                z[r] = C::ONE;
+                backward::<H>(panel, rows, k, &mut z);
+                for f in fronts.iter().rev() {
+                    if f.rows[f.nelim..].iter().any(|&i| z[i] != C::ZERO) {
+                        backward::<H>(&f.panel, &f.rows, f.nelim, &mut z);
+                    }
+                }
+                let v = z
+                    .iter()
+                    .zip(&self.local)
+                    .filter(|(zi, _)| **zi != C::ZERO)
+                    .map(|(zi, e)| (zi.norm() * e.sqrt()).powi(2))
+                    .sum::<f64>();
+                if v.is_finite() {
+                    self.tol[r] = v.max(self.local[r]);
+                }
+            }
+            return Ok(());
+        };
+        let (z, _) = scratch.as_chunks_mut::<LANES>();
         for batch in candidates.chunks(LANES) {
             z.fill([C::ZERO; LANES]);
             for (lane, &r) in batch.iter().enumerate() {
@@ -647,6 +677,7 @@ pub(super) fn factor<const H: bool>(
     let deficit = deficiency.map_or(0, Deficiency::nullity_bound);
     let mut corrected = None;
     let mut retried_threshold = false;
+    let mut panel = Panel::default();
     loop {
         let (scale, stability, searched) =
             equilibrate::<H>(s, values, opts, corrected.take(), deficit)?;
@@ -660,7 +691,9 @@ pub(super) fn factor<const H: bool>(
         } else {
             opts
         };
-        match factor_scaled::<H>(s, values, step_opts, &scale, stability, deficiency) {
+        match factor_scaled::<H>(
+            s, values, step_opts, &scale, stability, deficiency, &mut panel,
+        ) {
             Ok((stats, fronts)) => {
                 return Ok(Factor {
                     stats,
@@ -668,6 +701,16 @@ pub(super) fn factor<const H: bool>(
                     scale,
                     values: values.to_vec(),
                 });
+            }
+            // A panel bounds each incident product by row maxima. This
+            // can charge rounding error on a large entry that a pivot
+            // never touches. Confirm numerical rank loss with the entrywise
+            // scalar bounds before changing the scale or rejecting a pivot.
+            Err(SolverError::SingularMatrix { zero_pivots })
+                if panel.used && zero_pivots > deficit && opts.small_pivot_tol > 0. =>
+            {
+                panel = Panel::scalar_only();
+                continue;
             }
             Err(e @ SolverError::SingularMatrix { zero_pivots })
                 if opts.scaling && opts.small_pivot_tol > 0. && zero_pivots > deficit =>
@@ -705,6 +748,7 @@ fn factor_scaled<const H: bool>(
     scale: &[f64],
     mut stability: Stability,
     deficiency: Option<&Deficiency>,
+    panel: &mut Panel,
 ) -> Result<(ComplexStats, Vec<Front>), SolverError> {
     let sym = &s.symbolic;
     let n = sym.n;
@@ -721,7 +765,6 @@ fn factor_scaled<const H: bool>(
     let mut fronts: Vec<Front> = Vec::with_capacity(ns);
     let mut position = vec![0; n];
     let mut saved = Vec::new();
-    let mut panel = Panel::default();
 
     for node in 0..ns {
         let start = sym.sn_ptr[node];
@@ -787,7 +830,7 @@ fn factor_scaled<const H: bool>(
         let mut blocks = Vec::with_capacity(eligible);
         let mut k = 0;
         saved.resize(m, [C::ZERO; 2]);
-        panel.start(&f, &rows, eligible, n)?;
+        panel.begin(&f, &rows, 0, eligible, n)?;
         while k < eligible {
             // Inside a panel the leading column is current down to the
             // last separator. A rejected pivot needs the whole front:
@@ -802,7 +845,7 @@ fn factor_scaled<const H: bool>(
             } else {
                 if panel.width() != 0 {
                     panel.finish::<H>(&mut f, &rows)?;
-                    panel.begin(m, k, eligible)?;
+                    panel.begin(&f, &rows, k, eligible, n)?;
                 }
                 let pick = |tol: &[f64]| choose::<H>(&f, &rows, k, eligible, threshold, tol, root);
                 let mut candidate = pick(&stability.tol)?;
@@ -839,7 +882,7 @@ fn factor_scaled<const H: bool>(
                 &mut saved,
                 &rows,
                 &mut stability,
-                &mut panel,
+                panel,
             )?;
             if let Some(inertia) = stats.inertia.as_mut() {
                 block.count(inertia);

@@ -88,6 +88,9 @@ pub(super) struct Panel {
     c: Vec<f64>,
     pairs: u64,
     peak: Vec<f64>,
+    refreshed: usize,
+    pub(super) used: bool,
+    scalar_only: bool,
 }
 
 fn resize(v: &mut Vec<f64>, n: usize) -> Result<(), SolverError> {
@@ -98,45 +101,59 @@ fn resize(v: &mut Vec<f64>, n: usize) -> Result<(), SolverError> {
 }
 
 impl Panel {
-    // Track an upper bound on the magnitude of the current entries in
-    // each row. This bounds subtraction error even when a later pivot
-    // cancels the last significant digits of a large entry.
-    pub(super) fn start(
-        &mut self,
-        f: &[C],
-        rows: &[usize],
-        eligible: usize,
-        n: usize,
-    ) -> Result<(), SolverError> {
-        let m = rows.len();
-        if m >= 40 && eligible >= 2 {
-            resize(&mut self.peak, n)?;
-            for &r in rows {
-                self.peak[r] = 0.;
-            }
-            for (j, &r) in rows.iter().enumerate() {
-                let mut peak = self.peak[r];
-                for (&z, &i) in f[at(m, j, j)..].iter().zip(&rows[j..]) {
-                    let a = z.maxabs();
-                    peak = peak.max(a);
-                    self.peak[i] = self.peak[i].max(a);
-                }
-                self.peak[r] = peak;
-            }
+    pub(super) fn scalar_only() -> Self {
+        Self {
+            scalar_only: true,
+            ..Self::default()
         }
-        self.begin(m, 0, eligible)
+    }
+
+    // Rebase the subtraction bound on materialized entries at most once
+    // per panel width. A sequence of cancelling updates must not inflate
+    // the bound on every subsequent pivot for the rest of the front.
+    fn refresh(&mut self, f: &[C], rows: &[usize], k: usize) {
+        let m = rows.len();
+        for &r in &rows[k..] {
+            self.peak[r] = 0.;
+        }
+        for j in k..m {
+            let r = rows[j];
+            let mut peak = self.peak[r];
+            for (&z, &i) in f[at(m, j, j)..].iter().zip(&rows[j..]) {
+                let a = z.maxabs();
+                peak = peak.max(a);
+                self.peak[i] = self.peak[i].max(a);
+            }
+            self.peak[r] = peak;
+        }
+        self.refreshed = k;
     }
 
     pub(super) fn width(&self) -> usize {
         self.count
     }
 
-    pub(super) fn begin(&mut self, m: usize, k: usize, eligible: usize) -> Result<(), SolverError> {
+    pub(super) fn begin(
+        &mut self,
+        f: &[C],
+        rows: &[usize],
+        k: usize,
+        eligible: usize,
+        size: usize,
+    ) -> Result<(), SolverError> {
+        let m = rows.len();
         self.end = m;
         self.count = 0;
         self.pairs = 0;
-        if m - k < 40 || eligible - k < 2 {
+        if self.scalar_only || m - k < 40 || eligible - k < 2 {
             return Ok(());
+        }
+        self.used = true;
+        if k == 0 {
+            resize(&mut self.peak, size)?;
+        }
+        if k == 0 || k >= self.refreshed + WIDTH {
+            self.refresh(f, rows, k);
         }
         self.end = (k + WIDTH).min(eligible);
         let n = m - self.end;
@@ -286,6 +303,7 @@ impl Panel {
             }
         }
         self.count = 0;
+        self.pairs = 0;
         Ok(())
     }
 }

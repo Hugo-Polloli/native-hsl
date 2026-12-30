@@ -37,6 +37,66 @@ impl Rng {
     }
 }
 
+#[test]
+fn cancelled_and_untouched_entries_preserve_rank() {
+    // All three arrowheads have a nonzero final Schur complement. Explicit
+    // zeros keep the dense pattern without introducing artificial couplings.
+    for (n, pairs, diag, tail, scale) in [
+        (150, 1, 0.01, 3e-11, true),
+        (129, 64, 0.05, 1e-10, true),
+        (300, 0, 1.0, 1e-13, false),
+    ] {
+        let a = build_csc(n, |i, j| {
+            let v = if pairs == 0 {
+                match (n - 1 - i, n - 1 - j) {
+                    (0, 0) => 2. / tail,
+                    (0, 1) => 1.,
+                    (1, 1) => tail,
+                    (1, _) => 1e-20,
+                    _ if i == j => 1.,
+                    _ => 0.,
+                }
+            } else if i == n - 1 {
+                if j == i {
+                    tail
+                } else if j < 2 * pairs {
+                    1.
+                } else {
+                    1e-10
+                }
+            } else if i != j {
+                0.
+            } else if j >= 2 * pairs {
+                1.
+            } else if j % 2 == 0 {
+                diag
+            } else {
+                -diag
+            };
+            Some(C::from(v))
+        });
+        for kind in [Symmetric, Hermitian] {
+            let opts = SolverOptions {
+                ordering: OrderingStrategy::Natural,
+                scaling: scale,
+                ..Default::default()
+            };
+            let mut solver = ComplexSolver::new(kind, opts).unwrap();
+            solver
+                .factor(&a)
+                .unwrap_or_else(|e| panic!("n={n} {kind:?}: {e:?}"));
+            if kind == Hermitian {
+                let inertia = solver.stats().unwrap().inertia.unwrap();
+                assert_eq!(
+                    (inertia.positive, inertia.negative, inertia.zero),
+                    (n - pairs, pairs, 0)
+                );
+            }
+            verify_solve(&solver, &a, kind, 1, 123, 1e-12, 1e-11, None, "arrowhead");
+        }
+    }
+}
+
 #[inline]
 fn star(kind: Kind, z: C) -> C {
     match kind {
