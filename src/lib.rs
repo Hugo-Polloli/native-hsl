@@ -870,7 +870,9 @@ impl NativeHslSolver {
         }
         if let Some(ga) = grad_a_vals.as_ref() {
             let xv = x.ok_or_else(|| {
-                SolverError::InvalidMatrix("backward requires x when grad_a_vals is requested".into())
+                SolverError::InvalidMatrix(
+                    "backward requires x when grad_a_vals is requested".into(),
+                )
             })?;
             if xv.len() != n || ga.len() != nnz {
                 return Err(SolverError::InvalidDimensions(

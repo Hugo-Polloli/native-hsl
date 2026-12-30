@@ -1276,12 +1276,18 @@ pub unsafe extern "C" fn native_hsl_backward(
         let t0 = Instant::now();
         let (steps, error) = with_thread_solve_ws(|(ws, out)| -> FfiResult<_> {
             out.try_reserve_exact(n_usize.saturating_sub(out.len()))
-                .map_err(|_| err_oom(format!("failed to allocate adjoint buffer of len {n_usize}")))?;
+                .map_err(|_| {
+                    err_oom(format!(
+                        "failed to allocate adjoint buffer of len {n_usize}"
+                    ))
+                })?;
             out.resize(n_usize, 0.0);
             let mut ga_buf = Vec::new();
             if !grad_a_vals.is_null() && nnz_usize > 0 {
                 ga_buf.try_reserve_exact(nnz_usize).map_err(|_| {
-                    err_oom(format!("failed to allocate grad_a buffer of len {nnz_usize}"))
+                    err_oom(format!(
+                        "failed to allocate grad_a buffer of len {nnz_usize}"
+                    ))
                 })?;
                 ga_buf.resize(nnz_usize, 0.0);
             }

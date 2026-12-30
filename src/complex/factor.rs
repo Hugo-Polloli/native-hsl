@@ -140,6 +140,174 @@ pub(super) struct Factor {
     pub(super) fronts: Vec<Front>,
     pub(super) scale: Vec<f64>,
     values: Vec<C>,
+    comp: Vec<usize>,
+    num_comps: usize,
+    eq_row_norm: Vec<ScaledMag>,
+    row_deg: Vec<usize>,
+}
+
+/// Exact nonnegative `(mantissa, exponent)` magnitude (`m * 2^e`, with `m == 0` or `m in [1, 2)`)
+/// used to evaluate equilibrated row-normwise bounds without overflow or underflow.
+#[derive(Clone, Copy, Default)]
+struct ScaledMag {
+    m: f64,
+    e: i32,
+}
+
+impl ScaledMag {
+    const ZERO: Self = Self { m: 0.0, e: 0 };
+
+    #[inline]
+    fn from_pos(v: f64) -> Self {
+        if v == 0.0 {
+            return Self::ZERO;
+        }
+        let e = exponent(v);
+        let m = if e >= 1022 {
+            (v * 0.25) * power_of_two(2 - e)
+        } else if e >= -1021 {
+            v * power_of_two(-e)
+        } else {
+            (v * power_of_two(512)) * power_of_two(-e - 512)
+        };
+        Self { m, e }
+    }
+
+    #[inline]
+    fn shift(self, delta_e: i32) -> Self {
+        if self.m == 0.0 {
+            Self::ZERO
+        } else {
+            Self {
+                m: self.m,
+                e: self.e + delta_e,
+            }
+        }
+    }
+
+    #[inline]
+    fn add(self, other: Self) -> Self {
+        if other.m == 0.0 {
+            return self;
+        }
+        if self.m == 0.0 {
+            return other;
+        }
+        let (hi, lo) = if self.e >= other.e {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let diff = lo.e - hi.e;
+        let sum = if diff < -60 {
+            hi.m
+        } else {
+            hi.m + lo.m * power_of_two(diff)
+        };
+        let de = exponent(sum);
+        Self {
+            m: sum * power_of_two(-de),
+            e: hi.e + de,
+        }
+    }
+
+    #[inline]
+    fn mul(self, other: Self) -> Self {
+        if self.m == 0.0 || other.m == 0.0 {
+            return Self::ZERO;
+        }
+        let prod = self.m * other.m;
+        let de = exponent(prod);
+        Self {
+            m: prod * power_of_two(-de),
+            e: self.e + other.e + de,
+        }
+    }
+
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        if other.m == 0.0 {
+            self
+        } else if self.m == 0.0 || other.e > self.e || (other.e == self.e && other.m > self.m) {
+            other
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    fn ratio(self, denom: Self) -> f64 {
+        if self.m == 0.0 {
+            return 0.0;
+        }
+        if denom.m == 0.0 {
+            return f64::INFINITY;
+        }
+        let de = self.e - denom.e;
+        let q = self.m / denom.m;
+        if de > 1020 {
+            f64::INFINITY
+        } else if de < -1074 {
+            0.0
+        } else {
+            q * power_of_two(de)
+        }
+    }
+}
+
+fn build_row_metadata(
+    s: &Analysis,
+    values: &[C],
+    scale: &[f64],
+) -> (Vec<usize>, usize, Vec<ScaledMag>, Vec<usize>) {
+    let n = s.symbolic.n;
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    let mut eq_row_norm = vec![ScaledMag::ZERO; n];
+    let mut row_deg = vec![0usize; n];
+    for j in 0..n {
+        let esj = exponent(scale[j]);
+        for p in s.col_ptr[j]..s.col_ptr[j + 1] {
+            let z = values[p];
+            if z == C::ZERO {
+                continue;
+            }
+            let i = s.row_idx[p];
+            let mag = ScaledMag::from_pos(z.maxabs()).shift(exponent(scale[i]) + esj);
+            eq_row_norm[i] = eq_row_norm[i].add(mag);
+            row_deg[i] += 1;
+            if i != j {
+                eq_row_norm[j] = eq_row_norm[j].add(mag);
+                row_deg[j] += 1;
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut comp = vec![0usize; n];
+    let mut root_id = vec![usize::MAX; n];
+    let mut num_comps = 0usize;
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        let id = root_id[r];
+        if id == usize::MAX {
+            root_id[r] = num_comps;
+            comp[i] = num_comps;
+            num_comps += 1;
+        } else {
+            comp[i] = id;
+        }
+    }
+    (comp, num_comps, eq_row_norm, row_deg)
 }
 
 fn workspace(size: usize) -> Result<Vec<C>, SolverError> {
@@ -695,11 +863,16 @@ pub(super) fn factor<const H: bool>(
             s, values, step_opts, &scale, stability, deficiency, &mut panel,
         ) {
             Ok((stats, fronts)) => {
+                let (comp, num_comps, eq_row_norm, row_deg) = build_row_metadata(s, values, &scale);
                 return Ok(Factor {
                     stats,
                     fronts,
                     scale,
                     values: values.to_vec(),
+                    comp,
+                    num_comps,
+                    eq_row_norm,
+                    row_deg,
                 });
             }
             // A panel bounds each incident product by row maxima. This
@@ -974,8 +1147,70 @@ impl ScaledRow {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ResidualError {
+    comp: f64,
+    norm: f64,
+}
+
+impl ResidualError {
+    const INFINITY: Self = Self {
+        comp: f64::INFINITY,
+        norm: f64::INFINITY,
+    };
+}
+
 impl Factor {
-    fn scaled_residual<const H: bool>(&self, s: &Analysis, b: &[C], x: &[C], r: &mut [C]) -> f64 {
+    fn comp_x_max(&self, x: &[C], comp_x: &mut Vec<ScaledMag>) {
+        comp_x.clear();
+        comp_x.resize(self.num_comps, ScaledMag::ZERO);
+        for (k, &xk) in x.iter().enumerate() {
+            if xk != C::ZERO {
+                let mag = ScaledMag::from_pos(xk.maxabs()).shift(-exponent(self.scale[k]));
+                let c = self.comp[k];
+                comp_x[c] = comp_x[c].max(mag);
+            }
+        }
+    }
+
+    // Arioli-Demmel-Duff hybrid row bound: when a row's componentwise
+    // denominator `d` is negligible relative to its connected-component
+    // equilibrated normwise scale `norm_d`, evaluate `|r_i| / norm_d` instead
+    // of dividing roundoff noise by roundoff noise. Disconnected rows keep
+    // their own component max, so an underflowed decoupled equation is still
+    // rejected.
+    #[inline]
+    fn row_error(
+        &self,
+        i: usize,
+        b_i: C,
+        v_mag: ScaledMag,
+        d_mag: ScaledMag,
+        comp_x: &[ScaledMag],
+    ) -> (f64, f64) {
+        let comp_e = v_mag.ratio(d_mag);
+        let norm_term = self.eq_row_norm[i]
+            .mul(comp_x[self.comp[i]])
+            .shift(-exponent(self.scale[i]));
+        let norm_d = ScaledMag::from_pos(b_i.maxabs()).add(norm_term);
+        let norm_e = v_mag.ratio(norm_d);
+        let tau = 1000.0 * (self.row_deg[i].max(1) as f64) * f64::EPSILON;
+        let row_e = if d_mag.ratio(norm_d) <= tau {
+            norm_e
+        } else {
+            comp_e
+        };
+        (row_e, norm_e)
+    }
+
+    fn scaled_residual<const H: bool>(
+        &self,
+        s: &Analysis,
+        b: &[C],
+        x: &[C],
+        r: &mut [C],
+        comp_x: &mut Vec<ScaledMag>,
+    ) -> ResidualError {
         let mut rows = vec![ScaledRow::default(); b.len()];
         for (row, &bi) in rows.iter_mut().zip(b) {
             let (z, e) = ScaledRow::split(bi);
@@ -991,10 +1226,18 @@ impl Factor {
                 }
             }
         }
-        let mut err = 0.0_f64;
-        for (ri, row) in r.iter_mut().zip(rows) {
-            if row.bound != 0. {
-                err = err.max(row.value.maxabs() / row.bound);
+        self.comp_x_max(x, comp_x);
+        let mut err = ResidualError {
+            comp: 0.0,
+            norm: 0.0,
+        };
+        for (i, (ri, row)) in r.iter_mut().zip(rows).enumerate() {
+            if row.value != C::ZERO {
+                let v_mag = ScaledMag::from_pos(row.value.maxabs()).shift(row.exponent);
+                let d_mag = ScaledMag::from_pos(row.bound).shift(row.exponent);
+                let (row_e, norm_e) = self.row_error(i, b[i], v_mag, d_mag, comp_x);
+                err.comp = err.comp.max(row_e);
+                err.norm = err.norm.max(norm_e);
             }
             let e = row.exponent / 2;
             *ri = row
@@ -1042,8 +1285,8 @@ impl Factor {
         }
     }
 
-    // Componentwise backward error in the original coordinates. Each row
-    // uses |b_i| + sum_j |a_ij x_j| with the component max norm.
+    // Componentwise backward error in the original coordinates with a
+    // connected-component equilibrated normwise fallback on negligible rows.
     fn residual<const H: bool>(
         &self,
         s: &Analysis,
@@ -1051,9 +1294,11 @@ impl Factor {
         x: &[C],
         r: &mut [C],
         bounds: &mut [f64],
-    ) -> f64 {
+        comp_x: &mut Vec<ScaledMag>,
+        ir_tol: f64,
+    ) -> ResidualError {
         if x.iter().any(|z| !z.is_finite()) {
-            return f64::INFINITY;
+            return ResidualError::INFINITY;
         }
         r.copy_from_slice(b);
         for (d, z) in bounds.iter_mut().zip(b) {
@@ -1073,16 +1318,41 @@ impl Factor {
                 }
             }
         }
-        let mut error = 0.0_f64;
+        let mut comp_err = 0.0_f64;
+        let mut needs_fallback = false;
         for (&v, &d) in r.iter().zip(bounds.iter()) {
             if !v.is_finite() || !d.is_finite() {
-                return self.scaled_residual::<H>(s, b, x, r);
+                return self.scaled_residual::<H>(s, b, x, r, comp_x);
             }
             if v != C::ZERO {
-                error = error.max(v.maxabs() / d);
+                let ratio = v.maxabs() / d;
+                comp_err = comp_err.max(ratio);
+                if ratio > ir_tol {
+                    needs_fallback = true;
+                }
             }
         }
-        error
+        if !needs_fallback {
+            return ResidualError {
+                comp: comp_err,
+                norm: comp_err,
+            };
+        }
+        self.comp_x_max(x, comp_x);
+        let mut err = ResidualError {
+            comp: 0.0,
+            norm: 0.0,
+        };
+        for (i, (&v, &d)) in r.iter().zip(bounds.iter()).enumerate() {
+            if v != C::ZERO {
+                let v_mag = ScaledMag::from_pos(v.maxabs());
+                let d_mag = ScaledMag::from_pos(d);
+                let (row_e, norm_e) = self.row_error(i, b[i], v_mag, d_mag, comp_x);
+                err.comp = err.comp.max(row_e);
+                err.norm = err.norm.max(norm_e);
+            }
+        }
+        err
     }
 
     pub(super) fn solve<const H: bool>(
@@ -1097,15 +1367,24 @@ impl Factor {
         let mut residual = Vec::new();
         let mut bounds = Vec::new();
         let mut candidate = Vec::new();
+        let mut comp_x = Vec::new();
         for (b, x) in rhs.chunks_exact(n).zip(result.chunks_exact_mut(n)) {
             self.substitute::<H>(&s.symbolic, b, x, &mut y);
             if opts.max_ir_steps > 0 {
                 residual.resize(n, C::ZERO);
                 bounds.resize(n, 0.);
-                let mut err = self.residual::<H>(s, b, x, &mut residual, &mut bounds);
+                let mut err = self.residual::<H>(
+                    s,
+                    b,
+                    x,
+                    &mut residual,
+                    &mut bounds,
+                    &mut comp_x,
+                    opts.ir_tol,
+                );
                 for _ in 0..opts.max_ir_steps {
-                    if !err.is_finite()
-                        || err <= opts.ir_tol
+                    if !err.comp.is_finite()
+                        || err.comp <= opts.ir_tol
                         || residual.iter().any(|z| !z.is_finite())
                     {
                         break;
@@ -1115,21 +1394,33 @@ impl Factor {
                     for (t, &xj) in candidate.iter_mut().zip(x.iter()) {
                         *t += xj;
                     }
-                    let next = self.residual::<H>(s, b, &candidate, &mut residual, &mut bounds);
-                    if !next.is_finite() || next >= err {
+                    let next = self.residual::<H>(
+                        s,
+                        b,
+                        &candidate,
+                        &mut residual,
+                        &mut bounds,
+                        &mut comp_x,
+                        opts.ir_tol,
+                    );
+                    let improved = next.comp.is_finite()
+                        && (next.comp < err.comp
+                            || (err.comp > 1e-3 && next.norm < 0.5 * err.norm));
+                    if !improved {
                         break;
                     }
                     x.copy_from_slice(&candidate);
                     err = next;
                 }
-                if !err.is_finite() {
+                if !err.comp.is_finite() {
                     return Err(numerical());
                 }
                 // A finite vector can still leave a complete equation
                 // unsolved, e.g. if just one component underflowed.
-                if err > opts.ir_tol.max(1e-6) {
+                if err.comp > opts.ir_tol.max(1e-6) {
                     return Err(SolverError::NumericFailure(format!(
-                        "complex backward error after refinement is {err:e}"
+                        "complex backward error after refinement is {:e}",
+                        err.comp
                     )));
                 }
             }

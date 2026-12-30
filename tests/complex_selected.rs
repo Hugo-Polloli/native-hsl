@@ -104,7 +104,10 @@ fn verify_against_oracle(
         let range = z.col_ptr[j]..z.col_ptr[j + 1];
         let rows = &z.row_idx[range.clone()];
         assert_eq!(rows[0], j, "missing diagonal at column {j}");
-        assert!(rows.windows(2).all(|w| w[0] < w[1]), "unsorted rows in col {j}");
+        assert!(
+            rows.windows(2).all(|w| w[0] < w[1]),
+            "unsorted rows in col {j}"
+        );
         for &r in &a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]] {
             assert!(rows.binary_search(&r).is_ok(), "missing A entry ({r}, {j})");
         }
@@ -185,11 +188,8 @@ fn build_ybus(rows: usize, cols: usize) -> Matrix {
     let mut ri = Vec::new();
     let mut vals = Vec::new();
     for j in 0..n {
-        let mut col_entries: Vec<(usize, C)> = adj[j]
-            .iter()
-            .copied()
-            .filter(|&(i, _)| i >= j)
-            .collect();
+        let mut col_entries: Vec<(usize, C)> =
+            adj[j].iter().copied().filter(|&(i, _)| i >= j).collect();
         col_entries.sort_unstable_by_key(|&(i, _)| i);
         let mut k = 0;
         while k < col_entries.len() {
@@ -477,7 +477,10 @@ fn complex_ybus_large_speedup_over_repeated_rhs_solves() {
     let full_rhs_est_ms = rhs_sample_ms * (n as f64 / sample_cols as f64);
     let speedup = full_rhs_est_ms / sel_ms.max(1e-6);
 
-    assert!(max_col_err < 1e-13, "sampled column mismatch {max_col_err:e}");
+    assert!(
+        max_col_err < 1e-13,
+        "sampled column mismatch {max_col_err:e}"
+    );
     assert!(
         speedup > 5.0,
         "expected selected_inv to be much faster than n RHS solves (speedup={speedup:.1}x)"
@@ -532,7 +535,10 @@ fn complex_c_abi_selected_inv_and_solve_lifecycle() {
 
         // inv_diag
         let mut diag = vec![C::ZERO; a.n];
-        assert_eq!(native_hsl_z_inv_diag(h, n, diag.as_mut_ptr()), NATIVE_HSL_OK);
+        assert_eq!(
+            native_hsl_z_inv_diag(h, n, diag.as_mut_ptr()),
+            NATIVE_HSL_OK
+        );
         for j in 0..a.n {
             assert!((diag[j] - exact[j][j]).norm() < 1e-13);
         }
@@ -615,7 +621,10 @@ fn complex_c_abi_selected_inv_and_solve_lifecycle() {
             native_hsl_z_refactor_values(h, scaled.len() as i64, scaled.as_ptr()),
             NATIVE_HSL_OK
         );
-        assert_eq!(native_hsl_z_inv_diag(h, n, diag.as_mut_ptr()), NATIVE_HSL_OK);
+        assert_eq!(
+            native_hsl_z_inv_diag(h, n, diag.as_mut_ptr()),
+            NATIVE_HSL_OK
+        );
         for j in 0..a.n {
             assert!((diag[j] - exact[j][j] * 2.0).norm() < 1e-13);
         }
@@ -642,7 +651,10 @@ fn complex_c_abi_selected_inv_and_solve_lifecycle() {
             NATIVE_HSL_OK
         );
         let mut hdiag = vec![C::ZERO; 3];
-        assert_eq!(native_hsl_z_inv_diag(hh, 3, hdiag.as_mut_ptr()), NATIVE_HSL_OK);
+        assert_eq!(
+            native_hsl_z_inv_diag(hh, 3, hdiag.as_mut_ptr()),
+            NATIVE_HSL_OK
+        );
         let hexact = dense_inv_oracle(&hm, Hermitian);
         for j in 0..3 {
             assert_eq!(hdiag[j].im, 0.0);

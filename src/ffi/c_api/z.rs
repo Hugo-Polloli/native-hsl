@@ -230,16 +230,15 @@ pub extern "C" fn native_hsl_z_factor_csc(
                 Ok(())
             }
             Err(ref e) => {
-                // Symbolic analysis may have succeeded before numeric factorization failed.
-                state.n = mat.n;
-                state.nnz_a = mat.values.len();
-                state.analyzed = true;
+                // Clear prior analysis and numeric state so a subsequent call
+                // cannot reuse a stale pattern of a different dimension.
+                state.solver.clear_analysis();
+                state.n = 0;
+                state.nnz_a = 0;
+                state.analyzed = false;
                 state.factored = false;
-                *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) = NativeHslStats {
-                    n: usize_to_i64_sat(mat.n),
-                    nnz_a: usize_to_i64_sat(mat.values.len()),
-                    ..NativeHslStats::default()
-                };
+                *h.last_stats.write().unwrap_or_else(|e| e.into_inner()) =
+                    NativeHslStats::default();
                 Err((map_solver_error(e), e.to_string()))
             }
         }
@@ -360,10 +359,16 @@ pub extern "C" fn native_hsl_z_solve_batch(
             .solve_batch(input, nrhs_usize)
             .map_err(|e| (map_solver_error(&e), e.to_string()))?;
         let solve_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if out.len() != total {
+            return Err(err_numeric("inconsistent complex solve output length"));
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(out.as_ptr(), sol, total);
         }
-        h.last_stats.write().unwrap_or_else(|e| e.into_inner()).solve_ms = solve_ms;
+        h.last_stats
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .solve_ms = solve_ms;
         Ok(())
     })
 }
@@ -380,13 +385,17 @@ pub unsafe extern "C" fn native_hsl_z_inv_diag(
 ) -> i32 {
     ffi_guard(|| {
         if handle.is_null() || n < 0 {
-            return Err(err_args("null handle or negative n in native_hsl_z_inv_diag"));
+            return Err(err_args(
+                "null handle or negative n in native_hsl_z_inv_diag",
+            ));
         }
         let n_usize = usize::try_from(n).map_err(|_| err_args("n overflows usize"))?;
         let h = unsafe { &*handle };
         let state = h.state.read().unwrap_or_else(|e| e.into_inner());
         if !state.factored || state.n != n_usize {
-            return Err(err_args("complex inv_diag requires a factored handle of matching n"));
+            return Err(err_args(
+                "complex inv_diag requires a factored handle of matching n",
+            ));
         }
         if n_usize == 0 {
             return Ok(());
@@ -398,8 +407,11 @@ pub unsafe extern "C" fn native_hsl_z_inv_diag(
             .solver
             .inv_diag()
             .map_err(|e| (map_solver_error(&e), e.to_string()))?;
+        if diag.len() != n_usize {
+            return Err(err_numeric("inconsistent complex inv_diag length"));
+        }
         unsafe {
-            std::ptr::copy_nonoverlapping(diag.as_ptr(), out, diag.len());
+            std::ptr::copy_nonoverlapping(diag.as_ptr(), out, n_usize);
         }
         Ok(())
     })
@@ -426,11 +438,14 @@ pub unsafe extern "C" fn native_hsl_z_selected_inv(
 ) -> i32 {
     ffi_guard(|| {
         if handle.is_null() || nnz.is_null() || n < 0 || capacity < 0 {
-            return Err(err_args("null handle, null nnz, or negative dimension/capacity"));
+            return Err(err_args(
+                "null handle, null nnz, or negative dimension/capacity",
+            ));
         }
         let n_usize = usize::try_from(n).map_err(|_| err_args("n overflows usize"))?;
         let query = capacity == 0 && col_ptr.is_null() && row_idx.is_null() && values.is_null();
-        if !query && (col_ptr.is_null() || (capacity > 0 && (row_idx.is_null() || values.is_null())))
+        if !query
+            && (col_ptr.is_null() || (capacity > 0 && (row_idx.is_null() || values.is_null())))
         {
             return Err(err_args(
                 "complex selected inverse needs all three output arrays or a size query",
@@ -448,8 +463,8 @@ pub unsafe extern "C" fn native_hsl_z_selected_inv(
             .stats()
             .ok_or_else(|| err_numeric("missing complex factor stats"))?
             .nnz_l;
-        let required_i64 =
-            i64::try_from(required).map_err(|_| err_oom("complex selected inverse nnz overflows i64"))?;
+        let required_i64 = i64::try_from(required)
+            .map_err(|_| err_oom("complex selected inverse nnz overflows i64"))?;
         if query || capacity < required_i64 {
             unsafe { nnz.write(required_i64) };
             if query {
@@ -467,7 +482,9 @@ pub unsafe extern "C" fn native_hsl_z_selected_inv(
             || z.row_idx.len() != required
             || z.col_ptr.len() != n_usize + 1
         {
-            return Err(err_numeric("inconsistent complex selected inverse dimensions"));
+            return Err(err_numeric(
+                "inconsistent complex selected inverse dimensions",
+            ));
         }
         unsafe {
             for (p, v) in z.col_ptr.into_iter().enumerate() {
@@ -505,14 +522,18 @@ pub unsafe extern "C" fn native_hsl_z_backward(
 ) -> i32 {
     ffi_guard(|| {
         if handle.is_null() || n < 0 || nnz < 0 {
-            return Err(err_args("null handle or negative dimensions in native_hsl_z_backward"));
+            return Err(err_args(
+                "null handle or negative dimensions in native_hsl_z_backward",
+            ));
         }
         let n_usize = usize::try_from(n).map_err(|_| err_args("n overflows usize"))?;
         let nnz_usize = usize::try_from(nnz).map_err(|_| err_args("nnz overflows usize"))?;
         let h = unsafe { &*handle };
         let state = h.state.read().unwrap_or_else(|e| e.into_inner());
         if !state.factored || state.n != n_usize {
-            return Err(err_args("complex backward requires a factored handle of matching n"));
+            return Err(err_args(
+                "complex backward requires a factored handle of matching n",
+            ));
         }
         if !grad_a_vals.is_null() && nnz_usize != state.nnz_a {
             return Err(err_args(format!(
@@ -527,23 +548,52 @@ pub unsafe extern "C" fn native_hsl_z_backward(
             return Err(err_args("null grad_x or null x with non-null grad_a_vals"));
         }
         let gx_slice = unsafe { std::slice::from_raw_parts(grad_x, n_usize) };
-        let x_slice = if x.is_null() {
-            &vec![Complex64::ZERO; n_usize][..]
+        let x_opt = if !grad_a_vals.is_null() {
+            Some(unsafe { std::slice::from_raw_parts(x, n_usize) })
         } else {
-            unsafe { std::slice::from_raw_parts(x, n_usize) }
+            None
         };
-        let (ga, gb) = state
+        let mut ga_buf = Vec::new();
+        if !grad_a_vals.is_null() && nnz_usize > 0 {
+            ga_buf.try_reserve_exact(nnz_usize).map_err(|_| {
+                err_oom(format!(
+                    "failed to allocate grad_a buffer of len {nnz_usize}"
+                ))
+            })?;
+            ga_buf.resize(nnz_usize, Complex64::ZERO);
+        }
+        let mut gb_buf = Vec::new();
+        if !grad_b.is_null() {
+            gb_buf.try_reserve_exact(n_usize).map_err(|_| {
+                err_oom(format!("failed to allocate grad_b buffer of len {n_usize}"))
+            })?;
+            gb_buf.resize(n_usize, Complex64::ZERO);
+        }
+        state
             .solver
-            .backward(x_slice, gx_slice)
+            .backward_optional(
+                x_opt,
+                gx_slice,
+                if !grad_a_vals.is_null() {
+                    Some(ga_buf.as_mut_slice())
+                } else {
+                    None
+                },
+                if !grad_b.is_null() {
+                    Some(gb_buf.as_mut_slice())
+                } else {
+                    None
+                },
+            )
             .map_err(|e| (map_solver_error(&e), e.to_string()))?;
         if !grad_a_vals.is_null() && nnz_usize > 0 {
             unsafe {
-                std::ptr::copy_nonoverlapping(ga.as_ptr(), grad_a_vals, nnz_usize);
+                std::ptr::copy_nonoverlapping(ga_buf.as_ptr(), grad_a_vals, nnz_usize);
             }
         }
         if !grad_b.is_null() {
             unsafe {
-                std::ptr::copy_nonoverlapping(gb.as_ptr(), grad_b, n_usize);
+                std::ptr::copy_nonoverlapping(gb_buf.as_ptr(), grad_b, n_usize);
             }
         }
         Ok(())
@@ -558,7 +608,9 @@ pub extern "C" fn native_hsl_z_get_stats(
 ) -> i32 {
     ffi_guard(|| {
         if handle.is_null() || out_stats.is_null() {
-            return Err(err_args("null handle or out_stats in native_hsl_z_get_stats"));
+            return Err(err_args(
+                "null handle or out_stats in native_hsl_z_get_stats",
+            ));
         }
         let h = unsafe { &*handle };
         let stats = *h.last_stats.read().unwrap_or_else(|e| e.into_inner());

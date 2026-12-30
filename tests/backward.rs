@@ -1,11 +1,14 @@
 use native_hsl::ffi::{
-    NATIVE_HSL_ERR_INVALID_ARGS, NATIVE_HSL_OK, NativeHslHandle, NativeHslOptions,
-    native_hsl_backward, native_hsl_create, native_hsl_default_options, native_hsl_destroy,
-    native_hsl_factor_csc, native_hsl_solve,
+    NATIVE_HSL_COMPLEX_HERMITIAN, NATIVE_HSL_COMPLEX_SYMMETRIC, NATIVE_HSL_ERR_INVALID_ARGS,
+    NATIVE_HSL_ERR_SINGULAR, NATIVE_HSL_OK, NativeHslComplexHandle, NativeHslHandle,
+    NativeHslOptions, native_hsl_backward, native_hsl_create, native_hsl_default_options,
+    native_hsl_destroy, native_hsl_factor_csc, native_hsl_solve, native_hsl_z_backward,
+    native_hsl_z_create, native_hsl_z_destroy, native_hsl_z_factor_csc, native_hsl_z_inv_diag,
+    native_hsl_z_refactor_values, native_hsl_z_selected_inv, native_hsl_z_solve,
 };
 use native_hsl::{
     Complex64 as C, ComplexCscMatrix, ComplexMatrixType, ComplexSolver, NativeHslSolver,
-    OrderingStrategy, SolverOptions, SymCscMatrix,
+    OrderingStrategy, SolverError, SolverOptions, SymCscMatrix,
 };
 
 fn build_real_sym(n: usize, mut f: impl FnMut(usize, usize) -> Option<f64>) -> SymCscMatrix {
@@ -62,14 +65,21 @@ fn check_real_fd(a: &SymCscMatrix, b: &[f64], opts: SolverOptions) -> (f64, f64)
     let (_, grad_x) = real_loss_and_grad(&x);
     let (grad_a, grad_b) = solver.backward(&x, &grad_x).unwrap();
     // Verify backward reused the exact existing factorization (zero extra factorizations).
-    assert_eq!(solver.numeric().unwrap() as *const _ as usize, numeric_ptr_before);
+    assert_eq!(
+        solver.numeric().unwrap() as *const _ as usize,
+        numeric_ptr_before
+    );
     assert_eq!(solver.stats().unwrap().factor_ms, factor_ms_before);
 
     let eps = 5e-4;
     let mut fd_solver = NativeHslSolver::new(opts);
     fd_solver.factor(a).unwrap();
 
-    let scale_b = grad_b.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+    let scale_b = grad_b
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
     let mut max_rel_b = 0.0_f64;
     let mut b_pert = b.to_vec();
     for i in 0..b.len() {
@@ -78,8 +88,8 @@ fn check_real_fd(a: &SymCscMatrix, b: &[f64], opts: SolverOptions) -> (f64, f64)
             b_pert[i] = orig + delta;
             real_loss_and_grad(&fd_solver.solve(&b_pert).unwrap()).0
         };
-        let fd = (8.0 * (eval(eps) - eval(-eps)) - (eval(2.0 * eps) - eval(-2.0 * eps)))
-            / (12.0 * eps);
+        let fd =
+            (8.0 * (eval(eps) - eval(-eps)) - (eval(2.0 * eps) - eval(-2.0 * eps))) / (12.0 * eps);
         b_pert[i] = orig;
         let denom = fd.abs().max(grad_b[i].abs()).max(1e-2 * scale_b);
         let rel = (grad_b[i] - fd).abs() / denom;
@@ -91,7 +101,11 @@ fn check_real_fd(a: &SymCscMatrix, b: &[f64], opts: SolverOptions) -> (f64, f64)
         max_rel_b = max_rel_b.max(rel);
     }
 
-    let scale_a = grad_a.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
+    let scale_a = grad_a
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
     let mut max_rel_a = 0.0_f64;
     let mut vals_pert = a.values.clone();
     for p in 0..a.values.len() {
@@ -101,8 +115,8 @@ fn check_real_fd(a: &SymCscMatrix, b: &[f64], opts: SolverOptions) -> (f64, f64)
             fd_solver.refactor_values(&vals_pert).unwrap();
             real_loss_and_grad(&fd_solver.solve(b).unwrap()).0
         };
-        let fd = (8.0 * (eval(eps) - eval(-eps)) - (eval(2.0 * eps) - eval(-2.0 * eps)))
-            / (12.0 * eps);
+        let fd =
+            (8.0 * (eval(eps) - eval(-eps)) - (eval(2.0 * eps) - eval(-2.0 * eps))) / (12.0 * eps);
         vals_pert[p] = orig;
         let denom = fd.abs().max(grad_a[p].abs()).max(1e-2 * scale_a);
         let rel = (grad_a[p] - fd).abs() / denom;
@@ -189,7 +203,10 @@ fn complex_loss_and_grad(x: &[C]) -> (f64, Vec<C>) {
     let mut grad = Vec::with_capacity(x.len());
     for (i, &xi) in x.iter().enumerate() {
         let w = 0.6 + 0.11 * ((i % 5) as f64);
-        let c = C::new(-0.3 + 0.17 * ((i % 4) as f64), 0.25 - 0.13 * ((i % 3) as f64));
+        let c = C::new(
+            -0.3 + 0.17 * ((i % 4) as f64),
+            0.25 - 0.13 * ((i % 3) as f64),
+        );
         loss += w * (xi.re * xi.re + xi.im * xi.im) + (c.conj() * xi).re;
         grad.push(xi * (2.0 * w) + c);
     }
@@ -348,7 +365,10 @@ fn real_c_abi_backward_aliasing_and_optional_outputs() {
             NATIVE_HSL_OK
         );
         let mut x = vec![0.0; a.n];
-        assert_eq!(native_hsl_solve(h, n, b.as_ptr(), x.as_mut_ptr()), NATIVE_HSL_OK);
+        assert_eq!(
+            native_hsl_solve(h, n, b.as_ptr(), x.as_mut_ptr()),
+            NATIVE_HSL_OK
+        );
 
         // 1. Both outputs, with grad_b aliasing grad_x
         let mut ga = vec![0.0; a.values.len()];
@@ -422,5 +442,307 @@ fn real_c_abi_backward_aliasing_and_optional_outputs() {
             NATIVE_HSL_ERR_INVALID_ARGS
         );
         assert_eq!(native_hsl_destroy(h), NATIVE_HSL_OK);
+    }
+}
+
+#[test]
+fn complex_zero_diagonal_onehot_solve_and_backward_no_false_rejection() {
+    // 4x4 zero-diagonal Hermitian reproducer (cond ~ 3.7): exact solution of A w = e_1
+    // has w[1] = w[3] = 0, so row 0 and row 2 have componentwise denominators at O(eps).
+    let herm = build_complex_sym(4, |i, j| match (i, j) {
+        (0, 0) | (1, 1) | (2, 2) | (3, 3) => Some(C::ZERO),
+        (1, 0) => Some(C::new(-0.2, -0.7)),
+        (3, 0) => Some(C::new(1.2, -1.9)),
+        (2, 1) => Some(C::new(-1.2, 0.6)),
+        (3, 1) => Some(C::new(-0.6, -1.6)),
+        (3, 2) => Some(C::new(-1.2, 1.7)),
+        _ => None,
+    });
+    let b = [C::ONE; 4];
+    for kind in [ComplexMatrixType::Hermitian, ComplexMatrixType::Symmetric] {
+        let mut solver = ComplexSolver::new(
+            kind,
+            SolverOptions {
+                num_threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        solver.factor(&herm).unwrap();
+        let x = solver.solve(&b).unwrap();
+        for k in 0..4 {
+            let mut g = [C::ZERO; 4];
+            g[k] = C::ONE;
+            let (ga, w) = solver.backward(&x, &g).unwrap();
+            assert!(ga.iter().all(|z| z.is_finite()));
+            // Verify A^H w == g directly.
+            let mut ah_w = [C::ZERO; 4];
+            for j in 0..4 {
+                for p in herm.col_ptr[j]..herm.col_ptr[j + 1] {
+                    let i = herm.row_idx[p];
+                    let v = herm.values[p];
+                    // A^H[j, i] = conj(A[i, j]), and for i != j, A[j, i] = star(v) => A^H[i, j] = conj(star(v)).
+                    ah_w[j] += v.conj() * w[i];
+                    if i != j {
+                        let upper = if kind == ComplexMatrixType::Hermitian {
+                            v
+                        } else {
+                            v.conj()
+                        };
+                        ah_w[i] += upper * w[j];
+                    }
+                }
+            }
+            let max_res = ah_w
+                .iter()
+                .zip(&g)
+                .map(|(u, v)| (*u - *v).norm())
+                .fold(0.0_f64, f64::max);
+            assert!(max_res < 1e-14, "{kind:?} k={k} residual {max_res:e}");
+        }
+    }
+
+    // A genuinely unsolved decoupled row (underflowed component) must still be rejected.
+    let decoupled = build_complex_sym(2, |i, j| match (i, j) {
+        (0, 0) => Some(C::from(1e308)),
+        (1, 1) => Some(C::ONE),
+        _ => None,
+    });
+    let mut s = ComplexSolver::new(
+        ComplexMatrixType::Hermitian,
+        SolverOptions {
+            num_threads: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.factor(&decoupled).unwrap();
+    assert!(matches!(
+        s.solve(&[C::from(1e-310), C::ONE]),
+        Err(SolverError::NumericFailure(_))
+    ));
+}
+
+#[test]
+fn complex_c_abi_backward_skips_unrequested_grad_a_and_supports_aliasing() {
+    let cp = [0_i64, 1];
+    let ri = [0_i64];
+    let vals = [C::ONE];
+    for kind in [NATIVE_HSL_COMPLEX_SYMMETRIC, NATIVE_HSL_COMPLEX_HERMITIAN] {
+        unsafe {
+            let mut opts = NativeHslOptions::default();
+            assert_eq!(native_hsl_default_options(&mut opts), NATIVE_HSL_OK);
+            opts.num_threads = 1;
+            let mut h: *mut NativeHslComplexHandle = std::ptr::null_mut();
+            assert_eq!(native_hsl_z_create(kind, &opts, &mut h), NATIVE_HSL_OK);
+            assert_eq!(
+                native_hsl_z_factor_csc(h, 1, cp.as_ptr(), ri.as_ptr(), vals.as_ptr()),
+                NATIVE_HSL_OK
+            );
+
+            // Supplying x = 1e200 with grad_x = 1e150 would overflow -w * conj(x) if grad_a were computed,
+            // so grad_a_vals = NULL must skip reading x and skip the matrix gradient completely.
+            let x_huge = [C::from(1e200)];
+            let gx_huge = [C::from(1e150)];
+            let mut gb = [C::ZERO];
+            assert_eq!(
+                native_hsl_z_backward(
+                    h,
+                    1,
+                    1,
+                    std::ptr::null(),
+                    gx_huge.as_ptr(),
+                    std::ptr::null_mut(),
+                    gb.as_mut_ptr()
+                ),
+                NATIVE_HSL_OK
+            );
+            assert_eq!(gb[0], gx_huge[0]);
+
+            gb[0] = C::ZERO;
+            assert_eq!(
+                native_hsl_z_backward(
+                    h,
+                    1,
+                    1,
+                    x_huge.as_ptr(),
+                    gx_huge.as_ptr(),
+                    std::ptr::null_mut(),
+                    gb.as_mut_ptr()
+                ),
+                NATIVE_HSL_OK
+            );
+            assert_eq!(gb[0], gx_huge[0]);
+
+            // Aliasing: grad_b == x and grad_b == grad_x
+            let x_orig = C::new(3.0, 5.0);
+            let gx_orig = C::new(2.0, 3.0);
+            let expected_ga = if kind == NATIVE_HSL_COMPLEX_HERMITIAN {
+                C::new(-(gx_orig * x_orig.conj()).re, 0.0)
+            } else {
+                -(gx_orig * x_orig.conj())
+            };
+
+            let mut x_alias = [x_orig];
+            let mut ga = [C::ZERO];
+            assert_eq!(
+                native_hsl_z_backward(
+                    h,
+                    1,
+                    1,
+                    x_alias.as_ptr(),
+                    [gx_orig].as_ptr(),
+                    ga.as_mut_ptr(),
+                    x_alias.as_mut_ptr()
+                ),
+                NATIVE_HSL_OK
+            );
+            assert!((ga[0] - expected_ga).norm() < 1e-13);
+            assert!((x_alias[0] - gx_orig).norm() < 1e-13);
+
+            let mut gx_alias = [gx_orig];
+            ga[0] = C::ZERO;
+            assert_eq!(
+                native_hsl_z_backward(
+                    h,
+                    1,
+                    1,
+                    [x_orig].as_ptr(),
+                    gx_alias.as_ptr(),
+                    ga.as_mut_ptr(),
+                    gx_alias.as_mut_ptr()
+                ),
+                NATIVE_HSL_OK
+            );
+            assert!((ga[0] - expected_ga).norm() < 1e-13);
+            assert!((gx_alias[0] - gx_orig).norm() < 1e-13);
+
+            assert_eq!(native_hsl_z_destroy(h), NATIVE_HSL_OK);
+        }
+    }
+}
+
+#[test]
+fn complex_c_abi_failed_factor_clears_stale_analysis_state() {
+    unsafe {
+        let mut opts = NativeHslOptions::default();
+        assert_eq!(native_hsl_default_options(&mut opts), NATIVE_HSL_OK);
+        opts.num_threads = 1;
+        let mut h: *mut NativeHslComplexHandle = std::ptr::null_mut();
+        assert_eq!(
+            native_hsl_z_create(NATIVE_HSL_COMPLEX_HERMITIAN, &opts, &mut h),
+            NATIVE_HSL_OK
+        );
+
+        // Step 1: Factor a valid 6x6 diagonal Hermitian matrix (nnz = 6).
+        let cp6 = [0_i64, 1, 2, 3, 4, 5, 6];
+        let ri6 = [0_i64, 1, 2, 3, 4, 5];
+        let vals6 = [C::from(2.0); 6];
+        assert_eq!(
+            native_hsl_z_factor_csc(h, 6, cp6.as_ptr(), ri6.as_ptr(), vals6.as_ptr()),
+            NATIVE_HSL_OK
+        );
+
+        // Step 2: Call factor_csc with a failing 3x3 matrix having the same nnz = 6
+        // (singular / invalid Hermitian imaginary diagonal). This must clear the prior
+        // 6x6 analysis so a follow-up refactor_values(nnz=6) cannot resurrect the 6x6
+        // analysis under n=3 and write 6 elements into a 3-element caller buffer.
+        let cp3 = [0_i64, 3, 5, 6];
+        let ri3 = [0_i64, 1, 2, 1, 2, 2];
+        let bad_vals3 = [
+            C::new(1.0, 1.0), // invalid imaginary diagonal for Hermitian
+            C::ZERO,
+            C::ZERO,
+            C::ONE,
+            C::ZERO,
+            C::ONE,
+        ];
+        assert_eq!(
+            native_hsl_z_factor_csc(h, 3, cp3.as_ptr(), ri3.as_ptr(), bad_vals3.as_ptr()),
+            NATIVE_HSL_ERR_INVALID_ARGS
+        );
+
+        // refactor_values must now fail (no stale analysis retained).
+        assert_eq!(
+            native_hsl_z_refactor_values(h, 6, vals6.as_ptr()),
+            NATIVE_HSL_ERR_INVALID_ARGS
+        );
+
+        // Queries with a guarded 3-element buffer must fail and leave sentinels untouched.
+        let sentinel = C::new(7.25e33, -7.25e33);
+        let mut guard = [sentinel; 10];
+        assert_eq!(
+            native_hsl_z_inv_diag(h, 3, guard[2..].as_mut_ptr()),
+            NATIVE_HSL_ERR_INVALID_ARGS
+        );
+        assert_eq!(
+            native_hsl_z_solve(h, 3, vals6.as_ptr(), guard[2..].as_mut_ptr()),
+            NATIVE_HSL_ERR_INVALID_ARGS
+        );
+        let mut nnz_out = -1_i64;
+        assert_eq!(
+            native_hsl_z_selected_inv(
+                h,
+                3,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut nnz_out
+            ),
+            NATIVE_HSL_ERR_INVALID_ARGS
+        );
+        assert_eq!(
+            native_hsl_z_backward(
+                h,
+                3,
+                6,
+                vals6.as_ptr(),
+                vals6.as_ptr(),
+                std::ptr::null_mut(),
+                guard[2..].as_mut_ptr()
+            ),
+            NATIVE_HSL_ERR_INVALID_ARGS
+        );
+        assert!(guard.iter().all(|&z| z == sentinel));
+
+        // Also test failing singular factor_csc clears analysis cleanly.
+        assert_eq!(
+            native_hsl_z_factor_csc(h, 6, cp6.as_ptr(), ri6.as_ptr(), vals6.as_ptr()),
+            NATIVE_HSL_OK
+        );
+        let singular3 = [C::ZERO; 6];
+        assert_eq!(
+            native_hsl_z_factor_csc(h, 3, cp3.as_ptr(), ri3.as_ptr(), singular3.as_ptr()),
+            NATIVE_HSL_ERR_SINGULAR
+        );
+        assert_eq!(
+            native_hsl_z_refactor_values(h, 6, vals6.as_ptr()),
+            NATIVE_HSL_ERR_INVALID_ARGS
+        );
+
+        // Fresh valid factorization restores the handle cleanly.
+        let good3 = [
+            C::from(4.0),
+            C::ZERO,
+            C::ZERO,
+            C::from(4.0),
+            C::ZERO,
+            C::from(4.0),
+        ];
+        assert_eq!(
+            native_hsl_z_factor_csc(h, 3, cp3.as_ptr(), ri3.as_ptr(), good3.as_ptr()),
+            NATIVE_HSL_OK
+        );
+        let mut diag3 = [C::ZERO; 3];
+        assert_eq!(
+            native_hsl_z_inv_diag(h, 3, diag3.as_mut_ptr()),
+            NATIVE_HSL_OK
+        );
+        for d in diag3 {
+            assert!((d - C::from(0.25)).norm() < 1e-14);
+        }
+
+        assert_eq!(native_hsl_z_destroy(h), NATIVE_HSL_OK);
     }
 }

@@ -148,13 +148,15 @@ impl ComplexSolver {
     }
 
     /// Analyze a new pattern or reuse the same symbolic tree on matching CSC.
-    /// A failed attempt invalidates the numeric factor. Once analysis has
-    /// succeeded, a corrected value array can be supplied to `refactor_values`.
+    /// A failed attempt invalidates the numeric factor (and any prior symbolic
+    /// pattern if re-analysis fails). Once analysis has succeeded, a corrected
+    /// value array can be supplied to `refactor_values`.
     pub fn factor(&mut self, a: &ComplexCscMatrix) -> Result<&ComplexStats, SolverError> {
         self.numeric = None;
         if !self.analysis.as_ref().is_some_and(|s| {
             s.symbolic.n == a.n && s.col_ptr == a.col_ptr && s.row_idx == a.row_idx
         }) {
+            self.analysis = None;
             let pattern = SymCscMatrix::from_lower_csc(
                 a.n,
                 a.col_ptr.clone(),
@@ -169,6 +171,11 @@ impl ComplexSolver {
             });
         }
         self.refactor_values(&a.values)
+    }
+
+    pub(crate) fn clear_analysis(&mut self) {
+        self.analysis = None;
+        self.numeric = None;
     }
 
     /// Recheck the new numerical values, retaining only the symbolic pattern on failure.
@@ -200,7 +207,9 @@ impl ComplexSolver {
     /// Traverses the numeric elimination tree once via the block Takahashi recurrence.
     pub fn inv_diag(&self) -> Result<Vec<C>, SolverError> {
         let f = self.numeric.as_ref().ok_or_else(|| {
-            SolverError::InternalError("complex selected inversion requires a numeric factor".into())
+            SolverError::InternalError(
+                "complex selected inversion requires a numeric factor".into(),
+            )
         })?;
         let s = self.analysis.as_ref().unwrap();
         match self.kind {
@@ -216,7 +225,9 @@ impl ComplexSolver {
     /// Entries outside the returned pattern are unknown.
     pub fn selected_inv(&self) -> Result<ComplexCscMatrix, SolverError> {
         let f = self.numeric.as_ref().ok_or_else(|| {
-            SolverError::InternalError("complex selected inversion requires a numeric factor".into())
+            SolverError::InternalError(
+                "complex selected inversion requires a numeric factor".into(),
+            )
         })?;
         let s = self.analysis.as_ref().unwrap();
         match self.kind {
@@ -256,24 +267,63 @@ impl ComplexSolver {
         grad_a_vals: &mut [C],
         grad_b: &mut [C],
     ) -> Result<(), SolverError> {
+        self.backward_optional(Some(x), grad_x, Some(grad_a_vals), Some(grad_b))
+    }
+
+    pub(crate) fn backward_optional(
+        &self,
+        x: Option<&[C]>,
+        grad_x: &[C],
+        grad_a_vals: Option<&mut [C]>,
+        grad_b: Option<&mut [C]>,
+    ) -> Result<(), SolverError> {
         let f = self.numeric.as_ref().ok_or_else(|| {
             SolverError::InternalError("complex backward_into() requires a numeric factor".into())
         })?;
         let s = self.analysis.as_ref().unwrap();
         let n = f.stats.n;
         let nnz = s.row_idx.len();
-        if x.len() != n || grad_x.len() != n || grad_b.len() != n || grad_a_vals.len() != nnz {
+        if grad_x.len() != n {
             return Err(SolverError::InvalidDimensions(format!(
-                "complex backward length mismatch: x={}, grad_x={}, grad_a={}, grad_b={}, expected n={n}, nnz={nnz}",
-                x.len(),
-                grad_x.len(),
-                grad_a_vals.len(),
-                grad_b.len()
+                "complex backward grad_x length {} != n={n}",
+                grad_x.len()
             )));
         }
-        if x.iter().any(|z| !z.is_finite()) || grad_x.iter().any(|z| !z.is_finite()) {
+        if let Some(gb) = grad_b.as_deref()
+            && gb.len() != n
+        {
+            return Err(SolverError::InvalidDimensions(format!(
+                "complex backward grad_b length {} != n={n}",
+                gb.len()
+            )));
+        }
+        if let Some(ga) = grad_a_vals.as_deref() {
+            if ga.len() != nnz {
+                return Err(SolverError::InvalidDimensions(format!(
+                    "complex backward grad_a length {} != nnz={nnz}",
+                    ga.len()
+                )));
+            }
+            let x_slice = x.ok_or_else(|| {
+                SolverError::InvalidDimensions(
+                    "complex backward requires x when grad_a_vals is requested".into(),
+                )
+            })?;
+            if x_slice.len() != n {
+                return Err(SolverError::InvalidDimensions(format!(
+                    "complex backward x length {} != n={n}",
+                    x_slice.len()
+                )));
+            }
+            if x_slice.iter().any(|z| !z.is_finite()) {
+                return Err(SolverError::NonFiniteInput(
+                    "non-finite x in complex backward".into(),
+                ));
+            }
+        }
+        if grad_x.iter().any(|z| !z.is_finite()) {
             return Err(SolverError::NonFiniteInput(
-                "non-finite input in complex backward".into(),
+                "non-finite grad_x in complex backward".into(),
             ));
         }
         if n == 0 {
@@ -291,36 +341,41 @@ impl ComplexSolver {
                 u
             }
         };
-        grad_b.copy_from_slice(&w);
-        for j in 0..n {
-            let xj = x[j];
-            let xj_conj = xj.conj();
-            let wj = w[j];
-            for p in s.col_ptr[j]..s.col_ptr[j + 1] {
-                let i = s.row_idx[p];
-                let g = match self.kind {
-                    ComplexMatrixType::Symmetric => {
-                        if i == j {
-                            -(wj * xj_conj)
-                        } else {
-                            -(w[i] * xj_conj + wj * x[i].conj())
+        if let Some(ga) = grad_a_vals {
+            let x_slice = x.unwrap();
+            for j in 0..n {
+                let xj = x_slice[j];
+                let xj_conj = xj.conj();
+                let wj = w[j];
+                for p in s.col_ptr[j]..s.col_ptr[j + 1] {
+                    let i = s.row_idx[p];
+                    let g = match self.kind {
+                        ComplexMatrixType::Symmetric => {
+                            if i == j {
+                                -(wj * xj_conj)
+                            } else {
+                                -(w[i] * xj_conj + wj * x_slice[i].conj())
+                            }
                         }
-                    }
-                    ComplexMatrixType::Hermitian => {
-                        if i == j {
-                            C::new(-(wj * xj_conj).re, 0.0)
-                        } else {
-                            -(w[i] * xj_conj + wj.conj() * x[i])
+                        ComplexMatrixType::Hermitian => {
+                            if i == j {
+                                C::new(-(wj * xj_conj).re, 0.0)
+                            } else {
+                                -(w[i] * xj_conj + wj.conj() * x_slice[i])
+                            }
                         }
+                    };
+                    if !g.is_finite() {
+                        return Err(SolverError::NumericFailure(
+                            "non-finite matrix gradient in complex backward".into(),
+                        ));
                     }
-                };
-                if !g.is_finite() {
-                    return Err(SolverError::NumericFailure(
-                        "non-finite matrix gradient in complex backward".into(),
-                    ));
+                    ga[p] = g;
                 }
-                grad_a_vals[p] = g;
             }
+        }
+        if let Some(gb) = grad_b {
+            gb.copy_from_slice(&w);
         }
         Ok(())
     }

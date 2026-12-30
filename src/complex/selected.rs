@@ -97,7 +97,8 @@ fn cgemm_sub(
     }
 
     // SAFETY: Complex64 is #[repr(C)] { re: f64, im: f64 } with size 16 and align 8.
-    let c_real = unsafe { std::slice::from_raw_parts_mut(c.as_mut_ptr().cast::<f64>(), 2 * c.len()) };
+    let c_real =
+        unsafe { std::slice::from_raw_parts_mut(c.as_mut_ptr().cast::<f64>(), 2 * c.len()) };
     let lda_real = 2 * m;
     let ldc_real = 2 * ldc;
 
@@ -116,8 +117,7 @@ fn cgemm_sub(
                 a_im_col[2 * i] = -z.im;
                 a_im_col[2 * i + 1] = z.re;
             }
-            let (b_re_col, b_im_col) =
-                b_1m[(2 * p) * n..(2 * p + 2) * n].split_at_mut(n);
+            let (b_re_col, b_im_col) = b_1m[(2 * p) * n..(2 * p + 2) * n].split_at_mut(n);
             for j in 0..n {
                 let z = b_fn(p0 + p, j);
                 b_re_col[j] = z.re;
@@ -387,9 +387,9 @@ fn traverse<const H: bool>(
         let f = &fac.fronts[s];
         let m = f.rows.len();
         let k = f.nelim;
-        let size = m
-            .checked_mul(m)
-            .ok_or_else(|| SolverError::OutOfMemory("complex inverse front size overflow".into()))?;
+        let size = m.checked_mul(m).ok_or_else(|| {
+            SolverError::OutOfMemory("complex inverse front size overflow".into())
+        })?;
         resized(&mut ws.inverse, size)?;
         let z = &mut ws.inverse;
         z[..k * m].fill(C::ZERO);
