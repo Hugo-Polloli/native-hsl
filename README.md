@@ -170,6 +170,6 @@ cargo run --release --offline --bin native-hsl-bench -- benches/sample_kkt_6x6.m
 
 ## License and Provenance
 
-Native HSL is source-available under [PolyForm Noncommercial 1.0.0](LICENSE). Contact Hugo Polloli for commercial licensing.
+Native HSL is source-available under [PolyForm Noncommercial 1.0.0](LICENSE).
 
 Independent clean-room Rust implementation based on [published algorithms](THIRD_PARTY_NOTICES.md), with no affiliation with STFC or the Harwell Subroutine Library and no HSL code or binaries. The solver, tests, scripts, and documentation were written with AI coding agents.
