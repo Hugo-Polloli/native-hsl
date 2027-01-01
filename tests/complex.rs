@@ -77,7 +77,8 @@ fn check(x: &[C], expected: &[C]) -> f64 {
 fn complex_saddle_point_with_delays_and_refactors() {
     let h = 21;
     let n = 2 * h;
-    let rhs: Vec<_> = (0..3 * n)
+    // One 8-column tile, one 4-column tile, and a scalar tail.
+    let rhs: Vec<_> = (0..15 * n)
         .map(|i| C::new((i as f64).sin(), (i as f64 * 1.3).cos()))
         .collect();
     for kind in [Symmetric, Hermitian] {
@@ -134,7 +135,7 @@ fn complex_saddle_point_with_delays_and_refactors() {
                         zero: 0
                     })
                 );
-                worst = worst.max(check(&s.solve_batch(&rhs, 3).unwrap(), &expected));
+                worst = worst.max(check(&s.solve_batch(&rhs, 15).unwrap(), &expected));
                 let doubled: Vec<_> = a.values.iter().map(|&v| v * 2.0).collect();
                 s.refactor_values(&doubled).unwrap();
                 let half: Vec<_> = expected[..n].iter().map(|&v| v * 0.5).collect();

@@ -266,8 +266,8 @@ const DEFAULT_NT_THRESHOLD_BYTES: usize = 80 * 1024 * 1024;
 /// Minimum contribution-block size to use single-child `DirectDense` zero-pack handoff.
 const DIRECT_REUSE_THRESHOLD: usize = 512;
 
-/// Minimum packed CB element count (512 KiB) eligible for shared `CbBufferPool` recycling.
-const CB_POOL_MIN_ELEMS: usize = 65_536;
+/// Start shared recycling where the per-worker free list stops.
+const CB_POOL_MIN_ELEMS: usize = TLS_CB_FREELIST_MAX_BYTES / size_of::<f64>();
 
 /// Maximum total packed capacity (512 MiB) cached during one factorization.
 const CB_POOL_MAX_ELEMS: usize = 64 * 1024 * 1024;
@@ -285,8 +285,8 @@ const SHRINK_COOLDOWN_FRONTS: usize = 12;
 /// Keeps RSS strictly bounded (releasing huge fronts like `sparsine` immediately) while
 /// eliminating Windows `VirtualFree` TLB shootdowns and demand-zero page faults on repeated
 /// medium/large factorizations.
-const GLOBAL_CB_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const GLOBAL_CB_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const CALLER_ROOT_RETAIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 // ============================================================================
@@ -668,21 +668,20 @@ impl Drop for AlignedFrontBuffer {
 static GLOBAL_CB_POOL: Mutex<Vec<Vec<f64>>> = Mutex::new(Vec::new());
 static GLOBAL_LARGE_FRONT_POOL: Mutex<Vec<AlignedFrontBuffer>> = Mutex::new(Vec::new());
 
-/// Thread-safe recycling pool for large packed contribution-block buffers (`>= 512 KiB`).
+/// Shared recycling for packed contribution blocks above the thread-local limit.
 struct CbBufferPool {
     buffers: Mutex<Vec<Vec<f64>>>,
     max_cached: usize,
 }
 
 impl CbBufferPool {
-    fn new(max_cached: usize) -> Self {
-        let mut seeded = {
+    fn new(max_cached: usize, seed: bool) -> Self {
+        let seeded = if seed {
             let mut global = GLOBAL_CB_POOL.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *global)
+        } else {
+            Vec::new()
         };
-        if seeded.capacity() < max_cached {
-            seeded.reserve(max_cached - seeded.len());
-        }
         Self {
             buffers: Mutex::new(seeded),
             max_cached,
@@ -733,7 +732,14 @@ impl CbBufferPool {
         }
 
         let mut v = Vec::new();
-        v.try_reserve_exact(req_len).map_err(|_| {
+        // Nearby separators often differ by just a handful of rows. Round
+        // larger requests to 64 KiB so a slightly wider sibling can reuse one.
+        let capacity = if (CB_POOL_MIN_ELEMS..=CB_POOL_MAX_ELEMS).contains(&req_len) {
+            req_len.next_multiple_of(64 * 1024 / size_of::<f64>())
+        } else {
+            req_len
+        };
+        v.try_reserve_exact(capacity).map_err(|_| {
             SolverError::OutOfMemory(format!(
                 "allocator OOM for contribution block ({:.2} MiB)",
                 (req_len as f64 * 8.0) / (1024.0 * 1024.0)
@@ -767,16 +773,15 @@ struct LargeFrontPool {
 }
 
 impl LargeFrontPool {
-    fn new(max_cached: usize) -> Self {
-        let mut seeded = {
+    fn new(max_cached: usize, seed: bool) -> Self {
+        let seeded = if seed {
             let mut global = GLOBAL_LARGE_FRONT_POOL
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *global)
+        } else {
+            Vec::new()
         };
-        if seeded.capacity() < max_cached {
-            seeded.reserve(max_cached - seeded.len());
-        }
         Self {
             buffers: Mutex::new(seeded),
             large: Mutex::new(None),
@@ -836,7 +841,13 @@ impl LargeFrontPool {
             }
         } else if bytes >= 1024 * 1024 {
             let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < self.max_cached {
+            if pool.len() < self.max_cached
+                && pool
+                    .iter()
+                    .map(AlignedFrontBuffer::capacity_bytes)
+                    .sum::<usize>()
+                    <= 2 * GLOBAL_LARGE_FRONT_CACHE_MAX_BYTES - bytes
+            {
                 pool.push(buf);
             }
         }
@@ -997,7 +1008,7 @@ impl FrontWorkspace {
         front_size: usize,
         max_front_bytes: usize,
         large_front_pool: &LargeFrontPool,
-    ) -> Result<(), SolverError> {
+    ) -> Result<bool, SolverError> {
         let front_elems = front_size.checked_mul(front_size).ok_or_else(|| {
             SolverError::OutOfMemory(format!("front_size={front_size} overflows usize"))
         })?;
@@ -1022,10 +1033,21 @@ impl FrontWorkspace {
             if let Some(pooled) = large_front_pool.acquire(front_elems) {
                 let old = std::mem::replace(&mut self.front, pooled);
                 large_front_pool.release(old);
+            } else if self.front.capacity_bytes() >= 1024 * 1024 {
+                // Growing a worker's slab would free it even when the next
+                // ready subtree has a front of the same size.
+                large_front_pool.release(std::mem::replace(
+                    &mut self.front,
+                    AlignedFrontBuffer::new(),
+                ));
             }
         }
 
-        self.front.try_ensure_len(front_elems, max_front_bytes)
+        // Only a fresh alloc_zeroed is known to be clean. Pooled slabs and
+        // growth within retained capacity can expose old factor entries.
+        let fresh = self.front.capacity() < front_elems;
+        self.front.try_ensure_len(front_elems, max_front_bytes)?;
+        Ok(fresh)
     }
 
     #[inline]
@@ -1098,7 +1120,10 @@ impl FrontWorkspace {
                 self.oversized_idle_fronts += 1;
             }
             if self.oversized_idle_fronts >= SHRINK_COOLDOWN_FRONTS {
-                self.front.shrink_to(soft_elems);
+                pool.release(std::mem::replace(
+                    &mut self.front,
+                    AlignedFrontBuffer::new(),
+                ));
                 self.oversized_idle_fronts = 0;
             }
         }
@@ -2116,8 +2141,17 @@ fn factor_validated(
     let fronts_slots: DisjointVec<FrontFactorData> = DisjointVec::from_vec(fronts_vec);
     let stats_slots: DisjointVec<LocalFrontStats> = DisjointVec::from_vec(stats_vec);
 
-    let cb_pool = CbBufferPool::new(24);
-    let large_front_pool = LargeFrontPool::new(4);
+    // Leave the global pools untouched for narrow trees. If numerical
+    // delays widen a front, local recycling still starts on first release.
+    let width = sym.max_front_size;
+    let cb_pool = CbBufferPool::new(
+        256,
+        width.saturating_mul(width + 3) / 2 >= CB_POOL_MIN_ELEMS,
+    );
+    let large_front_pool = LargeFrontPool::new(
+        48,
+        width.saturating_mul(width) >= 1024 * 1024 / size_of::<f64>(),
+    );
     let abort_guard = AbortGuard::new();
     let eff_threads = pool.num_threads().max(1);
     let soft_retain_bytes =
@@ -2658,8 +2692,9 @@ fn factor_supernode(
         } else {
             // UnpackedDirectExtAdd: skips `pack_cb` completely; zeroes parent lower triangle and
             // extend-adds straight from child's trailing dense submatrix.
-            ws.prepare_front(front_size, max_front_bytes, large_front_pool)?;
-            zero_lower_triangle_par(ws.front.as_mut_slice(), front_size, dispatch);
+            if !ws.prepare_front(front_size, max_front_bytes, large_front_pool)? {
+                zero_lower_triangle_par(ws.front.as_mut_slice(), front_size, dispatch);
+            }
             extend_add_unpacked_fast_par(
                 ws.front.as_mut_slice(),
                 front_size,
@@ -2676,8 +2711,9 @@ fn factor_supernode(
             }
         }
     } else {
-        ws.prepare_front(front_size, max_front_bytes, large_front_pool)?;
-        zero_lower_triangle_par(ws.front.as_mut_slice(), front_size, dispatch);
+        if !ws.prepare_front(front_size, max_front_bytes, large_front_pool)? {
+            zero_lower_triangle_par(ws.front.as_mut_slice(), front_size, dispatch);
+        }
     }
 
     // 4. Assemble original matrix entries for `col in col_start..col_end` into lower triangle.
@@ -4836,6 +4872,35 @@ pub(crate) fn compute_inertia_and_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn medium_contributions_and_dirty_fronts_are_reused() {
+        let pool = CbBufferPool {
+            buffers: Mutex::new(Vec::new()),
+            max_cached: 8,
+        };
+        let mut ws = FrontWorkspace::default();
+        for bytes in [128 * 1024, 192 * 1024, 512 * 1024] {
+            let count = bytes / size_of::<f64>();
+            let buf = ws.acquire_cb_buf(count, &pool).unwrap();
+            let ptr = buf.as_ptr();
+            ws.recycle_cb_buf(buf, &pool);
+            let reused = ws.acquire_cb_buf(count, &pool).unwrap();
+            assert_eq!(reused.as_ptr(), ptr);
+        }
+        let fronts = LargeFrontPool {
+            buffers: Mutex::new(Vec::new()),
+            large: Mutex::new(None),
+            max_cached: 4,
+        };
+        assert!(ws.prepare_front(512, 4 << 20, &fronts).unwrap());
+        ws.front.as_mut_slice()[0] = 123.;
+        fronts.release(std::mem::replace(&mut ws.front, AlignedFrontBuffer::new()));
+        assert!(!ws.prepare_front(480, 4 << 20, &fronts).unwrap());
+        assert_eq!(ws.front.as_slice()[0], 123.);
+        assert!(!ws.prepare_front(500, 4 << 20, &fronts).unwrap());
+        assert!(ws.prepare_front(512, 1 << 20, &fronts).is_err());
+    }
 
     #[test]
     fn test_compute_inertia_and_counts_mixed() {

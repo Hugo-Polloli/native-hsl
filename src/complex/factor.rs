@@ -1247,42 +1247,89 @@ impl Factor {
         err
     }
 
-    fn substitute<const H: bool>(&self, sym: &SymbolicAnalysis, b: &[C], x: &mut [C], y: &mut [C]) {
-        let boost = rhs_scale(b, &self.scale);
+    // Each row carries the same unknown from W independent right-hand sides.
+    // Load the scattered row id and the panel coefficient once for all lanes.
+    fn substitute<const H: bool, const W: usize>(
+        &self,
+        sym: &SymbolicAnalysis,
+        b: &[C],
+        x: &mut [C],
+        y: &mut [[C; W]],
+    ) {
+        let n = self.stats.n;
+        let boost: [f64; W] =
+            std::array::from_fn(|k| rhs_scale(&b[k * n..(k + 1) * n], &self.scale));
         for (j, &i) in sym.perm.iter().enumerate() {
-            y[j] = b[i].scale(self.scale[i], boost);
+            y[j] = std::array::from_fn(|k| b[k * n + i].scale(self.scale[i], boost[k]));
         }
         for f in &self.fronts {
             let m = f.rows.len();
             for j in 0..f.nelim {
                 let v = y[f.rows[j]];
                 for i in j + 1..m {
-                    y[f.rows[i]] -= f.panel[at(m, i, j)] * v;
+                    let a = f.panel[at(m, i, j)];
+                    let dst = &mut y[f.rows[i]];
+                    for k in 0..W {
+                        dst[k] -= a * v[k];
+                    }
                 }
             }
-            // All updates from this front are complete. No later front
-            // reads its eliminated variables during forward substitution.
+            // No later front reads an eliminated row during the forward pass.
             let mut j = 0;
             for &block in &f.blocks {
                 let p = f.rows[j];
                 match block {
-                    Block::One(d) => y[p] /= d,
+                    Block::One(d) => {
+                        for z in &mut y[p] {
+                            *z /= d;
+                        }
+                    }
                     Block::Two(pair) => {
                         let q = f.rows[j + 1];
-                        let (x0, x1) = pair.solve::<H, false>(y[p], y[q]);
-                        y[p] = x0;
-                        y[q] = x1;
+                        for k in 0..W {
+                            (y[p][k], y[q][k]) = pair.solve::<H, false>(y[p][k], y[q][k]);
+                        }
                     }
                 }
                 j += block.width();
             }
         }
         for f in self.fronts.iter().rev() {
-            backward::<H>(&f.panel, &f.rows, f.nelim, y);
+            let m = f.rows.len();
+            for j in (0..f.nelim).rev() {
+                let mut v = y[f.rows[j]];
+                for i in j + 1..m {
+                    let a = star::<H>(f.panel[at(m, i, j)]);
+                    let src = &y[f.rows[i]];
+                    for k in 0..W {
+                        v[k] -= a * src[k];
+                    }
+                }
+                y[f.rows[j]] = v;
+            }
         }
         for (j, &i) in sym.perm.iter().enumerate() {
-            x[i] = y[j].scale(self.scale[i], boost.recip());
+            for k in 0..W {
+                x[k * n + i] = y[j][k].scale(self.scale[i], boost[k].recip());
+            }
         }
+    }
+
+    fn solve_blocks<const H: bool, const W: usize>(
+        &self,
+        sym: &SymbolicAnalysis,
+        b: &[C],
+        x: &mut [C],
+    ) -> usize {
+        let stride = W * self.stats.n;
+        if b.len() < stride {
+            return 0;
+        }
+        let mut y = vec![[C::ZERO; W]; self.stats.n];
+        for (rhs, dst) in b.chunks_exact(stride).zip(x.chunks_exact_mut(stride)) {
+            self.substitute::<H, W>(sym, rhs, dst, &mut y);
+        }
+        b.len() / stride * stride
     }
 
     // Componentwise backward error in the original coordinates with a
@@ -1363,13 +1410,22 @@ impl Factor {
     ) -> Result<Vec<C>, SolverError> {
         let n = self.stats.n;
         let mut result = vec![C::ZERO; rhs.len()];
-        let mut y = vec![C::ZERO; n];
+        let mut done = self.solve_blocks::<H, 8>(&s.symbolic, rhs, &mut result);
+        done += self.solve_blocks::<H, 4>(&s.symbolic, &rhs[done..], &mut result[done..]);
+        let mut y = Vec::new();
         let mut residual = Vec::new();
         let mut bounds = Vec::new();
         let mut candidate = Vec::new();
         let mut comp_x = Vec::new();
-        for (b, x) in rhs.chunks_exact(n).zip(result.chunks_exact_mut(n)) {
-            self.substitute::<H>(&s.symbolic, b, x, &mut y);
+        for (col, (b, x)) in rhs
+            .chunks_exact(n)
+            .zip(result.chunks_exact_mut(n))
+            .enumerate()
+        {
+            if col * n >= done {
+                y.resize(n, [C::ZERO]);
+                self.substitute::<H, 1>(&s.symbolic, b, x, &mut y);
+            }
             if opts.max_ir_steps > 0 {
                 residual.resize(n, C::ZERO);
                 bounds.resize(n, 0.);
@@ -1390,7 +1446,8 @@ impl Factor {
                         break;
                     }
                     candidate.resize(n, C::ZERO);
-                    self.substitute::<H>(&s.symbolic, &residual, &mut candidate, &mut y);
+                    y.resize(n, [C::ZERO]);
+                    self.substitute::<H, 1>(&s.symbolic, &residual, &mut candidate, &mut y);
                     for (t, &xj) in candidate.iter_mut().zip(x.iter()) {
                         *t += xj;
                     }
